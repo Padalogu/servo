@@ -469,7 +469,7 @@ pub(crate) trait Extractable {
 }
 
 /// Part of <https://fetch.spec.whatwg.org/#concept-bodyinit-extract>
-fn stream_from_body_init_bytes(
+pub(crate) fn stream_from_body_init_bytes(
     cx: &mut js::context::JSContext,
     global: &GlobalScope,
     bytes: Vec<u8>,

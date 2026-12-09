@@ -5,7 +5,6 @@
 use dom_struct::dom_struct;
 use js::context::JSContext;
 use js::realm::CurrentRealm;
-use mime::Mime;
 use script_bindings::domstring::TracedDOMString;
 use script_bindings::reflector::{Reflector, reflect_dom_object};
 use script_bindings::str::DOMString;
@@ -52,12 +51,134 @@ fn is_supported_encryption_scheme(scheme: Option<&str>) -> bool {
     }
 }
 
+fn is_http_token_byte(byte: u8) -> bool {
+    byte.is_ascii_alphanumeric() ||
+        matches!(
+            byte,
+            b'!' | b'#' |
+                b'$' |
+                b'%' |
+                b'&' |
+                b'\'' |
+                b'*' |
+                b'+' |
+                b'-' |
+                b'.' |
+                b'^' |
+                b'_' |
+                b'`' |
+                b'|' |
+                b'~'
+        )
+}
+
+fn split_mime_parameters(raw: &str) -> Vec<&str> {
+    let mut parts = Vec::new();
+    let mut in_quotes = false;
+    let mut escaped = false;
+    let mut start = 0;
+
+    for (idx, ch) in raw.char_indices() {
+        if escaped {
+            escaped = false;
+            continue;
+        }
+        if ch == '\\' && in_quotes {
+            escaped = true;
+            continue;
+        }
+        if ch == '"' {
+            in_quotes = !in_quotes;
+        } else if ch == ';' && !in_quotes {
+            parts.push(&raw[start..idx]);
+            start = idx + 1;
+        }
+    }
+    parts.push(&raw[start..]);
+    parts
+}
+
+fn parse_eme_content_type(raw: &str) -> Option<(String, String, Option<String>)> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+
+    let (essence_raw, params_raw) = match trimmed.split_once(';') {
+        Some((essence, params)) => (essence, Some(params)),
+        None => (trimmed, None),
+    };
+    let essence = essence_raw.trim();
+    let (media_type, subtype) = essence.split_once('/')?;
+    if media_type.is_empty() ||
+        subtype.is_empty() ||
+        !media_type.bytes().all(is_http_token_byte) ||
+        !subtype.bytes().all(is_http_token_byte)
+    {
+        return None;
+    }
+
+    let media_type_lower = media_type.to_ascii_lowercase();
+    let container = format!("{}/{}", media_type_lower, subtype.to_ascii_lowercase());
+
+    let mut codecs: Option<String> = None;
+    if let Some(params_raw) = params_raw {
+        for segment in split_mime_parameters(params_raw) {
+            let segment = segment.trim();
+            if segment.is_empty() {
+                return None;
+            }
+            let (name_raw, value_raw) = segment.split_once('=')?;
+            let name = name_raw.trim();
+            if !name.eq_ignore_ascii_case("codecs") || codecs.is_some() {
+                return None;
+            }
+            let val = value_raw.trim();
+            let parsed_val =
+                if let Some(inner) = val.strip_prefix('"').and_then(|s| s.strip_suffix('"')) {
+                    if inner.contains('"') {
+                        return None;
+                    }
+                    inner
+                } else {
+                    if val.is_empty() ||
+                        val.contains('"') ||
+                        val.bytes().any(|b| b.is_ascii_whitespace())
+                    {
+                        return None;
+                    }
+                    val
+                };
+            codecs = Some(parsed_val.to_string());
+        }
+    }
+
+    Some((media_type_lower, container, codecs))
+}
+
+fn is_eme_audio_codec(codec_lower: &str) -> bool {
+    codec_lower.starts_with("mp4a") ||
+        matches!(
+            codec_lower,
+            "opus" | "x-opus" | "vorbis" | "x-vorbis" | "flac" | "mp3" | "mpeg" | "aac"
+        )
+}
+
+fn is_eme_video_codec(codec_lower: &str) -> bool {
+    codec_lower.starts_with("avc1") ||
+        codec_lower.starts_with("avc3") ||
+        codec_lower.starts_with("vp08") ||
+        codec_lower.starts_with("vp09") ||
+        codec_lower == "vp8" ||
+        codec_lower.starts_with("vp8.") ||
+        codec_lower == "vp9" ||
+        codec_lower.starts_with("vp9.") ||
+        codec_lower == "x-vp8" ||
+        codec_lower == "x-vp9"
+}
+
 fn is_supported_capability(cap: &MediaKeySystemMediaCapability, expect_audio: bool) -> bool {
     let content_type = cap.contentType.str();
-    let trimmed = content_type.trim();
-    if trimmed.is_empty() {
-        return false;
-    }
     if !cap.robustness.is_empty() {
         return false;
     }
@@ -66,23 +187,34 @@ fn is_supported_capability(cap: &MediaKeySystemMediaCapability, expect_audio: bo
         return false;
     }
 
-    let Ok(mime) = trimmed.parse::<Mime>() else {
+    let Some((media_type, container, codecs_opt)) = parse_eme_content_type(&content_type) else {
         return false;
     };
     let expected_type = if expect_audio { "audio" } else { "video" };
-    if !mime.type_().as_str().eq_ignore_ascii_case(expected_type) {
+    if media_type != expected_type {
         return false;
     }
 
-    if mime.get_param("codecs").is_some() {
-        return MediaSource::is_type_supported_str(trimmed);
+    if let Some(codecs_val) = codecs_opt {
+        let codecs: Vec<&str> = codecs_val.split(',').map(str::trim).collect();
+        if codecs.is_empty() || codecs.iter().any(|c| c.is_empty()) {
+            return false;
+        }
+        let all_match_kind = codecs.iter().all(|codec| {
+            let lower = codec.to_ascii_lowercase();
+            if expect_audio {
+                is_eme_audio_codec(&lower)
+            } else {
+                is_eme_video_codec(&lower)
+            }
+        });
+        if !all_match_kind {
+            return false;
+        }
+        let normalized = format!("{container}; codecs=\"{codecs_val}\"");
+        return MediaSource::is_type_supported_str(&normalized);
     }
 
-    let container = format!(
-        "{}/{}",
-        mime.type_().as_str().to_ascii_lowercase(),
-        mime.subtype().as_str().to_ascii_lowercase()
-    );
     if expect_audio {
         matches!(
             container.as_str(),

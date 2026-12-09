@@ -11,4 +11,5 @@ interface Screen {
   readonly attribute double height;
   readonly attribute unsigned long colorDepth;
   readonly attribute unsigned long pixelDepth;
+  [SameObject] readonly attribute ScreenOrientation orientation;
 };

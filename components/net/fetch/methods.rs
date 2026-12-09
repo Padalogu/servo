@@ -991,20 +991,25 @@ impl RangeRequestBounds {
         match self {
             RangeRequestBounds::Final(pos) => {
                 if let Some(len) = len &&
-                    pos.start <= len as i64
+                    pos.start >= 0 &&
+                    (pos.start as u64) < len
                 {
                     return Ok(*pos);
                 }
-                Err("Tried to process RangeRequestBounds::Final without len")
+                Err("Tried to process RangeRequestBounds::Final without len or out of range")
             },
-            RangeRequestBounds::Pending(offset) => Ok(RelativePos::from_opts(
-                if let Some(len) = len {
-                    Some((len - u64::min(len, *offset)) as i64)
-                } else {
-                    Some(0)
-                },
-                None,
-            )),
+            RangeRequestBounds::Pending(offset) => {
+                let Some(len) = len else {
+                    return Ok(RelativePos::from_opts(Some(0), None));
+                };
+                if len == 0 || *offset == 0 {
+                    return Err("Unsatisfiable suffix range");
+                }
+                Ok(RelativePos::from_opts(
+                    Some((len - u64::min(len, *offset)) as i64),
+                    None,
+                ))
+            },
         }
     }
 }

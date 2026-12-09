@@ -3,6 +3,7 @@
  * file, You can obtain one at https://mozilla.org/MPL/2.0/. */
 
 use std::cell::LazyCell;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use dom_struct::dom_struct;
 use html5ever::{LocalName, Namespace, ns};
@@ -27,9 +28,12 @@ use crate::dom::node::Node;
 use crate::dom::window::Window;
 use crate::event_loop::script_thread::ScriptThread;
 
+static NEXT_OBSERVER_ID: AtomicU64 = AtomicU64::new(1);
+
 #[dom_struct]
 pub(crate) struct MutationObserver {
     reflector_: Reflector,
+    id: u64,
     callback: TracedCallback<MutationCallback>,
     record_queue: DomRefCell<Vec<Dom<MutationRecord>>>,
     node_list: DomRefCell<Vec<Dom<Node>>>,
@@ -57,9 +61,12 @@ pub(crate) enum Mutation<'a> {
 pub(crate) struct RegisteredObserver {
     pub(crate) observer: Dom<MutationObserver>,
     options: ObserverOptions,
+    /// For transient registered observers, the target node of the non-transient
+    /// registration from which this transient observer originated.
+    pub(crate) source_node: Option<Dom<Node>>,
 }
 
-#[derive(JSTraceable, MallocSizeOf)]
+#[derive(Clone, JSTraceable, MallocSizeOf)]
 pub(crate) struct ObserverOptions {
     attribute_old_value: bool,
     attributes: bool,
@@ -84,10 +91,82 @@ impl MutationObserver {
     fn new_inherited(callback: RootedCallback<MutationCallback>) -> MutationObserver {
         MutationObserver {
             reflector_: Reflector::new(),
+            id: NEXT_OBSERVER_ID.fetch_add(1, Ordering::Relaxed),
             callback: callback.to_traced(),
             record_queue: DomRefCell::new(vec![]),
             node_list: DomRefCell::new(vec![]),
         }
+    }
+
+    pub(crate) fn id(&self) -> u64 {
+        self.id
+    }
+
+    pub(crate) fn add_node(&self, node: &Node) {
+        let mut node_list = self.node_list.borrow_mut();
+        if !node_list.iter().any(|existing| &**existing == node) {
+            node_list.push(Dom::from_ref(node));
+        }
+    }
+
+    pub(crate) fn remove_transient_observers(&self) {
+        self.node_list.borrow_mut().retain(|node| {
+            let node = node.as_rooted();
+            node.remove_transient_mutation_observers(self, None);
+            node.has_mutation_observer(self)
+        });
+    }
+
+    /// <https://dom.spec.whatwg.org/#concept-node-remove> Step 9 /
+    /// <https://dom.spec.whatwg.org/#concept-node-move-ext> Step 17.
+    pub(crate) fn add_transient_registered_observers(
+        cx: &JSContext,
+        node: &Node,
+        parent: &Node,
+    ) {
+        if !parent.global().as_window().get_exists_mut_observer() &&
+            !node.global().as_window().get_exists_mut_observer()
+        {
+            return;
+        }
+
+        let mut transient_entries = Vec::new();
+        for ancestor in parent.inclusive_ancestors_unrooted(cx.no_gc(), ShadowIncluding::No) {
+            let Some(registered_list) = ancestor.registered_mutation_observers() else {
+                continue;
+            };
+            for registered in &*registered_list {
+                if !registered.options.subtree {
+                    continue;
+                }
+                let source_node = registered
+                    .source_node
+                    .as_ref()
+                    .map(|source| source.as_rooted())
+                    .unwrap_or_else(|| DomRoot::from_ref(&*ancestor));
+                transient_entries.push((
+                    registered.observer.as_rooted(),
+                    registered.options.clone(),
+                    source_node,
+                ));
+            }
+        }
+
+        if transient_entries.is_empty() {
+            return;
+        }
+
+        let mutation_observers = ScriptThread::mutation_observers();
+        for (observer, options, source_node) in transient_entries {
+            node.add_mutation_observer(RegisteredObserver {
+                observer: Dom::from_ref(&observer),
+                options,
+                source_node: Some(Dom::from_ref(&source_node)),
+            });
+            observer.add_node(node);
+            mutation_observers.add_mutation_observer(&observer);
+        }
+        mutation_observers.queue_mutation_observer_microtask(cx);
     }
 
     pub(crate) fn record_queue(&self) -> &DomRefCell<Vec<Dom<MutationRecord>>> {
@@ -198,6 +277,7 @@ impl MutationObserver {
         }
 
         // Step 4 For each observer → mappedOldValue of interestedObservers:
+        let queued_any = !interested_observers.is_empty();
         for (observer, mapped_old_value) in interested_observers {
             // Step 4.1 Let record be a new MutationRecord object ...
             let record = match *attr_type {
@@ -233,8 +313,10 @@ impl MutationObserver {
         }
 
         // Step 5 Queue a mutation observer microtask.
-        let mutation_observers = ScriptThread::mutation_observers();
-        mutation_observers.queue_mutation_observer_microtask(cx);
+        if queued_any {
+            let mutation_observers = ScriptThread::mutation_observers();
+            mutation_observers.queue_mutation_observer_microtask(cx);
+        }
     }
 }
 
@@ -247,9 +329,7 @@ impl MutationObserverMethods<crate::DomTypeHolder> for MutationObserver {
         callback: RootedCallback<MutationCallback>,
     ) -> Fallible<DomRoot<MutationObserver>> {
         global.set_exists_mut_observer();
-        let observer = MutationObserver::new_with_proto(cx, global, proto, callback);
-        ScriptThread::mutation_observers().add_mutation_observer(&observer);
-        Ok(observer)
+        Ok(MutationObserver::new_with_proto(cx, global, proto, callback))
     }
 
     /// <https://dom.spec.whatwg.org/#dom-mutationobserver-observe>
@@ -303,30 +383,32 @@ impl MutationObserverMethods<crate::DomTypeHolder> for MutationObserver {
         }
 
         // Step 7
-        let add_new_observer = {
-            let mut replaced = false;
-            for registered in &mut *target.registered_mutation_observers_mut() {
-                if registered.observer != self {
-                    continue;
-                }
-                // TODO: remove matching transient registered observers
-                registered.options.attribute_old_value = attribute_old_value;
-                registered.options.attributes = attributes;
-                registered.options.character_data = character_data;
-                registered.options.character_data_old_value = character_data_old_value;
-                registered.options.child_list = child_list;
-                registered.options.subtree = subtree;
-                registered
-                    .options
-                    .attribute_filter
-                    .clone_from(&attribute_filter);
-                replaced = true;
+        let mut replaced = false;
+        for registered in &mut *target.registered_mutation_observers_mut() {
+            if registered.observer != self || registered.source_node.is_some() {
+                continue;
             }
-            !replaced
-        };
+            registered.options.attribute_old_value = attribute_old_value;
+            registered.options.attributes = attributes;
+            registered.options.character_data = character_data;
+            registered.options.character_data_old_value = character_data_old_value;
+            registered.options.child_list = child_list;
+            registered.options.subtree = subtree;
+            registered
+                .options
+                .attribute_filter
+                .clone_from(&attribute_filter);
+            replaced = true;
+        }
 
-        // Step 8
-        if add_new_observer {
+        if replaced {
+            self.node_list.borrow_mut().retain(|node| {
+                let node = node.as_rooted();
+                node.remove_transient_mutation_observers(self, Some(target));
+                node.has_mutation_observer(self)
+            });
+        } else {
+            // Step 8
             target.add_mutation_observer(RegisteredObserver {
                 observer: Dom::from_ref(self),
                 options: ObserverOptions {
@@ -338,9 +420,10 @@ impl MutationObserverMethods<crate::DomTypeHolder> for MutationObserver {
                     attribute_filter,
                     child_list,
                 },
+                source_node: None,
             });
 
-            self.node_list.borrow_mut().push(Dom::from_ref(target));
+            self.add_node(target);
         }
 
         Ok(())

@@ -202,6 +202,39 @@ pub(crate) struct BlockContainerBuilder<'dom, 'style> {
     display_contents_shared_styles: Vec<SharedInlineStyles>,
 }
 
+enum PreparedBlockContainer<'dom> {
+    Ready(BlockContainer),
+    Jobs(Vec<BlockLevelJob<'dom>>),
+}
+
+fn prepare_block_container<'dom>(
+    context: &LayoutContext,
+    info: &NodeAndStyleInfo<'dom>,
+    contents: NonReplacedContents,
+    propagated_data: PropagatedBoxTreeData,
+    is_list_item: bool,
+) -> PreparedBlockContainer<'dom> {
+    let mut builder = BlockContainerBuilder::new(context, info, propagated_data);
+
+    if is_list_item &&
+        let Some((marker_info, marker_contents)) = crate::lists::make_marker(context, info)
+    {
+        match marker_info.style.get_list_style_position() {
+            ListStylePosition::Inside => {
+                builder.handle_list_item_marker_inside(&marker_info, marker_contents)
+            },
+            ListStylePosition::Outside => builder.handle_list_item_marker_outside(
+                &marker_info,
+                marker_contents,
+                info.style.clone(),
+            ),
+        }
+    }
+
+    contents.traverse(context, info, &mut builder);
+    builder.into_prepared()
+}
+
 impl BlockContainer {
     pub fn construct(
         context: &LayoutContext,
@@ -210,25 +243,10 @@ impl BlockContainer {
         propagated_data: PropagatedBoxTreeData,
         is_list_item: bool,
     ) -> BlockContainer {
-        let mut builder = BlockContainerBuilder::new(context, info, propagated_data);
-
-        if is_list_item &&
-            let Some((marker_info, marker_contents)) = crate::lists::make_marker(context, info)
-        {
-            match marker_info.style.get_list_style_position() {
-                ListStylePosition::Inside => {
-                    builder.handle_list_item_marker_inside(&marker_info, marker_contents)
-                },
-                ListStylePosition::Outside => builder.handle_list_item_marker_outside(
-                    &marker_info,
-                    marker_contents,
-                    info.style.clone(),
-                ),
-            }
+        match prepare_block_container(context, info, contents, propagated_data, is_list_item) {
+            PreparedBlockContainer::Ready(container) => container,
+            PreparedBlockContainer::Jobs(jobs) => finish_block_level_jobs(context, jobs),
         }
-
-        contents.traverse(context, info, &mut builder);
-        builder.finish()
     }
 }
 
@@ -283,7 +301,7 @@ impl<'dom, 'style> BlockContainerBuilder<'dom, 'style> {
         )
     }
 
-    pub(crate) fn finish(mut self) -> BlockContainer {
+    fn into_prepared(mut self) -> PreparedBlockContainer<'dom> {
         debug_assert!(!self.currently_processing_inline_box());
 
         self.finish_anonymous_table_if_needed();
@@ -293,28 +311,26 @@ impl<'dom, 'style> BlockContainerBuilder<'dom, 'style> {
             // and child blocks OR this block was a single inline formatting context. In the latter case, we
             // just return the inline formatting context as the block itself.
             if self.block_level_boxes.is_empty() {
-                return BlockContainer::InlineFormattingContext(inline_formatting_context);
+                return PreparedBlockContainer::Ready(BlockContainer::InlineFormattingContext(
+                    inline_formatting_context,
+                ));
             }
             self.push_block_level_job_for_inline_formatting_context(inline_formatting_context);
         }
 
-        let context = self.context;
-        let block_level_boxes = if self
-            .context
-            .should_parallelize(self.block_level_boxes.len())
-        {
-            self.block_level_boxes
-                .into_par_iter()
-                .map(|block_level_job| block_level_job.finish(context))
-                .collect()
+        if self.block_level_boxes.is_empty() {
+            PreparedBlockContainer::Ready(BlockContainer::BlockLevelBoxes(Vec::new()))
         } else {
-            self.block_level_boxes
-                .into_iter()
-                .map(|block_level_job| block_level_job.finish(context))
-                .collect()
-        };
+            PreparedBlockContainer::Jobs(self.block_level_boxes)
+        }
+    }
 
-        BlockContainer::BlockLevelBoxes(block_level_boxes)
+    pub(crate) fn finish(self) -> BlockContainer {
+        let context = self.context;
+        match self.into_prepared() {
+            PreparedBlockContainer::Ready(container) => container,
+            PreparedBlockContainer::Jobs(jobs) => finish_block_level_jobs(context, jobs),
+        }
     }
 
     fn finish_anonymous_table_if_needed(&mut self) {
@@ -741,30 +757,181 @@ impl<'dom> BlockContainerBuilder<'dom, '_> {
     }
 }
 
+fn cached_block_level_box(box_slot: &BoxSlot<'_>) -> Option<ArcRefCell<BlockLevelBox>> {
+    match &*box_slot.slot.borrow() {
+        Some(LayoutBox::BlockLevel(block_level_box)) => Some(block_level_box.clone()),
+        _ => None,
+    }
+}
+
+fn wrap_same_fc_block(
+    info: &NodeAndStyleInfo<'_>,
+    box_slot: BoxSlot<'_>,
+    contents: BlockContainer,
+) -> ArcRefCell<BlockLevelBox> {
+    let contains_floats = contents.contains_floats();
+    let base = LayoutBoxBase::new(info.into(), info.style.clone());
+    base.set_subtree_size(contents.subtree_size() + 1);
+
+    let block_level_box = ArcRefCell::new(BlockLevelBox::SameFormattingContextBlock(
+        SameFormattingContextBlock::new(base, contents, contains_floats),
+    ));
+    box_slot.set(LayoutBox::BlockLevel(block_level_box.clone()));
+    block_level_box
+}
+
+/// Finish a vector of block-level jobs iteratively on a heap workstack so deeply nested
+/// `SameFormattingContextBlock` DOM/Shadow DOM chains cannot overflow the call stack.
+fn finish_block_level_jobs<'dom>(
+    context: &LayoutContext,
+    root_jobs: Vec<BlockLevelJob<'dom>>,
+) -> BlockContainer {
+    if context.should_parallelize(root_jobs.len()) {
+        let block_level_boxes = root_jobs
+            .into_par_iter()
+            .map(|block_level_job| block_level_job.finish(context))
+            .collect();
+        return BlockContainer::BlockLevelBoxes(block_level_boxes);
+    }
+
+    struct PendingSameFcBlock<'dom> {
+        info: NodeAndStyleInfo<'dom>,
+        box_slot: BoxSlot<'dom>,
+    }
+
+    struct PendingContainerFrame<'dom> {
+        parent: Option<PendingSameFcBlock<'dom>>,
+        remaining_jobs: std::vec::IntoIter<BlockLevelJob<'dom>>,
+        completed_boxes: Vec<ArcRefCell<BlockLevelBox>>,
+    }
+
+    let root_cap = root_jobs.len();
+    let mut stack = vec![PendingContainerFrame {
+        parent: None,
+        remaining_jobs: root_jobs.into_iter(),
+        completed_boxes: Vec::with_capacity(root_cap),
+    }];
+
+    while let Some(frame) = stack.last_mut() {
+        if let Some(job) = frame.remaining_jobs.next() {
+            if let Some(block_level_box) = cached_block_level_box(&job.box_slot) {
+                frame.completed_boxes.push(block_level_box);
+                continue;
+            }
+
+            if matches!(
+                &job.kind,
+                BlockLevelCreator::SameFormattingContextBlock(
+                    IntermediateBlockContainer::Deferred { .. }
+                )
+            ) {
+                let BlockLevelJob {
+                    info,
+                    box_slot,
+                    kind,
+                    ..
+                } = job;
+                let BlockLevelCreator::SameFormattingContextBlock(
+                    IntermediateBlockContainer::Deferred {
+                        contents,
+                        propagated_data,
+                        is_list_item,
+                    },
+                ) = kind
+                else {
+                    unreachable!();
+                };
+                match prepare_block_container(context, &info, contents, propagated_data, is_list_item)
+                {
+                    PreparedBlockContainer::Ready(container) => {
+                        frame
+                            .completed_boxes
+                            .push(wrap_same_fc_block(&info, box_slot, container));
+                    },
+                    PreparedBlockContainer::Jobs(child_jobs) => {
+                        if context.should_parallelize(child_jobs.len()) {
+                            let child_boxes = child_jobs
+                                .into_par_iter()
+                                .map(|child_job| child_job.finish(context))
+                                .collect();
+                            frame.completed_boxes.push(wrap_same_fc_block(
+                                &info,
+                                box_slot,
+                                BlockContainer::BlockLevelBoxes(child_boxes),
+                            ));
+                        } else {
+                            let child_cap = child_jobs.len();
+                            stack.push(PendingContainerFrame {
+                                parent: Some(PendingSameFcBlock { info, box_slot }),
+                                remaining_jobs: child_jobs.into_iter(),
+                                completed_boxes: Vec::with_capacity(child_cap),
+                            });
+                        }
+                    },
+                }
+            } else {
+                frame.completed_boxes.push(job.finish_non_deferred(context));
+            }
+        } else {
+            let finished = stack.pop().expect("PendingContainerFrame stack non-empty");
+            let container = BlockContainer::BlockLevelBoxes(finished.completed_boxes);
+            if let Some(parent) = finished.parent {
+                let block_level_box = wrap_same_fc_block(&parent.info, parent.box_slot, container);
+                stack
+                    .last_mut()
+                    .expect("parent PendingContainerFrame exists")
+                    .completed_boxes
+                    .push(block_level_box);
+            } else {
+                return container;
+            }
+        }
+    }
+
+    unreachable!("PendingContainerFrame root frame always returns")
+}
+
 impl BlockLevelJob<'_> {
     fn finish(self, context: &LayoutContext) -> ArcRefCell<BlockLevelBox> {
-        let info = &self.info;
-
         // If this `BlockLevelBox` exists, it has been laid out before and is
         // reusable.
-        if let Some(block_level_box) = match &*self.box_slot.slot.borrow() {
-            Some(LayoutBox::BlockLevel(block_level_box)) => Some(block_level_box.clone()),
-            _ => None,
-        } {
+        if let Some(block_level_box) = cached_block_level_box(&self.box_slot) {
             return block_level_box;
         }
 
+        if let BlockLevelCreator::SameFormattingContextBlock(
+            IntermediateBlockContainer::Deferred {
+                contents,
+                propagated_data,
+                is_list_item,
+            },
+        ) = self.kind
+        {
+            let contents = BlockContainer::construct(
+                context,
+                &self.info,
+                contents,
+                propagated_data,
+                is_list_item,
+            );
+            return wrap_same_fc_block(&self.info, self.box_slot, contents);
+        }
+
+        self.finish_non_deferred(context)
+    }
+
+    fn finish_non_deferred(self, context: &LayoutContext) -> ArcRefCell<BlockLevelBox> {
+        if let BlockLevelCreator::SameFormattingContextBlock(
+            IntermediateBlockContainer::InlineFormattingContext(contents),
+        ) = self.kind
+        {
+            return wrap_same_fc_block(&self.info, self.box_slot, contents);
+        }
+
+        let info = &self.info;
         let block_level_box = match self.kind {
-            BlockLevelCreator::SameFormattingContextBlock(intermediate_block_container) => {
-                let contents = intermediate_block_container.finish(context, info);
-                let contains_floats = contents.contains_floats();
-
-                let base = LayoutBoxBase::new(info.into(), info.style.clone());
-                base.set_subtree_size(contents.subtree_size() + 1);
-
-                ArcRefCell::new(BlockLevelBox::SameFormattingContextBlock(
-                    SameFormattingContextBlock::new(base, contents, contains_floats),
-                ))
+            BlockLevelCreator::SameFormattingContextBlock(_) => {
+                unreachable!("SameFormattingContextBlock handled before finish_non_deferred")
             },
             BlockLevelCreator::Independent {
                 display_inside,
@@ -831,18 +998,5 @@ impl BlockLevelJob<'_> {
         self.box_slot
             .set(LayoutBox::BlockLevel(block_level_box.clone()));
         block_level_box
-    }
-}
-
-impl IntermediateBlockContainer {
-    fn finish(self, context: &LayoutContext, info: &NodeAndStyleInfo<'_>) -> BlockContainer {
-        match self {
-            IntermediateBlockContainer::Deferred {
-                contents,
-                propagated_data,
-                is_list_item,
-            } => BlockContainer::construct(context, info, contents, propagated_data, is_list_item),
-            IntermediateBlockContainer::InlineFormattingContext(block_container) => block_container,
-        }
     }
 }

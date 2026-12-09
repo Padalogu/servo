@@ -170,6 +170,79 @@ impl HTMLElement {
         eventtarget.is::<HTMLBodyElement>() || eventtarget.is::<HTMLFrameSetElement>()
     }
 
+    /// Forward `Window`-owned event handler content attributes on `<body>` and `<frameset>`
+    /// elements to the document's `Window`, returning `false` if handled here.
+    pub(crate) fn forward_window_event_handler_attribute(
+        &self,
+        cx: &mut JSContext,
+        attr: AttrRef<'_>,
+        mutation: AttributeMutation,
+    ) -> bool {
+        let name = attr.local_name();
+        if !name.starts_with("on") {
+            return true;
+        }
+        // https://html.spec.whatwg.org/multipage/
+        // #event-handlers-on-elements,-document-objects,-and-window-objects:event-handlers-6
+        let is_window_forwarded = matches!(
+            name,
+            &local_name!("onafterprint") |
+                &local_name!("onbeforeprint") |
+                &local_name!("onbeforeunload") |
+                &local_name!("onblur") |
+                &local_name!("onerror") |
+                &local_name!("onfocus") |
+                &local_name!("onhashchange") |
+                &local_name!("onload") |
+                &local_name!("onlanguagechange") |
+                &local_name!("onmessage") |
+                &local_name!("onmessageerror") |
+                &local_name!("onoffline") |
+                &local_name!("ononline") |
+                &local_name!("onpagehide") |
+                &local_name!("onpagereveal") |
+                &local_name!("onpageshow") |
+                &local_name!("onpageswap") |
+                &local_name!("onpopstate") |
+                &local_name!("onrejectionhandled") |
+                &local_name!("onresize") |
+                &local_name!("onscroll") |
+                &local_name!("onstorage") |
+                &local_name!("onunhandledrejection") |
+                &local_name!("onunload")
+        );
+        if !is_window_forwarded {
+            return true;
+        }
+        let document = self.owner_document();
+        if document.has_browsing_context() {
+            // https://html.spec.whatwg.org/multipage/webappapis.html
+            // #event-handler-attributes%3Aevent-handler-content-attributes-3
+            // This matches the `has_browsing_context()` check done by the
+            // `window_event_handlers!(ForwardToWindow)` macro for WebIDL attributes.
+            let window = document.window();
+            let evtarget = window.upcast::<EventTarget>(); // forwarded event
+            let event_name = &name[2..];
+            match mutation {
+                AttributeMutation::Set(_) => {
+                    let source = &**attr.value();
+                    let source_line = 1; // TODO(#9604) obtain current JS execution line
+                    evtarget.set_event_handler_uncompiled(
+                        cx,
+                        window.get_url(),
+                        source_line,
+                        event_name,
+                        source,
+                    );
+                },
+                AttributeMutation::Removed => {
+                    evtarget.set_event_handler_common::<EventHandlerNonNull>(cx, event_name, None);
+                },
+            }
+        }
+        false
+    }
+
     /// Calls into the layout engine to generate a plain text representation
     /// of a [`HTMLElement`] as specified when getting the `.innerText` or
     /// `.outerText` in JavaScript.`

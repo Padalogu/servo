@@ -13,6 +13,7 @@ pub mod geolocation;
 pub mod input_events;
 pub mod resources;
 pub mod user_contents;
+pub mod webauthn;
 pub mod webdriver;
 
 use std::collections::HashMap;
@@ -54,6 +55,7 @@ pub use crate::embedder_controls::*;
 pub use crate::geolocation::*;
 pub use crate::input_events::*;
 use crate::user_contents::UserContentManagerId;
+pub use crate::webauthn::*;
 pub use crate::webdriver::*;
 
 /// A point in a `WebView`, either expressed in device pixels or page pixels.
@@ -563,6 +565,20 @@ pub enum EmbedderMsg {
     InputEventsHandled(WebViewId, Vec<InputEventOutcome>),
     /// Send the embedder an accessibility tree update.
     AccessibilityTreeUpdate(WebViewId, TreeUpdate, Epoch),
+    /// Request WebAuthn credential creation (`navigator.credentials.create({ publicKey })`).
+    WebAuthnCreateCredential(
+        WebViewId,
+        WebAuthnMakeCredentialOptions,
+        GenericCallback<WebAuthnCreateResult>,
+    ),
+    /// Request WebAuthn assertion (`navigator.credentials.get({ publicKey })`).
+    WebAuthnGetAssertion(
+        WebViewId,
+        WebAuthnGetAssertionOptions,
+        GenericCallback<WebAuthnGetResult>,
+    ),
+    /// Query whether a user-verifying platform authenticator is available.
+    WebAuthnIsUvpaa(WebViewId, GenericCallback<bool>),
 }
 
 impl Debug for EmbedderMsg {

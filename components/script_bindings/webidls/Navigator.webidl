@@ -95,3 +95,14 @@ partial interface Navigator {
     sequence<MediaKeySystemConfiguration> supportedConfigurations
   );
 };
+
+// https://w3c.github.io/webdriver/#dom-navigatorautomationinformation
+interface mixin NavigatorAutomationInformation {
+  readonly attribute boolean webdriver;
+};
+Navigator includes NavigatorAutomationInformation;
+
+// https://w3c.github.io/pointerevents/#extensions-to-the-navigator-interface
+partial interface Navigator {
+  readonly attribute long maxTouchPoints;
+};

@@ -109,6 +109,10 @@ impl SpecificCSSRule for CSSMediaRule {
         let guard = self.css_condition_rule.shared_lock().read();
         self.media_rule.borrow().to_css_string(&guard).into()
     }
+
+    fn deparent_children(&self) {
+        self.css_condition_rule.deparent_children();
+    }
 }
 
 impl CSSMediaRuleMethods<crate::DomTypeHolder> for CSSMediaRule {

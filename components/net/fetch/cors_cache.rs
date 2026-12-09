@@ -83,7 +83,7 @@ impl CorsCacheEntry {
 }
 
 /// <https://fetch.spec.whatwg.org/#request-determine-the-network-partition-key>
-fn network_partition_key_for_request(request: &Request) -> NetworkPartitionKey {
+pub(crate) fn network_partition_key_for_request(request: &Request) -> NetworkPartitionKey {
     // Step 1. If request’s reserved client is non-null,
     // then return the result of determining the network partition key
     // given request’s reserved client.

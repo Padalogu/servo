@@ -3,7 +3,7 @@
  * file, You can obtain one at https://mozilla.org/MPL/2.0/. */
 
 use std::collections::{BTreeMap, HashMap, VecDeque};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, LazyLock, Mutex, Once};
 
 use glib::subclass::prelude::*;
@@ -21,6 +21,7 @@ use url::Url;
 const MSE_APPSRC_MAX_BYTES: u64 = 8 * 1024 * 1024; // 8 MiB per SourceBuffer track.
 
 static REGISTER_MSE_SRC: Once = Once::new();
+static NEXT_APPEND_PIPELINE_ID: AtomicU64 = AtomicU64::new(1);
 
 fn secs_to_clocktime(secs: f64) -> Option<gstreamer::ClockTime> {
     if !secs.is_finite() || secs < 0.0 {
@@ -36,6 +37,20 @@ fn infer_kind_from_mime(mime_type: &str) -> Option<MseTrackKind> {
     } else if lower.starts_with("video/") {
         Some(MseTrackKind::Video)
     } else if lower.starts_with("text/") {
+        Some(MseTrackKind::Text)
+    } else {
+        None
+    }
+}
+
+fn infer_kind_from_caps(caps: &gstreamer::CapsRef) -> Option<MseTrackKind> {
+    let structure = caps.structure(0)?;
+    let name = structure.name().as_str();
+    if name.starts_with("video/") {
+        Some(MseTrackKind::Video)
+    } else if name.starts_with("audio/") {
+        Some(MseTrackKind::Audio)
+    } else if name.starts_with("text/") || name.starts_with("subpicture/") {
         Some(MseTrackKind::Text)
     } else {
         None
@@ -97,14 +112,368 @@ fn contains_top_level_box(bytes: &[u8], target: [u8; 4]) -> bool {
     false
 }
 
-struct TrackEntry {
-    id: u32,
+struct AppendOutputSlot {
+    kind: Option<MseTrackKind>,
+    out_appsrc: gstreamer_app::AppSrc,
+    need_segment: bool,
+    last_caps: Option<gstreamer::Caps>,
+    eos_sent: bool,
+}
+
+struct AppendInner {
+    target_start: gstreamer::ClockTime,
+    rate: f64,
+    slots: Vec<AppendOutputSlot>,
+    eos_requested: bool,
+}
+
+struct AppendShared {
+    stopping: AtomicBool,
+    observer: Arc<Mutex<Option<Arc<Mutex<GenericCallback<PlayerEvent>>>>>>,
+    pre_exposure_seek_notify: Arc<Mutex<Option<f64>>>,
+    inner: Mutex<AppendInner>,
+}
+
+struct TrackAppendPipeline {
+    pipeline: gstreamer::Pipeline,
+    in_appsrc: gstreamer_app::AppSrc,
+    shared: Arc<AppendShared>,
+    started: AtomicBool,
+    has_pushed_bytes: AtomicBool,
+    bus_finished: Arc<AtomicBool>,
+}
+
+impl Drop for TrackAppendPipeline {
+    fn drop(&mut self) {
+        self.shared.stopping.store(true, Ordering::Release);
+        if let Some(bus) = self.pipeline.bus() {
+            bus.unset_sync_handler();
+        }
+        let _ = self.pipeline.set_state(gstreamer::State::Null);
+    }
+}
+
+impl TrackAppendPipeline {
+    fn new(
+        source_buffer_id: u32,
+        epoch: u64,
+        target_start: gstreamer::ClockTime,
+        rate: f64,
+        slots: &[(Option<MseTrackKind>, gstreamer_app::AppSrc)],
+        observer: Arc<Mutex<Option<Arc<Mutex<GenericCallback<PlayerEvent>>>>>>,
+        pre_exposure_seek_notify: Arc<Mutex<Option<f64>>>,
+    ) -> Result<Self, PlayerError> {
+        let pipe_id = NEXT_APPEND_PIPELINE_ID.fetch_add(1, Ordering::Relaxed);
+        let pipeline = gstreamer::Pipeline::new();
+
+        let in_appsrc = gstreamer::ElementFactory::make("appsrc")
+            .name(format!("mse-append-in-{source_buffer_id}-{epoch}-{pipe_id}"))
+            .build()
+            .map_err(|err| {
+                PlayerError::Backend(format!(
+                    "Could not create MSE append appsrc {source_buffer_id}: {err:?}"
+                ))
+            })?
+            .downcast::<gstreamer_app::AppSrc>()
+            .map_err(|_| PlayerError::Backend("Append input is not an AppSrc".into()))?;
+        in_appsrc.set_caps(None::<&gstreamer::Caps>);
+        in_appsrc.set_max_bytes(0);
+        in_appsrc.set_block(false);
+        in_appsrc.set_format(gstreamer::Format::Bytes);
+        in_appsrc.set_stream_type(gstreamer_app::AppStreamType::Stream);
+
+        let parsebin = gstreamer::ElementFactory::make("parsebin")
+            .name(format!("mse-append-parsebin-{source_buffer_id}-{epoch}-{pipe_id}"))
+            .build()
+            .map_err(|err| {
+                PlayerError::Backend(format!(
+                    "Could not create MSE parsebin {source_buffer_id}: {err:?}"
+                ))
+            })?;
+
+        pipeline
+            .add_many([in_appsrc.upcast_ref::<gstreamer::Element>(), &parsebin])
+            .map_err(|err| {
+                PlayerError::Backend(format!("Could not add MSE append elements: {err:?}"))
+            })?;
+        in_appsrc.link(&parsebin).map_err(|err| {
+            PlayerError::Backend(format!("Could not link MSE append appsrc->parsebin: {err:?}"))
+        })?;
+
+        let shared = Arc::new(AppendShared {
+            stopping: AtomicBool::new(false),
+            observer,
+            pre_exposure_seek_notify,
+            inner: Mutex::new(AppendInner {
+                target_start,
+                rate,
+                slots: slots
+                    .iter()
+                    .map(|(kind, appsrc)| AppendOutputSlot {
+                        kind: *kind,
+                        out_appsrc: appsrc.clone(),
+                        need_segment: true,
+                        last_caps: None,
+                        eos_sent: false,
+                    })
+                    .collect(),
+                eos_requested: false,
+            }),
+        });
+        let bus_finished = Arc::new(AtomicBool::new(false));
+
+        // Pipeline bus aggregates EOS across all appsink children (strictly after all demuxed
+        // samples are pushed) and also catches parse errors on non-container test inputs.
+        if let Some(bus) = pipeline.bus() {
+            let shared_bus = Arc::clone(&shared);
+            let bus_finished_cb = Arc::clone(&bus_finished);
+            bus.set_sync_handler(move |_, msg| {
+                if !shared_bus.stopping.load(Ordering::Acquire) {
+                    match msg.view() {
+                        gstreamer::MessageView::Eos(_) | gstreamer::MessageView::Error(_) => {
+                            bus_finished_cb.store(true, Ordering::Release);
+                            let eos_targets: Vec<gstreamer_app::AppSrc> = {
+                                let mut inner = shared_bus.inner.lock().unwrap();
+                                if inner.eos_requested {
+                                    inner
+                                        .slots
+                                        .iter_mut()
+                                        .filter(|s| !s.eos_sent)
+                                        .map(|s| {
+                                            s.eos_sent = true;
+                                            s.out_appsrc.clone()
+                                        })
+                                        .collect()
+                                } else {
+                                    Vec::new()
+                                }
+                            };
+                            for appsrc in eos_targets {
+                                let _ = appsrc.end_of_stream();
+                            }
+                        },
+                        _ => {},
+                    }
+                }
+                gstreamer::BusSyncReply::Drop
+            });
+        }
+
+        let pipe_weak = pipeline.downgrade();
+        let shared_pad = Arc::clone(&shared);
+        parsebin.connect_pad_added(move |_, src_pad| {
+            if shared_pad.stopping.load(Ordering::Acquire) {
+                return;
+            }
+            let Some(pipeline) = pipe_weak.upgrade() else {
+                return;
+            };
+            let Ok(sink_elem) = gstreamer::ElementFactory::make("appsink")
+                .name(format!("mse-append-sink-{}", src_pad.name()))
+                .build()
+            else {
+                return;
+            };
+            let Ok(appsink) = sink_elem.downcast::<gstreamer_app::AppSink>() else {
+                return;
+            };
+            appsink.set_property("sync", false);
+            appsink.set_property("async", false);
+            appsink.set_max_buffers(0);
+            appsink.set_drop(false);
+
+            let shared_sample = Arc::clone(&shared_pad);
+            appsink.set_callbacks(
+                gstreamer_app::AppSinkCallbacks::builder()
+                    .new_sample(move |sink| {
+                        if shared_sample.stopping.load(Ordering::Acquire) {
+                            return Err(gstreamer::FlowError::Flushing);
+                        }
+                        let sample = sink.pull_sample().map_err(|_| gstreamer::FlowError::Eos)?;
+                        let Some(buffer) = sample.buffer() else {
+                            return Ok(gstreamer::FlowSuccess::Ok);
+                        };
+                        let buf_copy = buffer.copy();
+                        let caps = sample.caps().map(|c| c.to_owned());
+                        let sample_kind = caps.as_ref().and_then(|c| infer_kind_from_caps(c.as_ref()));
+
+                        let push_info = {
+                            let mut inner = shared_sample.inner.lock().unwrap();
+                            if shared_sample.stopping.load(Ordering::Acquire) {
+                                None
+                            } else {
+                                let idx = inner
+                                    .slots
+                                    .iter()
+                                    .position(|slot| {
+                                        slot.kind.is_some() && slot.kind == sample_kind
+                                    })
+                                    .or_else(|| if !inner.slots.is_empty() { Some(0) } else { None });
+                                idx.map(|i| {
+                                    let target_start = inner.target_start;
+                                    let rate = inner.rate;
+                                    let slot = &mut inner.slots[i];
+                                    let caps_changed = caps.is_some() && slot.last_caps != caps;
+                                    if caps_changed {
+                                        slot.last_caps = caps.clone();
+                                    }
+                                    let need_sample = slot.need_segment || caps_changed;
+                                    let was_first_segment = slot.need_segment;
+                                    slot.need_segment = false;
+                                    (
+                                        slot.out_appsrc.clone(),
+                                        need_sample.then_some((target_start, rate)),
+                                        was_first_segment,
+                                    )
+                                })
+                            }
+                        };
+
+                        let Some((out_appsrc, seg_params, was_first_segment)) = push_info else {
+                            return Err(gstreamer::FlowError::Flushing);
+                        };
+
+                        let push_res = if let Some((start, rate)) = seg_params {
+                            let mut builder = gstreamer::Sample::builder().buffer(&buf_copy);
+                            if let Some(ref c) = caps {
+                                builder = builder.caps(c);
+                            }
+                            let mut seg = gstreamer::FormattedSegment::<gstreamer::ClockTime>::new();
+                            seg.set_rate(rate);
+                            seg.set_start(start);
+                            seg.set_time(start);
+                            seg.set_position(start);
+                            builder = builder.segment(&seg);
+                            let out_sample = builder.build();
+                            out_appsrc.push_sample(&out_sample)
+                        } else {
+                            out_appsrc.push_buffer(buf_copy)
+                        };
+
+                        match push_res {
+                            Ok(_) => {
+                                if was_first_segment
+                                    && let Some(target_secs) =
+                                        shared_sample.pre_exposure_seek_notify.lock().unwrap().take()
+                                {
+                                    send_player_event(
+                                        &shared_sample.observer,
+                                        PlayerEvent::SeekDone(target_secs),
+                                    );
+                                }
+                                Ok(gstreamer::FlowSuccess::Ok)
+                            },
+                            Err(gstreamer::FlowError::Flushing) => {
+                                Err(gstreamer::FlowError::Flushing)
+                            },
+                            Err(_) => Err(gstreamer::FlowError::Eos),
+                        }
+                    })
+                    .build(),
+            );
+
+            if pipeline.add(&appsink).is_err() {
+                return;
+            }
+            let _ = appsink.sync_state_with_parent();
+            if let Some(sink_pad) = appsink.static_pad("sink") {
+                let _ = src_pad.link(&sink_pad);
+            }
+        });
+
+        Ok(Self {
+            pipeline,
+            in_appsrc,
+            shared,
+            started: AtomicBool::new(false),
+            has_pushed_bytes: AtomicBool::new(false),
+            bus_finished,
+        })
+    }
+
+    fn start(&self) {
+        if !self.shared.stopping.load(Ordering::Acquire) &&
+            !self.started.load(Ordering::Acquire) &&
+            !self.started.swap(true, Ordering::AcqRel)
+        {
+            let _ = self.pipeline.set_state(gstreamer::State::Playing);
+        }
+    }
+
+    fn push_bytes(&self, data: Vec<u8>) -> Result<(), PlayerError> {
+        if data.is_empty() || self.shared.stopping.load(Ordering::Acquire) {
+            return Ok(());
+        }
+        self.start();
+        self.has_pushed_bytes.store(true, Ordering::Release);
+        let buffer = gstreamer::Buffer::from_slice(data);
+        match self.in_appsrc.push_buffer(buffer) {
+            Ok(_) | Err(gstreamer::FlowError::Flushing) => Ok(()),
+            Err(gstreamer::FlowError::Eos) if self.shared.stopping.load(Ordering::Acquire) => {
+                Ok(())
+            },
+            Err(_) => Err(PlayerError::BufferPushFailed),
+        }
+    }
+
+    fn end_input(&self) -> Vec<gstreamer_app::AppSrc> {
+        {
+            let mut inner = self.shared.inner.lock().unwrap();
+            inner.eos_requested = true;
+        }
+        let pushed = self.has_pushed_bytes.load(Ordering::Acquire);
+        if pushed {
+            let _ = self.in_appsrc.end_of_stream();
+        }
+        if !pushed || self.bus_finished.load(Ordering::Acquire) {
+            let mut inner = self.shared.inner.lock().unwrap();
+            inner
+                .slots
+                .iter_mut()
+                .filter(|s| !s.eos_sent)
+                .map(|s| {
+                    s.eos_sent = true;
+                    s.out_appsrc.clone()
+                })
+                .collect()
+        } else {
+            Vec::new()
+        }
+    }
+
+    fn stop(&self) {
+        self.shared.stopping.store(true, Ordering::Release);
+        let _ = self
+            .in_appsrc
+            .send_event(gstreamer::event::FlushStart::new());
+        let _ = self.in_appsrc.end_of_stream();
+        if let Some(bus) = self.pipeline.bus() {
+            bus.unset_sync_handler();
+        }
+        let _ = self.pipeline.set_state(gstreamer::State::Null);
+    }
+}
+
+struct TrackOutput {
+    slot_idx: usize,
     kind: Option<MseTrackKind>,
     appsrc: gstreamer_app::AppSrc,
     ghost_pad: Option<gstreamer::GhostPad>,
+    flushed_epoch: u64,
+}
+
+impl TrackOutput {
+    fn is_exposed(&self) -> bool {
+        self.ghost_pad.is_some()
+    }
+}
+
+struct TrackEntry {
+    id: u32,
+    outputs: Vec<TrackOutput>,
+    append_pipeline: Option<Arc<TrackAppendPipeline>>,
     pending_buffers: VecDeque<Vec<u8>>,
     has_data: bool,
-    flushed_epoch: u64,
     dirty_since_flush: bool,
     ended: bool,
     encryption_info: HashMap<u32, TrackEncryptionInfo>,
@@ -113,23 +482,45 @@ struct TrackEntry {
     pending_eos: bool,
 }
 
-#[derive(Default)]
 struct SourceState {
     tracks: BTreeMap<u32, TrackEntry>,
-    committed_tracks: BTreeMap<u32, Option<MseTrackKind>>,
+    committed_tracks: BTreeMap<u32, Vec<MseTrackKind>>,
     tracks_committed: bool,
     pads_finalized: bool,
     duration_set: bool,
     duration: Option<f64>,
     live_seekable_range: Option<(f64, f64)>,
     seek_epoch: u64,
+    seek_target: gstreamer::ClockTime,
+    seek_rate: f64,
     last_seek_seqnum: Option<gstreamer::Seqnum>,
     pending_seek: Option<f64>,
     clearkey_store: Option<ClearKeyStore>,
 }
 
+impl Default for SourceState {
+    fn default() -> Self {
+        Self {
+            tracks: BTreeMap::new(),
+            committed_tracks: BTreeMap::new(),
+            tracks_committed: false,
+            pads_finalized: false,
+            duration_set: false,
+            duration: None,
+            live_seekable_range: None,
+            seek_epoch: 0,
+            seek_target: gstreamer::ClockTime::ZERO,
+            seek_rate: 1.0,
+            last_seek_seqnum: None,
+            pending_seek: None,
+            clearkey_store: None,
+        }
+    }
+}
+
 struct ExposedPadSpec {
     id: u32,
+    slot_idx: usize,
     kind: Option<MseTrackKind>,
     appsrc: gstreamer_app::AppSrc,
 }
@@ -181,91 +572,18 @@ mod imp {
         cat: gstreamer::DebugCategory,
         state: Mutex<SourceState>,
         observer: Arc<Mutex<Option<Arc<Mutex<GenericCallback<PlayerEvent>>>>>>,
+        pre_exposure_seek_notify: Arc<Mutex<Option<f64>>>,
         stopping: Arc<AtomicBool>,
     }
 
     impl ServoMediaSourceSrc {
-        pub fn set_observer(&self, observer: Arc<Mutex<GenericCallback<PlayerEvent>>>) {
-            if !self.stopping.load(Ordering::Acquire) {
-                *self.observer.lock().unwrap() = Some(observer);
-            }
-        }
-
-        pub fn duration(&self) -> Option<f64> {
-            self.state.lock().unwrap().duration
-        }
-
-        pub fn has_explicit_duration(&self) -> bool {
-            self.state.lock().unwrap().duration_set
-        }
-
-        pub fn prepare_stop(&self) {
-            self.stopping.store(true, Ordering::Release);
-            *self.observer.lock().unwrap() = None;
-            let appsrcs: Vec<(gstreamer_app::AppSrc, bool)> = {
-                let mut state = self.state.lock().unwrap();
-                let mut list = Vec::with_capacity(state.tracks.len());
-                for track in state.tracks.values_mut() {
-                    track.pending_buffers.clear();
-                    track.pending_encrypted.clear();
-                    track.waiting_for_key = false;
-                    track.pending_eos = false;
-                    track.ended = true;
-                    list.push((track.appsrc.clone(), track.ghost_pad.is_some()));
-                }
-                list
-            };
-            for (appsrc, is_exposed) in appsrcs {
-                appsrc.set_callbacks(gstreamer_app::AppSrcCallbacks::builder().build());
-                appsrc.send_event(gstreamer::event::FlushStart::new());
-                let _ = appsrc.end_of_stream();
-                if !is_exposed {
-                    let _ = appsrc.set_state(gstreamer::State::Null);
-                }
-            }
-        }
-
-        pub fn live_seekable_range(&self) -> Option<(f64, f64)> {
-            self.state.lock().unwrap().live_seekable_range
-        }
-
-        pub fn pads_finalized(&self) -> bool {
-            self.state.lock().unwrap().pads_finalized
-        }
-
-        pub fn notify_seek(&self, target_secs: f64) {
-            {
-                let mut state = self.state.lock().unwrap();
-                state.pending_seek = Some(target_secs);
-            }
-            send_player_event(&self.observer, PlayerEvent::MseSeek(target_secs));
-        }
-
-        pub fn is_seek_in_range(&self, time: f64) -> bool {
-            if !time.is_finite() || time < 0.0 {
-                return false;
-            }
-            let state = self.state.lock().unwrap();
-            if let Some((start, end)) = state.live_seekable_range {
-                return time >= start - 1e-6 && time <= end + 1e-6;
-            }
-            if let Some(dur) = state.duration {
-                return time <= dur + 1e-6;
-            }
-            true
-        }
-
-        pub fn add_source_buffer(&self, id: u32, mime_type: &str) -> Result<(), PlayerError> {
-            if self.stopping.load(Ordering::Acquire) {
-                return Ok(());
-            }
-            let mut state = self.state.lock().unwrap();
-            if state.tracks.contains_key(&id) {
-                return Ok(());
-            }
-
+        fn build_output_appsrc(
+            &self,
+            id: u32,
+            slot_idx: usize,
+        ) -> Result<gstreamer_app::AppSrc, PlayerError> {
             let appsrc = gstreamer::ElementFactory::make("appsrc")
-                .name(format!("mse-appsrc-{id}"))
+                .name(format!("mse-appsrc-{id}-{slot_idx}"))
                 .build()
                 .map_err(|err| {
                     PlayerError::Backend(format!("Could not create MSE appsrc {id}: {err:?}"))
@@ -276,8 +594,10 @@ mod imp {
             appsrc.set_caps(None::<&gstreamer::Caps>);
             appsrc.set_max_bytes(MSE_APPSRC_MAX_BYTES);
             appsrc.set_block(false);
-            appsrc.set_format(gstreamer::Format::Bytes);
+            appsrc.set_format(gstreamer::Format::Time);
             appsrc.set_stream_type(gstreamer_app::AppStreamType::Stream);
+            appsrc.set_property("is-live", false);
+            appsrc.set_property("handle-segment-change", true);
 
             let observer_need = self.observer.clone();
             let observer_enough = self.observer.clone();
@@ -300,19 +620,190 @@ mod imp {
                     })
                     .build(),
             );
+            Ok(appsrc)
+        }
+
+        fn build_track_append_pipeline(
+            &self,
+            track: &mut TrackEntry,
+            seek_epoch: u64,
+            target_start: gstreamer::ClockTime,
+            rate: f64,
+        ) -> Result<Arc<TrackAppendPipeline>, PlayerError> {
+            let slots: Vec<(Option<MseTrackKind>, gstreamer_app::AppSrc)> = track
+                .outputs
+                .iter()
+                .map(|o| (o.kind, o.appsrc.clone()))
+                .collect();
+            let ap = TrackAppendPipeline::new(
+                track.id,
+                seek_epoch,
+                target_start,
+                rate,
+                &slots,
+                self.observer.clone(),
+                self.pre_exposure_seek_notify.clone(),
+            )?;
+            let arc = Arc::new(ap);
+            track.append_pipeline = Some(arc.clone());
+            Ok(arc)
+        }
+
+        pub fn set_observer(&self, observer: Arc<Mutex<GenericCallback<PlayerEvent>>>) {
+            if !self.stopping.load(Ordering::Acquire) {
+                *self.observer.lock().unwrap() = Some(observer);
+            }
+        }
+
+        pub fn duration(&self) -> Option<f64> {
+            self.state.lock().unwrap().duration
+        }
+
+        pub fn has_explicit_duration(&self) -> bool {
+            self.state.lock().unwrap().duration_set
+        }
+
+        pub fn prepare_stop(&self) {
+            self.stopping.store(true, Ordering::Release);
+            *self.observer.lock().unwrap() = None;
+            *self.pre_exposure_seek_notify.lock().unwrap() = None;
+            let (appsrcs, pipelines): (
+                Vec<(gstreamer_app::AppSrc, bool)>,
+                Vec<Arc<TrackAppendPipeline>>,
+            ) = {
+                let mut state = self.state.lock().unwrap();
+                let mut list = Vec::with_capacity(state.tracks.len());
+                let mut pipe_list = Vec::with_capacity(state.tracks.len());
+                for track in state.tracks.values_mut() {
+                    track.pending_buffers.clear();
+                    track.pending_encrypted.clear();
+                    track.waiting_for_key = false;
+                    track.pending_eos = false;
+                    track.ended = true;
+                    if let Some(ap) = track.append_pipeline.take() {
+                        pipe_list.push(ap);
+                    }
+                    for out in &track.outputs {
+                        list.push((out.appsrc.clone(), out.ghost_pad.is_some()));
+                    }
+                }
+                (list, pipe_list)
+            };
+            for (appsrc, _) in &appsrcs {
+                appsrc.set_callbacks(gstreamer_app::AppSrcCallbacks::builder().build());
+                appsrc.send_event(gstreamer::event::FlushStart::new());
+            }
+            for ap in pipelines {
+                ap.stop();
+            }
+            for (appsrc, is_exposed) in appsrcs {
+                let _ = appsrc.end_of_stream();
+                if !is_exposed {
+                    let _ = appsrc.set_state(gstreamer::State::Null);
+                }
+            }
+        }
+
+        pub fn live_seekable_range(&self) -> Option<(f64, f64)> {
+            self.state.lock().unwrap().live_seekable_range
+        }
+
+        pub fn pads_finalized(&self) -> bool {
+            self.state.lock().unwrap().pads_finalized
+        }
+
+        pub fn notify_seek(&self, target_secs: f64) {
+            let target_ct = secs_to_clocktime(target_secs).unwrap_or(gstreamer::ClockTime::ZERO);
+            let (appsrcs_to_flush, old_pipes): (
+                Vec<gstreamer_app::AppSrc>,
+                Vec<Arc<TrackAppendPipeline>>,
+            ) = {
+                let mut state = self.state.lock().unwrap();
+                state.pending_seek = Some(target_secs);
+                state.seek_epoch = state.seek_epoch.wrapping_add(1);
+                state.seek_target = target_ct;
+                let mut flush_appsrcs = Vec::new();
+                let mut pipes = Vec::new();
+                let seek_epoch = state.seek_epoch;
+                for track in state.tracks.values_mut() {
+                    track.pending_buffers.clear();
+                    track.pending_encrypted.clear();
+                    track.waiting_for_key = false;
+                    track.pending_eos = false;
+                    track.ended = false;
+                    track.dirty_since_flush = false;
+                    for out in &mut track.outputs {
+                        out.flushed_epoch = seek_epoch;
+                        if out.is_exposed() {
+                            flush_appsrcs.push(out.appsrc.clone());
+                        }
+                    }
+                    if let Some(ap) = track.append_pipeline.take() {
+                        pipes.push(ap);
+                    }
+                }
+                (flush_appsrcs, pipes)
+            };
+            *self.pre_exposure_seek_notify.lock().unwrap() = Some(target_secs);
+            for appsrc in &appsrcs_to_flush {
+                appsrc.send_event(gstreamer::event::FlushStart::new());
+            }
+            for ap in old_pipes {
+                ap.stop();
+            }
+            for appsrc in &appsrcs_to_flush {
+                appsrc.send_event(gstreamer::event::FlushStop::builder(true).build());
+            }
+            send_player_event(&self.observer, PlayerEvent::MseSeek(target_secs));
+        }
+
+        pub fn is_seek_in_range(&self, time: f64) -> bool {
+            if !time.is_finite() || time < 0.0 {
+                return false;
+            }
+            let state = self.state.lock().unwrap();
+            if let Some((start, end)) = state.live_seekable_range {
+                return time >= start - 1e-6 && time <= end + 1e-6;
+            }
+            if let Some(dur) = state.duration {
+                return time <= dur + 1e-6;
+            }
+            true
+        }
+
+        pub fn add_source_buffer(&self, id: u32, mime_type: &str) -> Result<(), PlayerError> {
+            if self.stopping.load(Ordering::Acquire) {
+                return Ok(());
+            }
+            {
+                let state = self.state.lock().unwrap();
+                if state.tracks.contains_key(&id) {
+                    return Ok(());
+                }
+            }
 
             let kind = infer_kind_from_mime(mime_type);
+            let appsrc = self.build_output_appsrc(id, 0)?;
+
+            let mut state = self.state.lock().unwrap();
+            if state.tracks.contains_key(&id) {
+                return Ok(());
+            }
             let seek_epoch = state.seek_epoch;
             state.tracks.insert(
                 id,
                 TrackEntry {
                     id,
-                    kind,
-                    appsrc,
-                    ghost_pad: None,
+                    outputs: vec![TrackOutput {
+                        slot_idx: 0,
+                        kind,
+                        appsrc,
+                        ghost_pad: None,
+                        flushed_epoch: seek_epoch,
+                    }],
+                    append_pipeline: None,
                     pending_buffers: VecDeque::new(),
                     has_data: false,
-                    flushed_epoch: seek_epoch,
                     dirty_since_flush: false,
                     ended: false,
                     encryption_info: HashMap::new(),
@@ -332,23 +823,31 @@ mod imp {
                 state.tracks.remove(&id)
             };
 
-            let Some(entry) = removed else {
+            let Some(mut entry) = removed else {
                 return Ok(());
             };
 
-            entry
-                .appsrc
-                .set_callbacks(gstreamer_app::AppSrcCallbacks::builder().build());
-
-            if let Some(ref ghost_pad) = entry.ghost_pad {
-                let _ = ghost_pad.set_active(false);
-                let _ = self.obj().remove_pad(ghost_pad);
+            for out in &entry.outputs {
+                out.appsrc
+                    .set_callbacks(gstreamer_app::AppSrcCallbacks::builder().build());
+                out.appsrc.send_event(gstreamer::event::FlushStart::new());
             }
 
-            if entry.appsrc.parent().as_ref() == Some(self.obj().upcast_ref::<gstreamer::Object>())
-            {
-                let _ = entry.appsrc.set_state(gstreamer::State::Null);
-                let _ = self.obj().remove(&entry.appsrc);
+            if let Some(ap) = entry.append_pipeline.take() {
+                ap.stop();
+            }
+
+            for out in entry.outputs {
+                if let Some(ref ghost_pad) = out.ghost_pad {
+                    let _ = ghost_pad.set_active(false);
+                    let _ = self.obj().remove_pad(ghost_pad);
+                }
+
+                if out.appsrc.parent().as_ref() == Some(self.obj().upcast_ref::<gstreamer::Object>())
+                {
+                    let _ = out.appsrc.set_state(gstreamer::State::Null);
+                    let _ = self.obj().remove(&out.appsrc);
+                }
             }
 
             self.maybe_expose_pads_and_finalize(false);
@@ -359,15 +858,11 @@ mod imp {
             if self.stopping.load(Ordering::Acquire) {
                 return Ok(());
             }
+            let mut extra_outputs_needed: Vec<(u32, usize, MseTrackKind)> = Vec::new();
+            let mut single_kind_updates: Vec<(u32, MseTrackKind)> = Vec::new();
+            let mut kinds_per_sb: BTreeMap<u32, Vec<MseTrackKind>> = BTreeMap::new();
             {
-                let mut state = self.state.lock().unwrap();
-                state.tracks_committed = true;
-                state.committed_tracks.clear();
-
-                // Group kinds by source_buffer_id: if a single SourceBuffer carries multiple
-                // track kinds (muxed container), keep `None` so it uses generic `src_%u`.
-                let mut kinds_per_sb: BTreeMap<u32, Option<MseTrackKind>> = BTreeMap::new();
-                let mut mixed_sb: BTreeMap<u32, bool> = BTreeMap::new();
+                let state = self.state.lock().unwrap();
                 for desc in tracks {
                     if !state.tracks.contains_key(&desc.source_buffer_id) {
                         return Err(PlayerError::Backend(format!(
@@ -375,28 +870,56 @@ mod imp {
                             desc.source_buffer_id
                         )));
                     }
-                    match kinds_per_sb.get(&desc.source_buffer_id) {
-                        None => {
-                            kinds_per_sb.insert(desc.source_buffer_id, Some(desc.kind));
-                        },
-                        Some(Some(existing)) if *existing != desc.kind => {
-                            mixed_sb.insert(desc.source_buffer_id, true);
-                        },
-                        _ => {},
+                    let list = kinds_per_sb.entry(desc.source_buffer_id).or_default();
+                    if !list.contains(&desc.kind) {
+                        list.push(desc.kind);
                     }
                 }
-
-                for (sb_id, kind_opt) in kinds_per_sb {
-                    let resolved = if mixed_sb.get(&sb_id).copied().unwrap_or(false) {
-                        None
-                    } else {
-                        kind_opt
-                    };
-                    state.committed_tracks.insert(sb_id, resolved);
-                    if let Some(track) = state.tracks.get_mut(&sb_id) &&
-                        resolved.is_some()
+                for (sb_id, kinds) in &kinds_per_sb {
+                    if let Some(first_kind) = kinds.first().copied() {
+                        single_kind_updates.push((*sb_id, first_kind));
+                    }
+                    if kinds.len() > 1
+                        && let Some(track) = state.tracks.get(sb_id)
                     {
-                        track.kind = resolved;
+                        for (slot_idx, kind) in kinds.iter().enumerate().skip(track.outputs.len()) {
+                            extra_outputs_needed.push((*sb_id, slot_idx, *kind));
+                        }
+                    }
+                }
+            }
+
+            let mut built_extra: Vec<(u32, usize, MseTrackKind, gstreamer_app::AppSrc)> =
+                Vec::with_capacity(extra_outputs_needed.len());
+            for (sb_id, slot_idx, kind) in extra_outputs_needed {
+                let appsrc = self.build_output_appsrc(sb_id, slot_idx)?;
+                built_extra.push((sb_id, slot_idx, kind, appsrc));
+            }
+
+            {
+                let mut state = self.state.lock().unwrap();
+                let seek_epoch = state.seek_epoch;
+                state.tracks_committed = true;
+                state.committed_tracks = kinds_per_sb;
+
+                for (sb_id, first_kind) in single_kind_updates {
+                    if let Some(track) = state.tracks.get_mut(&sb_id)
+                        && let Some(slot0) = track.outputs.first_mut()
+                    {
+                        slot0.kind = Some(first_kind);
+                    }
+                }
+                for (sb_id, slot_idx, kind, appsrc) in built_extra {
+                    if let Some(track) = state.tracks.get_mut(&sb_id)
+                        && track.outputs.len() == slot_idx
+                    {
+                        track.outputs.push(TrackOutput {
+                            slot_idx,
+                            kind: Some(kind),
+                            appsrc,
+                            ghost_pad: None,
+                            flushed_epoch: seek_epoch,
+                        });
                     }
                 }
             }
@@ -422,15 +945,18 @@ mod imp {
                 return Ok(());
             }
 
-            let mut ready_to_push: Vec<(gstreamer_app::AppSrc, Vec<u8>)> = Vec::new();
+            let mut ready_to_push: Vec<(Arc<TrackAppendPipeline>, Vec<u8>)> = Vec::new();
             let mut need_expose = false;
-            let mut eos_appsrcs: Vec<gstreamer_app::AppSrc> = Vec::new();
+            let mut eos_pipelines: Vec<Arc<TrackAppendPipeline>> = Vec::new();
             let mut decode_error: Option<String> = None;
             let mut emit_waiting_for_key = false;
 
             {
                 let mut state = self.state.lock().unwrap();
                 let store = state.clearkey_store.clone();
+                let seek_epoch = state.seek_epoch;
+                let seek_target = state.seek_target;
+                let seek_rate = state.seek_rate;
                 for track in state.tracks.values_mut() {
                     while let Some(enc_seg) = track.pending_encrypted.front() {
                         let Some(ref store_ref) = store else {
@@ -451,11 +977,21 @@ mod imp {
                                 track.has_data = true;
                                 track.dirty_since_flush = true;
                                 track.ended = false;
-                                if track.ghost_pad.is_none() {
+                                if track.outputs.iter().all(|o| !o.is_exposed()) {
                                     track.pending_buffers.push_back(clear_bytes);
                                     need_expose = true;
                                 } else {
-                                    ready_to_push.push((track.appsrc.clone(), clear_bytes));
+                                    let ap = if let Some(ref existing) = track.append_pipeline {
+                                        existing.clone()
+                                    } else {
+                                        self.build_track_append_pipeline(
+                                            track,
+                                            seek_epoch,
+                                            seek_target,
+                                            seek_rate,
+                                        )?
+                                    };
+                                    ready_to_push.push((ap, clear_bytes));
                                 }
                             },
                             Err(CencDecryptError::MissingKey(_)) => {
@@ -475,49 +1011,49 @@ mod imp {
 
                     if track.pending_encrypted.is_empty() &&
                         track.pending_eos &&
-                        track.ghost_pad.is_some() &&
+                        track.outputs.iter().any(|o| o.is_exposed()) &&
                         !track.ended
                     {
                         track.pending_eos = false;
                         track.ended = true;
-                        eos_appsrcs.push(track.appsrc.clone());
+                        if let Some(ref ap) = track.append_pipeline {
+                            eos_pipelines.push(ap.clone());
+                        }
                     }
                 }
             }
 
-            for (appsrc, bytes) in ready_to_push {
-                self.push_bytes_to_appsrc(&appsrc, bytes)?;
+            for (ap, bytes) in ready_to_push {
+                ap.push_bytes(bytes)?;
             }
 
             if need_expose {
                 self.maybe_expose_pads_and_finalize(false);
-                let newly_eos: Vec<gstreamer_app::AppSrc> = {
+                let newly_eos: Vec<Arc<TrackAppendPipeline>> = {
                     let mut state = self.state.lock().unwrap();
                     let mut list = Vec::new();
                     for track in state.tracks.values_mut() {
                         if track.pending_encrypted.is_empty() &&
                             track.pending_eos &&
-                            track.ghost_pad.is_some() &&
+                            track.outputs.iter().any(|o| o.is_exposed()) &&
                             !track.ended
                         {
                             track.pending_eos = false;
                             track.ended = true;
-                            list.push(track.appsrc.clone());
+                            if let Some(ref ap) = track.append_pipeline {
+                                list.push(ap.clone());
+                            }
                         }
                     }
                     list
                 };
-                eos_appsrcs.extend(newly_eos);
+                eos_pipelines.extend(newly_eos);
             }
 
-            for appsrc in eos_appsrcs {
-                if let Err(err) = appsrc.end_of_stream() &&
-                    !matches!(
-                        err,
-                        gstreamer::FlowError::Eos | gstreamer::FlowError::Flushing
-                    )
-                {
-                    return Err(PlayerError::EOSFailed);
+            for ap in eos_pipelines {
+                let imm = ap.end_input();
+                for appsrc in imm {
+                    let _ = appsrc.end_of_stream();
                 }
             }
 
@@ -550,7 +1086,7 @@ mod imp {
             };
 
             enum PushAction {
-                Push(Option<(gstreamer_app::AppSrc, Vec<u8>)>),
+                Push(Option<(Arc<TrackAppendPipeline>, Vec<u8>)>),
                 DrainEncrypted { emit_waiting: bool },
                 InvalidData(String),
             }
@@ -558,6 +1094,9 @@ mod imp {
             let action = {
                 let mut state = self.state.lock().unwrap();
                 let store = state.clearkey_store.clone();
+                let seek_epoch = state.seek_epoch;
+                let seek_target = state.seek_target;
+                let seek_rate = state.seek_rate;
                 let Some(track) = state.tracks.get_mut(&source_buffer_id) else {
                     return Err(PlayerError::BufferPushFailed);
                 };
@@ -568,6 +1107,8 @@ mod imp {
                 } else if has_moov {
                     track.encryption_info.clear();
                 }
+
+                let exposed = track.outputs.iter().all(|o| o.is_exposed());
 
                 if !track.encryption_info.is_empty() && has_moof {
                     if !track.pending_encrypted.is_empty() {
@@ -583,11 +1124,21 @@ mod imp {
                                 track.has_data = true;
                                 track.dirty_since_flush = true;
                                 track.ended = false;
-                                if track.ghost_pad.is_none() {
+                                if !exposed {
                                     track.pending_buffers.push_back(clear_bytes);
                                     PushAction::Push(None)
                                 } else {
-                                    PushAction::Push(Some((track.appsrc.clone(), clear_bytes)))
+                                    let ap = if let Some(ref existing) = track.append_pipeline {
+                                        existing.clone()
+                                    } else {
+                                        self.build_track_append_pipeline(
+                                            track,
+                                            seek_epoch,
+                                            seek_target,
+                                            seek_rate,
+                                        )?
+                                    };
+                                    PushAction::Push(Some((ap, clear_bytes)))
                                 }
                             },
                             Err(CencDecryptError::MissingKey(_)) => {
@@ -608,18 +1159,28 @@ mod imp {
                     track.has_data = true;
                     track.dirty_since_flush = true;
                     track.ended = false;
-                    if track.ghost_pad.is_none() {
+                    if !exposed {
                         track.pending_buffers.push_back(data);
                         PushAction::Push(None)
                     } else {
-                        PushAction::Push(Some((track.appsrc.clone(), data)))
+                        let ap = if let Some(ref existing) = track.append_pipeline {
+                            existing.clone()
+                        } else {
+                            self.build_track_append_pipeline(
+                                track,
+                                seek_epoch,
+                                seek_target,
+                                seek_rate,
+                            )?
+                        };
+                        PushAction::Push(Some((ap, data)))
                     }
                 }
             };
 
             match action {
-                PushAction::Push(Some((appsrc, bytes))) => {
-                    self.push_bytes_to_appsrc(&appsrc, bytes)?;
+                PushAction::Push(Some((ap, bytes))) => {
+                    ap.push_bytes(bytes)?;
                 },
                 PushAction::Push(None) => {
                     self.maybe_expose_pads_and_finalize(false);
@@ -646,9 +1207,11 @@ mod imp {
             if self.stopping.load(Ordering::Acquire) {
                 return Ok(());
             }
-            let appsrc_to_flush = {
+            let (appsrcs_to_flush, old_ap, new_ap) = {
                 let mut state = self.state.lock().unwrap();
                 let seek_epoch = state.seek_epoch;
+                let seek_target = state.seek_target;
+                let seek_rate = state.seek_rate;
                 let Some(track) = state.tracks.get_mut(&source_buffer_id) else {
                     return Err(PlayerError::Backend(format!(
                         "Unknown MSE SourceBuffer {}",
@@ -660,22 +1223,45 @@ mod imp {
                 track.waiting_for_key = false;
                 track.pending_eos = false;
                 track.ended = false;
-                if track.ghost_pad.is_some() &&
-                    (track.flushed_epoch < seek_epoch || track.dirty_since_flush)
-                {
-                    track.flushed_epoch = seek_epoch;
-                    track.dirty_since_flush = false;
-                    Some(track.appsrc.clone())
+                let needs_flush = track
+                    .outputs
+                    .iter()
+                    .any(|o| o.is_exposed() && (o.flushed_epoch < seek_epoch || track.dirty_since_flush));
+                track.dirty_since_flush = false;
+                for out in &mut track.outputs {
+                    out.flushed_epoch = seek_epoch;
+                }
+                if needs_flush {
+                    let old_ap = track.append_pipeline.take();
+                    let appsrcs: Vec<gstreamer_app::AppSrc> = track
+                        .outputs
+                        .iter()
+                        .filter(|o| o.is_exposed())
+                        .map(|o| o.appsrc.clone())
+                        .collect();
+                    let new_ap = self.build_track_append_pipeline(
+                        track,
+                        seek_epoch,
+                        seek_target,
+                        seek_rate,
+                    )?;
+                    (appsrcs, old_ap, Some(new_ap))
                 } else {
-                    track.flushed_epoch = seek_epoch;
-                    track.dirty_since_flush = false;
-                    None
+                    (Vec::new(), None, None)
                 }
             };
 
-            if let Some(appsrc) = appsrc_to_flush {
+            for appsrc in &appsrcs_to_flush {
                 appsrc.send_event(gstreamer::event::FlushStart::new());
+            }
+            if let Some(old) = old_ap {
+                old.stop();
+            }
+            for appsrc in &appsrcs_to_flush {
                 appsrc.send_event(gstreamer::event::FlushStop::builder(true).build());
+            }
+            if let Some(new_ap) = new_ap {
+                new_ap.start();
             }
 
             Ok(())
@@ -690,21 +1276,38 @@ mod imp {
             }
             self.maybe_expose_pads_and_finalize(true);
 
-            let appsrcs: Vec<gstreamer_app::AppSrc> = {
+            let (pipelines_to_end, direct_appsrcs_to_end): (
+                Vec<Arc<TrackAppendPipeline>>,
+                Vec<gstreamer_app::AppSrc>,
+            ) = {
                 let mut state = self.state.lock().unwrap();
-                let mut list = Vec::new();
+                let mut pipe_list = Vec::new();
+                let mut direct_list = Vec::new();
                 for track in state.tracks.values_mut() {
                     if !track.pending_encrypted.is_empty() {
                         track.pending_eos = true;
-                    } else if track.ghost_pad.is_some() && !track.ended {
+                    } else if track.outputs.iter().any(|o| o.is_exposed()) && !track.ended {
                         track.ended = true;
-                        list.push(track.appsrc.clone());
+                        if let Some(ref ap) = track.append_pipeline {
+                            pipe_list.push(ap.clone());
+                        } else {
+                            for out in &track.outputs {
+                                if out.is_exposed() {
+                                    direct_list.push(out.appsrc.clone());
+                                }
+                            }
+                        }
                     }
                 }
-                list
+                (pipe_list, direct_list)
             };
 
-            for appsrc in appsrcs {
+            let mut immediate_appsrcs = direct_appsrcs_to_end;
+            for ap in pipelines_to_end {
+                immediate_appsrcs.extend(ap.end_input());
+            }
+
+            for appsrc in immediate_appsrcs {
                 if let Err(err) = appsrc.end_of_stream() &&
                     !matches!(
                         err,
@@ -770,22 +1373,6 @@ mod imp {
             Ok(())
         }
 
-        fn push_bytes_to_appsrc(
-            &self,
-            appsrc: &gstreamer_app::AppSrc,
-            data: Vec<u8>,
-        ) -> Result<(), PlayerError> {
-            if self.stopping.load(Ordering::Acquire) {
-                return Ok(());
-            }
-            let buffer = gstreamer::Buffer::from_slice(data);
-            match appsrc.push_buffer(buffer) {
-                Ok(_) | Err(gstreamer::FlowError::Flushing) => Ok(()),
-                Err(gstreamer::FlowError::Eos) if self.stopping.load(Ordering::Acquire) => Ok(()),
-                Err(_) => Err(PlayerError::BufferPushFailed),
-            }
-        }
-
         fn maybe_expose_pads_and_finalize(&self, force_eos: bool) {
             if self.stopping.load(Ordering::Acquire) {
                 return;
@@ -826,14 +1413,17 @@ mod imp {
 
                 let mut specs = Vec::new();
                 for id in target_ids {
-                    if let Some(track) = state.tracks.get(&id) &&
-                        track.ghost_pad.is_none()
-                    {
-                        specs.push(ExposedPadSpec {
-                            id: track.id,
-                            kind: track.kind,
-                            appsrc: track.appsrc.clone(),
-                        });
+                    if let Some(track) = state.tracks.get(&id) {
+                        for out in &track.outputs {
+                            if !out.is_exposed() {
+                                specs.push(ExposedPadSpec {
+                                    id: track.id,
+                                    slot_idx: out.slot_idx,
+                                    kind: out.kind,
+                                    appsrc: out.appsrc.clone(),
+                                });
+                            }
+                        }
                     }
                 }
 
@@ -850,7 +1440,7 @@ mod imp {
             }
 
             let bin = self.obj();
-            let mut added_pads: Vec<(u32, gstreamer::GhostPad, gstreamer_app::AppSrc)> =
+            let mut added_pads: Vec<(u32, usize, gstreamer::GhostPad, gstreamer_app::AppSrc)> =
                 Vec::with_capacity(specs.len());
 
             for spec in specs {
@@ -867,17 +1457,22 @@ mod imp {
                     }
                 }
 
+                let pad_suffix = if spec.slot_idx == 0 {
+                    format!("{}", spec.id)
+                } else {
+                    format!("{}_{}", spec.id, spec.slot_idx)
+                };
                 let (template, pad_name) = match spec.kind {
                     Some(MseTrackKind::Audio) => {
-                        (&*AUDIO_SRC_PAD_TEMPLATE, format!("audio_src_{}", spec.id))
+                        (&*AUDIO_SRC_PAD_TEMPLATE, format!("audio_src_{pad_suffix}"))
                     },
                     Some(MseTrackKind::Video) => {
-                        (&*VIDEO_SRC_PAD_TEMPLATE, format!("video_src_{}", spec.id))
+                        (&*VIDEO_SRC_PAD_TEMPLATE, format!("video_src_{pad_suffix}"))
                     },
                     Some(MseTrackKind::Text) => {
-                        (&*TEXT_SRC_PAD_TEMPLATE, format!("text_src_{}", spec.id))
+                        (&*TEXT_SRC_PAD_TEMPLATE, format!("text_src_{pad_suffix}"))
                     },
-                    None => (&*GENERIC_SRC_PAD_TEMPLATE, format!("src_{}", spec.id)),
+                    None => (&*GENERIC_SRC_PAD_TEMPLATE, format!("src_{pad_suffix}")),
                 };
 
                 let track_id = spec.id;
@@ -933,7 +1528,7 @@ mod imp {
                     continue;
                 }
 
-                added_pads.push((spec.id, ghost_pad, spec.appsrc));
+                added_pads.push((spec.id, spec.slot_idx, ghost_pad, spec.appsrc));
             }
 
             if fire_no_more_pads {
@@ -941,32 +1536,52 @@ mod imp {
             }
 
             // Now that urisourcebin/decodebin3 have linked the GhostPads, sync each AppSrc
-            // state with the parent bin and drain any buffered pre-exposure chunks.
-            let mut drained_chunks: Vec<(gstreamer_app::AppSrc, VecDeque<Vec<u8>>)> =
+            // state with the parent bin and feed pre-exposure chunks through each TrackAppendPipeline.
+            let mut drained_chunks: Vec<(Arc<TrackAppendPipeline>, VecDeque<Vec<u8>>)> =
                 Vec::with_capacity(added_pads.len());
             {
                 let mut state = self.state.lock().unwrap();
-                for (id, ghost_pad, appsrc) in &added_pads {
+                let seek_epoch = state.seek_epoch;
+                let seek_target = state.seek_target;
+                let seek_rate = state.seek_rate;
+                for (id, slot_idx, ghost_pad, _) in &added_pads {
                     if let Some(track) = state.tracks.get_mut(id) {
-                        track.ghost_pad = Some(ghost_pad.clone());
-                        let pending = std::mem::take(&mut track.pending_buffers);
-                        if !pending.is_empty() {
-                            drained_chunks.push((appsrc.clone(), pending));
+                        if let Some(out) = track.outputs.get_mut(*slot_idx) {
+                            out.ghost_pad = Some(ghost_pad.clone());
+                        }
+                        if track.outputs.iter().all(|o| o.is_exposed()) {
+                            let pending = std::mem::take(&mut track.pending_buffers);
+                            if !pending.is_empty() {
+                                let ap = if let Some(ref existing) = track.append_pipeline {
+                                    Ok(existing.clone())
+                                } else {
+                                    self.build_track_append_pipeline(
+                                        track,
+                                        seek_epoch,
+                                        seek_target,
+                                        seek_rate,
+                                    )
+                                };
+                                if let Ok(ap) = ap {
+                                    drained_chunks.push((ap, pending));
+                                }
+                            }
                         }
                     }
                 }
             }
 
-            for (_, _, appsrc) in &added_pads {
+            for (_, _, _, appsrc) in &added_pads {
                 let _ = appsrc.sync_state_with_parent();
             }
 
-            for (appsrc, chunks) in drained_chunks {
+            for (ap, chunks) in drained_chunks {
+                ap.start();
                 for chunk in chunks {
                     if self.stopping.load(Ordering::Acquire) {
                         return;
                     }
-                    let _ = self.push_bytes_to_appsrc(&appsrc, chunk);
+                    let _ = ap.push_bytes(chunk);
                 }
             }
         }
@@ -1012,7 +1627,7 @@ mod imp {
 
         fn handle_pad_event(
             &self,
-            track_id: u32,
+            _track_id: u32,
             pad: &gstreamer::GhostPad,
             event: gstreamer::Event,
         ) -> bool {
@@ -1022,38 +1637,83 @@ mod imp {
             if let gstreamer::EventView::Seek(seek_ev) = event.view() {
                 if let gstreamer::GenericFormattedValue::Time(Some(start_time)) = seek_ev.start() {
                     let target_secs = start_time.seconds_f64();
+                    let raw_rate = seek_ev.rate();
+                    let seek_rate = if raw_rate.is_finite() && raw_rate != 0.0 {
+                        raw_rate
+                    } else {
+                        1.0
+                    };
                     let seqnum = event.seqnum();
 
-                    let (emit_seek, flush_appsrc) = {
+                    let (emit_seek, appsrcs_to_flush, old_pipes, new_pipes) = {
                         let mut state = self.state.lock().unwrap();
-                        let mut emit = false;
-                        if state.last_seek_seqnum != Some(seqnum) {
+                        let emit = state.last_seek_seqnum != Some(seqnum);
+                        let mut flush_appsrcs = Vec::new();
+                        let mut stopped_pipes = Vec::new();
+                        let mut started_pipes = Vec::new();
+
+                        if emit {
                             state.last_seek_seqnum = Some(seqnum);
                             state.seek_epoch = state.seek_epoch.wrapping_add(1);
+                            state.seek_target = start_time;
+                            state.seek_rate = seek_rate;
                             state.pending_seek = Some(target_secs);
-                            emit = true;
+                            let current_epoch = state.seek_epoch;
+
+                            // Playbin3/decodebin3 often delivers GST_EVENT_SEEK to a single
+                            // upstream GhostPad; flush all exposed MSE tracks together on each
+                            // new seek seqnum so audio and video remain synchronized.
+                            let ids: Vec<u32> = state.tracks.keys().copied().collect();
+                            for id in ids {
+                                if let Some(track) = state.tracks.get_mut(&id) {
+                                    track.ended = false;
+                                    track.pending_buffers.clear();
+                                    track.pending_encrypted.clear();
+                                    track.waiting_for_key = false;
+                                    track.pending_eos = false;
+                                    track.dirty_since_flush = false;
+                                    if let Some(old_ap) = track.append_pipeline.take() {
+                                        stopped_pipes.push(old_ap);
+                                    }
+                                    let mut track_exposed = false;
+                                    for out in &mut track.outputs {
+                                        out.flushed_epoch = current_epoch;
+                                        if out.is_exposed() {
+                                            track_exposed = true;
+                                            flush_appsrcs.push(out.appsrc.clone());
+                                        }
+                                    }
+                                    if track_exposed
+                                        && let Ok(new_ap) = self.build_track_append_pipeline(
+                                            track,
+                                            current_epoch,
+                                            start_time,
+                                            seek_rate,
+                                        )
+                                    {
+                                        started_pipes.push(new_ap);
+                                    }
+                                }
+                            }
                         }
-                        let current_epoch = state.seek_epoch;
-                        let appsrc_opt = if let Some(track) = state.tracks.get_mut(&track_id) &&
-                            track.flushed_epoch < current_epoch
-                        {
-                            track.flushed_epoch = current_epoch;
-                            track.dirty_since_flush = false;
-                            track.ended = false;
-                            track.pending_buffers.clear();
-                            track.pending_encrypted.clear();
-                            track.waiting_for_key = false;
-                            track.pending_eos = false;
-                            Some(track.appsrc.clone())
-                        } else {
-                            None
-                        };
-                        (emit, appsrc_opt)
+
+                        (emit, flush_appsrcs, stopped_pipes, started_pipes)
                     };
 
-                    if let Some(appsrc) = flush_appsrc {
-                        appsrc.send_event(gstreamer::event::FlushStart::new());
-                        appsrc.send_event(gstreamer::event::FlushStop::builder(true).build());
+                    if emit_seek {
+                        *self.pre_exposure_seek_notify.lock().unwrap() = None;
+                    }
+                    for appsrc in &appsrcs_to_flush {
+                        appsrc.send_event(gstreamer::event::FlushStart::builder().seqnum(seqnum).build());
+                    }
+                    for old_ap in old_pipes {
+                        old_ap.stop();
+                    }
+                    for appsrc in &appsrcs_to_flush {
+                        appsrc.send_event(gstreamer::event::FlushStop::builder(true).seqnum(seqnum).build());
+                    }
+                    for new_ap in new_pipes {
+                        new_ap.start();
                     }
 
                     if emit_seek {
@@ -1083,6 +1743,7 @@ mod imp {
                 ),
                 state: Mutex::new(SourceState::default()),
                 observer: Arc::new(Mutex::new(None)),
+                pre_exposure_seek_notify: Arc::new(Mutex::new(None)),
                 stopping: Arc::new(AtomicBool::new(false)),
             }
         }

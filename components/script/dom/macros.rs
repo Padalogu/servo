@@ -464,19 +464,19 @@ macro_rules! unsafe_no_jsmanaged_fields(
 
 /// These are used to generate a event handler which has no special case.
 macro_rules! define_event_handler(
-    ($handler: ty, $event_type: ident, $getter: ident, $setter: ident, $setter_fn: ident) => (
+    ($handler: ty, $event_type: expr, $getter: ident, $setter: ident, $setter_fn: ident) => (
         fn $getter(&self, cx: &mut js::context::JSContext) -> Option<script_bindings::callback::RootedCallback<$handler>> {
             use crate::dom::bindings::inheritance::Castable;
             use crate::dom::eventtarget::EventTarget;
             let eventtarget = self.upcast::<EventTarget>();
-            eventtarget.get_event_handler_common(cx, stringify!($event_type))
+            eventtarget.get_event_handler_common(cx, $event_type)
         }
 
         fn $setter(&self, cx: &mut js::context::JSContext, listener: Option<script_bindings::callback::RootedCallback<$handler>>) {
             use crate::dom::bindings::inheritance::Castable;
             use crate::dom::eventtarget::EventTarget;
             let eventtarget = self.upcast::<EventTarget>();
-            eventtarget.$setter_fn(cx, stringify!($event_type), listener)
+            eventtarget.$setter_fn(cx, $event_type, listener)
         }
     )
 );
@@ -503,6 +503,9 @@ macro_rules! define_window_owned_event_handler(
 
 macro_rules! event_handler(
     ($event_type: ident, $getter: ident, $setter: ident) => (
+        event_handler!(stringify!($event_type), $getter, $setter);
+    );
+    ($event_type: expr, $getter: ident, $setter: ident) => (
         define_event_handler!(
             crate::dom::bindings::codegen::Bindings::EventHandlerBinding::EventHandlerNonNull,
             $event_type,
@@ -551,7 +554,7 @@ macro_rules! error_event_handler(
     ($event_type: ident, $getter: ident, $setter: ident) => (
         define_event_handler!(
             crate::dom::bindings::codegen::Bindings::EventHandlerBinding::OnErrorEventHandlerNonNull,
-            $event_type,
+            stringify!($event_type),
             $getter,
             $setter,
             set_error_event_handler
@@ -563,7 +566,7 @@ macro_rules! beforeunload_event_handler(
     ($event_type: ident, $getter: ident, $setter: ident) => (
         define_event_handler!(
             crate::dom::bindings::codegen::Bindings::EventHandlerBinding::OnBeforeUnloadEventHandlerNonNull,
-            $event_type,
+            stringify!($event_type),
             $getter,
             $setter,
             set_beforeunload_event_handler
@@ -643,6 +646,7 @@ macro_rules! global_event_handlers(
         event_handler!(emptied, GetOnemptied, SetOnemptied);
         event_handler!(ended, GetOnended, SetOnended);
         event_handler!(formdata, GetOnformdata, SetOnformdata);
+        event_handler!(gotpointercapture, GetOngotpointercapture, SetOngotpointercapture);
         event_handler!(input, GetOninput, SetOninput);
         event_handler!(invalid, GetOninvalid, SetOninvalid);
         event_handler!(keydown, GetOnkeydown, SetOnkeydown);
@@ -651,6 +655,7 @@ macro_rules! global_event_handlers(
         event_handler!(loadeddata, GetOnloadeddata, SetOnloadeddata);
         event_handler!(loadedmetadata, GetOnloadedmetadata, SetOnloadedmetadata);
         event_handler!(loadstart, GetOnloadstart, SetOnloadstart);
+        event_handler!(lostpointercapture, GetOnlostpointercapture, SetOnlostpointercapture);
         event_handler!(mousedown, GetOnmousedown, SetOnmousedown);
         event_handler!(mouseenter, GetOnmouseenter, SetOnmouseenter);
         event_handler!(mouseleave, GetOnmouseleave, SetOnmouseleave);
@@ -696,10 +701,10 @@ macro_rules! global_event_handlers(
         event_handler!(transitionrun, GetOntransitionrun, SetOntransitionrun);
         event_handler!(volumechange, GetOnvolumechange, SetOnvolumechange);
         event_handler!(waiting, GetOnwaiting, SetOnwaiting);
-        event_handler!(webkitanimationend, GetOnwebkitanimationend, SetOnwebkitanimationend);
-        event_handler!(webkitanimationiteration, GetOnwebkitanimationiteration, SetOnwebkitanimationiteration);
-        event_handler!(webkitanimationstart, GetOnwebkitanimationstart, SetOnwebkitanimationstart);
-        event_handler!(webkittransitionend, GetOnwebkittransitionend, SetOnwebkittransitionend);
+        event_handler!("webkitAnimationEnd", GetOnwebkitanimationend, SetOnwebkitanimationend);
+        event_handler!("webkitAnimationIteration", GetOnwebkitanimationiteration, SetOnwebkitanimationiteration);
+        event_handler!("webkitAnimationStart", GetOnwebkitanimationstart, SetOnwebkitanimationstart);
+        event_handler!("webkitTransitionEnd", GetOnwebkittransitionend, SetOnwebkittransitionend);
         event_handler!(wheel, GetOnwheel, SetOnwheel);
     )
 );

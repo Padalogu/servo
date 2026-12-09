@@ -2,7 +2,7 @@
  * License, v. 2.0. If a copy of the MPL was not distributed with this
  * file, You can obtain one at https://mozilla.org/MPL/2.0/. */
 
-use std::cmp::{Ordering, PartialEq, PartialOrd};
+use std::cmp::{Eq, Ord, Ordering, PartialEq, PartialOrd};
 use std::collections::{HashMap, HashSet};
 use std::error::Error;
 use std::fmt::{Debug, Display, Formatter};
@@ -32,6 +32,8 @@ pub enum BackendError {
     StoreNotFound,
     /// The storage quota was exceeded
     QuotaExceeded,
+    /// A unique or no-overwrite constraint was violated
+    Constraint,
     /// The transaction was aborted
     Abort,
 
@@ -50,6 +52,7 @@ impl Display for BackendError {
             BackendError::DbNotFound => write!(f, "DbNotFound"),
             BackendError::StoreNotFound => write!(f, "StoreNotFound"),
             BackendError::QuotaExceeded => write!(f, "QuotaExceeded"),
+            BackendError::Constraint => write!(f, "Constraint"),
             BackendError::Abort => write!(f, "Abort"),
             BackendError::DbErr(err) => write!(f, "{err}"),
         }
@@ -85,85 +88,65 @@ pub enum IndexedDBKeyType {
     // FIXME:(arihant2math) implment ArrayBuffer
 }
 
+fn normalize_zero(n: f64) -> f64 {
+    if n == 0.0 { 0.0 } else { n }
+}
+
+impl IndexedDBKeyType {
+    fn type_rank(&self) -> u8 {
+        match self {
+            IndexedDBKeyType::Number(_) => 0,
+            IndexedDBKeyType::Date(_) => 1,
+            IndexedDBKeyType::String(_) => 2,
+            IndexedDBKeyType::Binary(_) => 3,
+            IndexedDBKeyType::Array(_) => 4,
+        }
+    }
+}
+
 /// <https://www.w3.org/TR/IndexedDB-3/#compare-two-keys>
+impl Ord for IndexedDBKeyType {
+    fn cmp(&self, other: &Self) -> Ordering {
+        // Steps 1-10: Array > Binary > String > Date > Number.
+        let rank_cmp = self.type_rank().cmp(&other.type_rank());
+        if rank_cmp != Ordering::Equal {
+            return rank_cmp;
+        }
+
+        // Step 11: Same key type comparison.
+        match (self, other) {
+            (IndexedDBKeyType::Number(a), IndexedDBKeyType::Number(b)) |
+            (IndexedDBKeyType::Date(a), IndexedDBKeyType::Date(b)) => {
+                normalize_zero(*a).total_cmp(&normalize_zero(*b))
+            },
+            (IndexedDBKeyType::String(a), IndexedDBKeyType::String(b)) => {
+                a.encode_utf16().cmp(b.encode_utf16())
+            },
+            (IndexedDBKeyType::Binary(a), IndexedDBKeyType::Binary(b)) => a.cmp(b),
+            (IndexedDBKeyType::Array(a), IndexedDBKeyType::Array(b)) => a
+                .iter()
+                .zip(b.iter())
+                .map(|(item_a, item_b)| item_a.cmp(item_b))
+                .find(|&ord| ord != Ordering::Equal)
+                .unwrap_or_else(|| a.len().cmp(&b.len())),
+            _ => unreachable!("Distinct variants already handled by type_rank"),
+        }
+    }
+}
+
 impl PartialOrd for IndexedDBKeyType {
     fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
-        // 1. Let ta be the type of a.
-        // 2. Let tb be the type of b.
-
-        match (self, other) {
-            // Step 3: If ta is array and tb is binary, string, date or number, return 1.
-            (
-                IndexedDBKeyType::Array(_),
-                IndexedDBKeyType::Binary(_) |
-                IndexedDBKeyType::Date(_) |
-                IndexedDBKeyType::Number(_) |
-                IndexedDBKeyType::String(_),
-            ) => Some(Ordering::Greater),
-            // Step 4: If tb is array and ta is binary, string, date or number, return -1.
-            (
-                IndexedDBKeyType::Binary(_) |
-                IndexedDBKeyType::Date(_) |
-                IndexedDBKeyType::Number(_) |
-                IndexedDBKeyType::String(_),
-                IndexedDBKeyType::Array(_),
-            ) => Some(Ordering::Less),
-            // Step 5: If ta is binary and tb is string, date or number, return 1.
-            (
-                IndexedDBKeyType::Binary(_),
-                IndexedDBKeyType::String(_) |
-                IndexedDBKeyType::Date(_) |
-                IndexedDBKeyType::Number(_),
-            ) => Some(Ordering::Greater),
-            // Step 6: If tb is binary and ta is string, date or number, return -1.
-            (
-                IndexedDBKeyType::String(_) |
-                IndexedDBKeyType::Date(_) |
-                IndexedDBKeyType::Number(_),
-                IndexedDBKeyType::Binary(_),
-            ) => Some(Ordering::Less),
-            // Step 7: If ta is string and tb is date or number, return 1.
-            (
-                IndexedDBKeyType::String(_),
-                IndexedDBKeyType::Date(_) | IndexedDBKeyType::Number(_),
-            ) => Some(Ordering::Greater),
-            // Step 8: If tb is string and ta is date or number, return -1.
-            (
-                IndexedDBKeyType::Date(_) | IndexedDBKeyType::Number(_),
-                IndexedDBKeyType::String(_),
-            ) => Some(Ordering::Less),
-            // Step 9: If ta is date and tb is number, return 1.
-            (IndexedDBKeyType::Date(_), IndexedDBKeyType::Number(_)) => Some(Ordering::Greater),
-            // Step 10: If tb is date and ta is number, return -1.
-            (IndexedDBKeyType::Number(_), IndexedDBKeyType::Date(_)) => Some(Ordering::Less),
-            // Step 11 skipped
-            // TODO: Likely a tiny bit wrong (use js number comparison)
-            (IndexedDBKeyType::Number(a), IndexedDBKeyType::Number(b)) => a.partial_cmp(b),
-            // TODO: Likely a tiny bit wrong (use js string comparison)
-            (IndexedDBKeyType::String(a), IndexedDBKeyType::String(b)) => a.partial_cmp(b),
-            // TODO: Likely a little wrong (use js binary comparison)
-            (IndexedDBKeyType::Binary(a), IndexedDBKeyType::Binary(b)) => a.partial_cmp(b),
-            (IndexedDBKeyType::Date(a), IndexedDBKeyType::Date(b)) => a.partial_cmp(b),
-            // TODO: Probably also wrong (the items in a and b should be compared, double check against the spec)
-            (IndexedDBKeyType::Array(a), IndexedDBKeyType::Array(b)) => a.partial_cmp(b),
-            // No catch-all is used, rust ensures that all variants are handled
-        }
+        Some(self.cmp(other))
     }
 }
 
 impl PartialEq for IndexedDBKeyType {
     fn eq(&self, other: &Self) -> bool {
-        let cmp = self.partial_cmp(other);
-        match cmp {
-            Some(Ordering::Equal) => true,
-            Some(Ordering::Less) | Some(Ordering::Greater) => false,
-            None => {
-                // If we can't compare the two keys, we assume they are not equal.
-                false
-            },
-        }
+        self.cmp(other) == Ordering::Equal
     }
 }
+
+impl Eq for IndexedDBKeyType {}
 
 /// <https://www.w3.org/TR/IndexedDB-3/#key-range>
 #[derive(Clone, Debug, Default, Deserialize, MallocSizeOf, Serialize)]
@@ -259,6 +242,18 @@ pub struct IndexedDBRecord {
     pub value: Vec<u8>,
 }
 
+#[derive(Clone, Debug, Default, Deserialize, MallocSizeOf, Serialize)]
+pub struct IndexedDBRecords(pub Vec<IndexedDBRecord>);
+
+#[derive(Clone, Copy, Debug, Default, Deserialize, MallocSizeOf, PartialEq, Eq, Serialize)]
+pub enum IndexedDBDirection {
+    #[default]
+    Next,
+    Nextunique,
+    Prev,
+    Prevunique,
+}
+
 #[derive(Clone, Debug, Deserialize, MallocSizeOf, Serialize)]
 pub struct IndexedDBIndex {
     pub name: String,
@@ -288,30 +283,45 @@ pub enum AsyncReadOnlyOperation {
     GetKey {
         callback: GenericCallback<BackendResult<Option<IndexedDBKeyType>>>,
         key_range: IndexedDBKeyRange,
+        index_name: Option<String>,
     },
     GetItem {
         callback: GenericCallback<BackendResult<Option<Vec<u8>>>>,
         key_range: IndexedDBKeyRange,
+        index_name: Option<String>,
     },
 
     GetAllKeys {
         callback: GenericCallback<BackendResult<Vec<IndexedDBKeyType>>>,
         key_range: IndexedDBKeyRange,
         count: Option<u32>,
+        direction: IndexedDBDirection,
+        index_name: Option<String>,
     },
     GetAllItems {
         callback: GenericCallback<BackendResult<Vec<Vec<u8>>>>,
         key_range: IndexedDBKeyRange,
         count: Option<u32>,
+        direction: IndexedDBDirection,
+        index_name: Option<String>,
+    },
+    GetAllRecords {
+        callback: GenericCallback<BackendResult<IndexedDBRecords>>,
+        key_range: IndexedDBKeyRange,
+        count: Option<u32>,
+        direction: IndexedDBDirection,
+        index_name: Option<String>,
     },
 
     Count {
         callback: GenericCallback<BackendResult<u64>>,
         key_range: IndexedDBKeyRange,
+        index_name: Option<String>,
     },
     Iterate {
         callback: GenericCallback<BackendResult<Vec<IndexedDBRecord>>>,
         key_range: IndexedDBKeyRange,
+        index_name: Option<String>,
     },
 }
 
@@ -322,6 +332,7 @@ impl AsyncReadOnlyOperation {
             Self::GetItem { callback, .. } => callback.send(Err(error)),
             Self::GetAllKeys { callback, .. } => callback.send(Err(error)),
             Self::GetAllItems { callback, .. } => callback.send(Err(error)),
+            Self::GetAllRecords { callback, .. } => callback.send(Err(error)),
             Self::Count { callback, .. } => callback.send(Err(error)),
             Self::Iterate { callback, .. } => callback.send(Err(error)),
         };
@@ -338,6 +349,8 @@ pub enum AsyncReadWriteOperation {
         should_overwrite: bool,
         /// New object store key generator current number to persist if the put succeeds.
         key_generator_current_number: Option<i64>,
+        /// Extracted index keys `(index_name, keys)` to store with this record.
+        index_values: Vec<(String, Vec<IndexedDBKeyType>)>,
     },
 
     /// Removes the key/value pair for the given key in the associated idb data
@@ -360,14 +373,26 @@ impl AsyncReadWriteOperation {
 }
 
 #[derive(Debug, Deserialize, MallocSizeOf, Serialize)]
+pub enum CreateIndexStatus {
+    Done(BackendResult<()>),
+    NeedBackfill(Vec<(IndexedDBKeyType, Vec<u8>)>),
+}
+
+#[derive(Debug, Deserialize, MallocSizeOf, Serialize)]
 pub enum AsyncSchemaOperation {
     /// Creates a new index for the database
     CreateIndex {
-        callback: GenericCallback<BackendError>,
+        callback: GenericCallback<CreateIndexStatus>,
         index_name: String,
         key_path: KeyPath,
         unique: bool,
         multi_entry: bool,
+    },
+    /// Backfills an index with existing records extracted in script
+    BackfillIndex {
+        callback: GenericCallback<BackendResult<()>>,
+        index_name: String,
+        entries: Vec<(IndexedDBKeyType, Vec<IndexedDBKeyType>)>,
     },
     /// Rename an index
     RenameIndex {
@@ -395,7 +420,12 @@ pub enum AsyncSchemaOperation {
 impl AsyncSchemaOperation {
     pub fn notify_error(&self, error: BackendError) {
         match self {
-            AsyncSchemaOperation::CreateIndex { .. } |
+            AsyncSchemaOperation::CreateIndex { callback, .. } => {
+                let _ = callback.send(CreateIndexStatus::Done(Err(error)));
+            },
+            AsyncSchemaOperation::BackfillIndex { callback, .. } => {
+                let _ = callback.send(Err(error));
+            },
             AsyncSchemaOperation::RenameIndex { .. } |
             AsyncSchemaOperation::DeleteIndex { .. } => {},
             AsyncSchemaOperation::CreateObjectStore { callback, .. } => {
@@ -468,14 +498,14 @@ pub enum ConnectionMsg {
         id: Uuid,
         /// The name of the connection.
         name: String,
-        version: u64,
+        version: Option<u64>,
         old_version: u64,
     },
     /// A `blocked` event should be fired for a connection.
     Blocked {
         name: String,
         id: Uuid,
-        version: u64,
+        version: Option<u64>,
         old_version: u64,
     },
     /// A backend error related to the database occurred.
@@ -500,6 +530,12 @@ pub struct TxnCompleteMsg {
 pub struct DatabaseInfo {
     pub name: String,
     pub version: u64,
+}
+
+#[derive(Debug, Deserialize, MallocSizeOf, Serialize)]
+pub enum DeleteDatabaseMsg {
+    Blocked { old_version: u64 },
+    Done(BackendResult<u64>),
 }
 
 #[derive(Debug, Deserialize, Serialize)]
@@ -601,7 +637,7 @@ pub enum SyncOperation {
 
     /// Deletes the database
     DeleteDatabase(
-        GenericCallback<BackendResult<u64>>,
+        GenericCallback<DeleteDatabaseMsg>,
         ImmutableOrigin,
         // Database name.
         String,
@@ -654,6 +690,15 @@ pub enum IndexedDBThreadMsg {
         operation: AsyncSchemaOperation,
         transaction_serial_number: u64,
     },
+    BackfillIndex {
+        origin: ImmutableOrigin,
+        database_name: String,
+        store_name: String,
+        index_name: String,
+        entries: Option<Vec<(IndexedDBKeyType, Vec<IndexedDBKeyType>)>>,
+        callback: Option<GenericCallback<BackendResult<()>>>,
+        transaction_serial_number: u64,
+    },
     EngineTxnBatchComplete {
         origin: ImmutableOrigin,
         db_name: String,
@@ -681,5 +726,74 @@ mod test {
         let full_range = IndexedDBKeyRange::new(None, None, false, false);
         assert!(!full_range.is_singleton());
         assert!(full_range.as_singleton().is_none());
+    }
+
+    #[test]
+    fn test_key_ordering_type_precedence() {
+        let ordered = vec![
+            IndexedDBKeyType::Number(f64::INFINITY),
+            IndexedDBKeyType::Date(0.0),
+            IndexedDBKeyType::String(String::new()),
+            IndexedDBKeyType::Binary(vec![]),
+            IndexedDBKeyType::Array(vec![]),
+        ];
+        for pair in ordered.windows(2) {
+            assert!(pair[0] < pair[1], "{:?} should be < {:?}", pair[0], pair[1]);
+            assert_eq!(pair[0].cmp(&pair[1]), Ordering::Less);
+            assert_eq!(pair[1].cmp(&pair[0]), Ordering::Greater);
+        }
+    }
+
+    #[test]
+    fn test_key_ordering_negative_zero() {
+        let neg_zero_num = IndexedDBKeyType::Number(-0.0);
+        let pos_zero_num = IndexedDBKeyType::Number(0.0);
+        assert_eq!(neg_zero_num, pos_zero_num);
+        assert_eq!(neg_zero_num.cmp(&pos_zero_num), Ordering::Equal);
+        assert_eq!(neg_zero_num.partial_cmp(&pos_zero_num), Some(Ordering::Equal));
+
+        let neg_zero_date = IndexedDBKeyType::Date(-0.0);
+        let pos_zero_date = IndexedDBKeyType::Date(0.0);
+        assert_eq!(neg_zero_date, pos_zero_date);
+        assert_eq!(neg_zero_date.cmp(&pos_zero_date), Ordering::Equal);
+
+        assert!(IndexedDBKeyType::Number(f64::NEG_INFINITY) < neg_zero_num);
+        assert!(pos_zero_num < IndexedDBKeyType::Number(f64::INFINITY));
+    }
+
+    #[test]
+    fn test_key_ordering_utf16_strings() {
+        // In UTF-16 code units, U+10000 (surrogate pair [0xD800, 0xDC00]) precedes U+FFFF ([0xFFFF]).
+        let supplementary = IndexedDBKeyType::String("\u{10000}".to_string());
+        let bmp_max = IndexedDBKeyType::String("\u{FFFF}".to_string());
+        assert!(supplementary < bmp_max);
+        assert_eq!(supplementary.cmp(&bmp_max), Ordering::Less);
+
+        assert!(
+            IndexedDBKeyType::String("a".to_string()) <
+                IndexedDBKeyType::String("aa".to_string())
+        );
+    }
+
+    #[test]
+    fn test_key_ordering_compound_arrays() {
+        let empty = IndexedDBKeyType::Array(vec![]);
+        let single = IndexedDBKeyType::Array(vec![IndexedDBKeyType::Number(1.0)]);
+        let prefix_longer = IndexedDBKeyType::Array(vec![
+            IndexedDBKeyType::Number(1.0),
+            IndexedDBKeyType::Number(2.0),
+        ]);
+        let mixed = IndexedDBKeyType::Array(vec![
+            IndexedDBKeyType::Number(1.0),
+            IndexedDBKeyType::String("a".to_string()),
+        ]);
+        let neg_zero_arr = IndexedDBKeyType::Array(vec![IndexedDBKeyType::Number(-0.0)]);
+        let pos_zero_arr = IndexedDBKeyType::Array(vec![IndexedDBKeyType::Number(0.0)]);
+
+        assert!(empty < single);
+        assert!(single < prefix_longer);
+        assert!(prefix_longer < mixed);
+        assert_eq!(neg_zero_arr, pos_zero_arr);
+        assert_eq!(neg_zero_arr.cmp(&pos_zero_arr), Ordering::Equal);
     }
 }

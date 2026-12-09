@@ -21,7 +21,9 @@ use style_traits::CSSPixel;
 use crate::browsingcontext::{BrowsingContext, FullyActiveBrowsingContextsIterator};
 use crate::constellation::BrowsingContextGroup;
 use crate::pipeline::Pipeline;
-use crate::screenshot_readiness_request::{ScreenshotReadinessRequest, ScreenshotRequestState};
+use crate::screenshot_readiness_request::{
+    PipelineScreenshotState, ScreenshotReadinessRequest, ScreenshotRequestState,
+};
 use crate::session_history::{JointSessionHistory, SessionHistoryChange};
 
 /// The `Constellation`'s view of a `WebView` in the embedding layer. This tracks all of the
@@ -108,6 +110,12 @@ pub(crate) struct ConstellationWebView {
     /// ready to take place, at which point the Constellation informs the renderer that it
     /// can start the process of taking the screenshot.
     screenshot_readiness_requests: Vec<ScreenshotReadinessRequest>,
+
+    /// Monotonically increasing non-zero generation for screenshot readiness requests.
+    next_screenshot_readiness_generation: u64,
+
+    /// Whether this `WebView` was created as an auxiliary browsing context.
+    is_auxiliary: bool,
 }
 
 impl ConstellationWebView {
@@ -116,6 +124,7 @@ impl ConstellationWebView {
         browsing_context_group: Rc<RefCell<BrowsingContextGroup>>,
         focused_browsing_context_id: BrowsingContextId,
         user_content_manager_id: Option<UserContentManagerId>,
+        is_auxiliary: bool,
     ) -> Self {
         Self {
             webview_id,
@@ -136,7 +145,19 @@ impl ConstellationWebView {
             has_system_focus: true,
             accessibility_active: false,
             screenshot_readiness_requests: Default::default(),
+            next_screenshot_readiness_generation: 1,
+            is_auxiliary,
         }
+    }
+
+    fn next_screenshot_readiness_generation(&mut self) -> u64 {
+        let g = self.next_screenshot_readiness_generation;
+        self.next_screenshot_readiness_generation = g.wrapping_add(1).max(1);
+        g
+    }
+
+    pub(crate) fn is_auxiliary(&self) -> bool {
+        self.is_auxiliary
     }
 
     pub(crate) fn browsing_context_group(&self) -> Rc<RefCell<BrowsingContextGroup>> {
@@ -385,11 +406,15 @@ impl ConstellationWebView {
             return;
         }
 
+        let mut next_gen = self.next_screenshot_readiness_generation;
         for screenshot_request in self.screenshot_readiness_requests.iter_mut() {
             // Ignore this request if it is not pending.
             if screenshot_request.state != ScreenshotRequestState::Pending {
                 continue;
             }
+
+            let generation = next_gen;
+            next_gen = next_gen.wrapping_add(1).max(1);
 
             screenshot_request.pipeline_states = FullyActiveBrowsingContextsIterator::new(
                 self.webview_id.into(),
@@ -413,11 +438,55 @@ impl ConstellationWebView {
                     .send(ScriptThreadMessage::RequestScreenshotReadiness(
                         pipeline.webview_id,
                         pipeline_id,
+                        generation,
                     ));
-                Some((pipeline_id, None))
+                Some((
+                    pipeline_id,
+                    PipelineScreenshotState {
+                        min_generation: generation,
+                        ready_epoch: None,
+                    },
+                ))
             })
             .collect();
             screenshot_request.state = ScreenshotRequestState::WaitingOnScript;
+        }
+        self.next_screenshot_readiness_generation = next_gen;
+    }
+
+    pub(crate) fn track_or_invalidate_screenshot_readiness_for_pipeline(
+        &mut self,
+        pipeline: &Pipeline,
+    ) {
+        if !self
+            .screenshot_readiness_requests
+            .iter()
+            .any(|request| request.state == ScreenshotRequestState::WaitingOnScript)
+        {
+            return;
+        }
+
+        let generation = self.next_screenshot_readiness_generation();
+        if pipeline
+            .event_loop
+            .send(ScriptThreadMessage::RequestScreenshotReadiness(
+                pipeline.webview_id,
+                pipeline.id,
+                generation,
+            ))
+            .is_ok()
+        {
+            for request in self.screenshot_readiness_requests.iter_mut() {
+                if request.state == ScreenshotRequestState::WaitingOnScript {
+                    request.pipeline_states.insert(
+                        pipeline.id,
+                        PipelineScreenshotState {
+                            min_generation: generation,
+                            ready_epoch: None,
+                        },
+                    );
+                }
+            }
         }
     }
 
@@ -437,18 +506,28 @@ impl ConstellationWebView {
                 if screenshot_request.state != ScreenshotRequestState::WaitingOnScript {
                     return true;
                 }
+                if !screenshot_request
+                    .pipeline_states
+                    .contains_key(&updated_pipeline_id)
+                {
+                    return true;
+                }
 
                 let mut has_pending_pipeline = false;
                 screenshot_request
                     .pipeline_states
                     .retain(|pipeline_id, state| {
                         if *pipeline_id != updated_pipeline_id {
-                            has_pending_pipeline |= state.is_none();
+                            has_pending_pipeline |= state.ready_epoch.is_none();
                             return true;
                         }
                         match response {
-                            ScreenshotReadinessResponse::Ready(epoch) => {
-                                *state = Some(epoch);
+                            ScreenshotReadinessResponse::Ready(epoch, generation) => {
+                                if generation >= state.min_generation {
+                                    state.ready_epoch = Some(epoch);
+                                } else {
+                                    has_pending_pipeline |= state.ready_epoch.is_none();
+                                }
                                 true
                             },
                             ScreenshotReadinessResponse::NoLongerActive => false,
@@ -462,10 +541,12 @@ impl ConstellationWebView {
                 let pipelines_and_epochs = screenshot_request
                     .pipeline_states
                     .iter()
-                    .map(|(pipeline_id, epoch)| {
+                    .map(|(pipeline_id, state)| {
                         (
                             *pipeline_id,
-                            epoch.expect("Should have an epoch when pipeline is ready."),
+                            state
+                                .ready_epoch
+                                .expect("Should have an epoch when pipeline is ready."),
                         )
                     })
                     .collect();

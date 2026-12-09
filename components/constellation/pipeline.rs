@@ -5,18 +5,19 @@
 use std::collections::HashSet;
 use std::rc::Rc;
 
+use content_security_policy::sandboxing_directive::SandboxingFlagSet;
 use embedder_traits::{AnimationState, FocusSequenceNumber};
 use layout_api::ScriptThreadFactory;
 use log::{debug, error, warn};
 use paint_api::{CompositionPipeline, PaintMessage, PaintProxy};
-use rustc_hash::FxHashSet;
+use rustc_hash::{FxHashMap, FxHashSet};
 use script_traits::{
     DiscardBrowsingContext, DocumentActivity, NewPipelineInfo, ScriptThreadMessage,
 };
 use servo_base::generic_channel::SendError;
 use servo_base::id::{BrowsingContextId, HistoryStateId, PipelineId, WebViewId, WorkerId};
-use servo_constellation_traits::{LoadData, ServiceWorkerManagerFactory};
-use servo_url::ServoUrl;
+use servo_constellation_traits::{LoadData, LoadOrigin, ServiceWorkerManagerFactory};
+use servo_url::{ImmutableOrigin, ServoUrl};
 
 use crate::Constellation;
 use crate::event_loop::EventLoop;
@@ -65,6 +66,15 @@ pub struct Pipeline {
     /// The Load Data used to create this pipeline.
     pub load_data: LoadData,
 
+    /// The effective origin of this pipeline's document.
+    pub effective_origin: servo_url::ImmutableOrigin,
+
+    /// Whether this pipeline was created with the sandboxed origin browsing context flag.
+    pub is_sandboxed_opaque: bool,
+
+    /// Whether an initial opaque `effective_origin` has been latched from the script thread.
+    pub(crate) opaque_origin_latched: bool,
+
     /// The active history state for this pipeline.
     pub history_state_id: Option<HistoryStateId>,
 
@@ -87,6 +97,43 @@ pub struct Pipeline {
 }
 
 impl Pipeline {
+    /// Resolve the effective origin and sandboxed-opaque flag for a newly created pipeline.
+    pub(crate) fn resolve_effective_origin(
+        load_data: &LoadData,
+        parent_pipeline_id: Option<PipelineId>,
+        pipelines: &FxHashMap<PipelineId, Pipeline>,
+    ) -> (ImmutableOrigin, bool) {
+        let is_sandboxed_opaque = load_data
+            .creation_sandboxing_flag_set
+            .contains(SandboxingFlagSet::SANDBOXED_ORIGIN_BROWSING_CONTEXT_FLAG);
+        let effective_origin = if is_sandboxed_opaque {
+            ImmutableOrigin::new_opaque()
+        } else if load_data.url.as_str() == "about:blank" || load_data.url.as_str() == "about:srcdoc"
+        {
+            load_data
+                .creator_pipeline_id
+                .and_then(|id| pipelines.get(&id))
+                .map(|p| p.effective_origin.clone())
+                .or_else(|| {
+                    if load_data.url.as_str() == "about:srcdoc" {
+                        parent_pipeline_id
+                            .and_then(|id| pipelines.get(&id))
+                            .map(|p| p.effective_origin.clone())
+                    } else {
+                        None
+                    }
+                })
+                .or_else(|| match &load_data.load_origin {
+                    LoadOrigin::Script(snapshot) => Some(snapshot.immutable().clone()),
+                    _ => None,
+                })
+                .unwrap_or_else(|| load_data.url.origin())
+        } else {
+            load_data.url.origin()
+        };
+        (effective_origin, is_sandboxed_opaque)
+    }
+
     /// Possibly starts a script thread, in a new process if requested.
     pub(crate) fn spawn<STF: ScriptThreadFactory, SWF: ServiceWorkerManagerFactory>(
         new_pipeline_info: NewPipelineInfo,
@@ -101,6 +148,12 @@ impl Pipeline {
             return Err(error);
         }
 
+        let (effective_origin, is_sandboxed_opaque) = Self::resolve_effective_origin(
+            &new_pipeline_info.load_data,
+            new_pipeline_info.parent_info,
+            &constellation.pipelines,
+        );
+
         Ok(Self::new_already_spawned(
             new_pipeline_info.new_pipeline_id,
             new_pipeline_info.browsing_context_id,
@@ -110,6 +163,8 @@ impl Pipeline {
             constellation.paint_proxy.clone(),
             webview_hidden,
             new_pipeline_info.load_data,
+            effective_origin,
+            is_sandboxed_opaque,
         ))
     }
 
@@ -124,6 +179,8 @@ impl Pipeline {
         paint_proxy: PaintProxy,
         webview_hidden: bool,
         load_data: LoadData,
+        effective_origin: ImmutableOrigin,
+        is_sandboxed_opaque: bool,
     ) -> Self {
         let pipeline = Self {
             id,
@@ -139,6 +196,9 @@ impl Pipeline {
             worker_callbacks_active: FxHashSet::default(),
             last_callbacks_active_sent_to_paint: false,
             load_data,
+            effective_origin,
+            is_sandboxed_opaque,
+            opaque_origin_latched: false,
             history_state_id: None,
             history_states: HashSet::new(),
             completely_loaded: false,

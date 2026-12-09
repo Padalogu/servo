@@ -107,5 +107,6 @@ impl PipelineDetails {
         let old_scroll_offsets = self.scroll_tree.scroll_offsets();
         self.scroll_tree = new_scroll_tree;
         self.scroll_tree.set_all_scroll_offsets(&old_scroll_offsets);
+        self.scroll_tree.snap_mandatory_nodes();
     }
 }

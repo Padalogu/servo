@@ -7,17 +7,19 @@ use std::cell::Cell;
 use app_units::Au;
 use dom_struct::dom_struct;
 use euclid::num::Zero;
-use euclid::{Rect, Size2D};
-use html5ever::ns;
+use euclid::{Point2D, Rect, Size2D};
+use html5ever::{LocalName, local_name, ns};
 use js::context::{JSContext, NoGC};
 use js::rust::HandleObject;
-use layout_api::BoxAreaType;
+use layout_api::{BoxAreaType, QueryMsg};
 use script_bindings::callback::{RootedCallback, TracedCallback};
 use script_bindings::cell::DomRefCell;
 use script_bindings::reflector::{Reflector, reflect_dom_object_with_proto};
+use style::properties::{LonghandId, PropertyId};
 use style_traits::CSSPixel;
 
 use crate::dom::bindings::callback::ExceptionHandling;
+use crate::dom::bindings::codegen::Bindings::NodeBinding::NodeMethods;
 use crate::dom::bindings::codegen::Bindings::ResizeObserverBinding::{
     ResizeObserverBoxOptions, ResizeObserverCallback, ResizeObserverMethods, ResizeObserverOptions,
 };
@@ -30,6 +32,7 @@ use crate::dom::element::Element;
 use crate::dom::node::{Node, NodeTraits};
 use crate::dom::resizeobserverentry::ResizeObserverEntry;
 use crate::dom::resizeobserversize::{ResizeObserverSize, ResizeObserverSizeImpl};
+use crate::dom::svg::svggraphicselement::SVGGraphicsElement;
 use crate::dom::window::Window;
 
 /// <https://drafts.csswg.org/resize-observer/#calculate-depth-for-node>
@@ -98,7 +101,7 @@ impl ResizeObserver {
             observation.state.set(Default::default());
 
             // Step 2.2.1 If observation.isActive() is true
-            if observation.is_active(cx, target) {
+            if observation.is_active(target) {
                 // Step 2.2.1.1 Let targetDepth be result of calculate depth for node for observation.target.
                 let target_depth = calculate_depth_for_node(cx, target);
 
@@ -122,10 +125,18 @@ impl ResizeObserver {
         shallowest_target_depth: &mut ResizeObservationDepth,
     ) {
         // Step 2.1 If observer.[[activeTargets]] slot is empty, continue.
-        // NOTE: Due to the way we implement the activeTarges internal slot we can't easily
-        // know if it's empty. Instead we remember whether there were any active observation
-        // targets during the following traversal and return if there were none.
-        let mut has_active_observation_targets = false;
+        let Some(first_active_target) = self.observation_targets.borrow().iter().find_map(
+            |(observation, target)| {
+                (observation.state.get() == ObservationState::Active)
+                    .then(|| DomRoot::from_ref(&**target))
+            },
+        ) else {
+            return;
+        };
+
+        first_active_target
+            .owner_window()
+            .layout_reflow(cx, QueryMsg::BoxArea);
 
         // Step 2.2 Let entries be an empty list of ResizeObserverEntryies.
         let mut entries: Vec<DomRoot<ResizeObserverEntry>> = Default::default();
@@ -135,7 +146,6 @@ impl ResizeObserver {
             let ObservationState::Active = observation.state.get() else {
                 continue;
             };
-            has_active_observation_targets = true;
 
             let window = target.owner_window();
             let entry = create_and_populate_a_resizeobserverentry(cx, &window, target, observation);
@@ -146,10 +156,6 @@ impl ResizeObserver {
             if target_depth < *shallowest_target_depth {
                 *shallowest_target_depth = target_depth;
             }
-        }
-
-        if !has_active_observation_targets {
-            return;
         }
 
         // Step 2.4 Invoke observer.[[callback]] with entries.
@@ -177,28 +183,35 @@ fn create_and_populate_a_resizeobserverentry(
     target: &Element,
     observation: &ResizeObservation,
 ) -> DomRoot<ResizeObserverEntry> {
-    // Step 3. Set this.borderBoxSize slot to result of calculating box size given target and observedBox of "border-box".
-    let border_box_size = calculate_box_size(cx, target, &ResizeObserverBoxOptions::Border_box);
-    // Step 4. Set this.contentBoxSize slot to result of calculating box size given target and observedBox of "content-box".
-    let content_box_size = calculate_box_size(cx, target, &ResizeObserverBoxOptions::Content_box);
+    let svg_box = svg_non_css_box_rect(target);
+    let content_box_css = svg_box.unwrap_or_else(|| {
+        let raw = window
+            .box_area_query_without_reflow(target.upcast(), BoxAreaType::Content, true)
+            .unwrap_or_else(Rect::zero);
+        rect_au_to_css_px(&raw)
+    });
+    let border_box_css = svg_box.unwrap_or_else(|| {
+        let raw = window
+            .box_area_query_without_reflow(target.upcast(), BoxAreaType::Border, true)
+            .unwrap_or_else(Rect::zero);
+        rect_au_to_css_px(&raw)
+    });
 
-    // Step 5. Set this.devicePixelContentBoxSize slot to result of calculating box size given target and observedBox of "device-pixel-content-box".
-    let device_pixel_content_box = calculate_box_size(
-        cx,
-        target,
-        &ResizeObserverBoxOptions::Device_pixel_content_box,
-    );
+    let is_vertical = is_vertical_writing_mode(window, target);
+    let border_logical = logical_size_from_rect(&border_box_css, is_vertical);
+    let content_logical = logical_size_from_rect(&content_box_css, is_vertical);
+    let device_rect = scale_rect_to_device_px(window, target, &content_box_css);
+    let device_logical = logical_size_from_rect(&device_rect, is_vertical);
 
     // Note: this is safe because an observation is
     // initialized with one reported size (zero).
     // The spec plans to store multiple reported sizes,
     // but for now there can be only one.
-    let last_size = match observation.observed_box {
-        ResizeObserverBoxOptions::Content_box => content_box_size,
-        ResizeObserverBoxOptions::Border_box => border_box_size,
-        ResizeObserverBoxOptions::Device_pixel_content_box => device_pixel_content_box,
+    let last_reported_size = match observation.observed_box {
+        ResizeObserverBoxOptions::Content_box => content_logical,
+        ResizeObserverBoxOptions::Border_box => border_logical,
+        ResizeObserverBoxOptions::Device_pixel_content_box => device_logical,
     };
-    let last_reported_size = ResizeObserverSizeImpl::new(last_size.width(), last_size.height());
 
     {
         let mut sizes = observation.last_reported_sizes.safe_borrow_mut(cx.no_gc());
@@ -229,28 +242,13 @@ fn create_and_populate_a_resizeobserverentry(
         None,
         padding_left.to_f64_px(),
         padding_top.to_f64_px(),
-        content_box_size.width(),
-        content_box_size.height(),
+        content_box_css.width(),
+        content_box_css.height(),
     );
 
-    let border_box_size = ResizeObserverSize::new(
-        cx,
-        window,
-        ResizeObserverSizeImpl::new(border_box_size.width(), border_box_size.height()),
-    );
-    let content_box_size = ResizeObserverSize::new(
-        cx,
-        window,
-        ResizeObserverSizeImpl::new(content_box_size.width(), content_box_size.height()),
-    );
-    let device_pixel_content_box = ResizeObserverSize::new(
-        cx,
-        window,
-        ResizeObserverSizeImpl::new(
-            device_pixel_content_box.width(),
-            device_pixel_content_box.height(),
-        ),
-    );
+    let border_box_size = ResizeObserverSize::new(cx, window, border_logical);
+    let content_box_size = ResizeObserverSize::new(cx, window, content_logical);
+    let device_pixel_content_box = ResizeObserverSize::new(cx, window, device_logical);
 
     // Step 1. Let this be a new ResizeObserverEntry.
     // Step 2. Set this.target slot to target.
@@ -281,13 +279,18 @@ impl ResizeObserverMethods<crate::DomTypeHolder> for ResizeObserver {
 
     /// <https://drafts.csswg.org/resize-observer/#dom-resizeobserver-observe>
     fn Observe(&self, no_gc: &NoGC, target: &Element, options: &ResizeObserverOptions) {
-        // Step 1. If target is in [[observationTargets]] slot, call unobserve() with argument target.
-        let is_present = self
+        // Step 1. If target is in [[observationTargets]] slot, preserve existing
+        // lastReportedSizes when observedBox is unchanged; otherwise unobserve and re-add.
+        let existing_observed_box = self
             .observation_targets
             .borrow()
             .iter()
-            .any(|(_obs, other)| &**other == target);
-        if is_present {
+            .find(|(_obs, other)| &**other == target)
+            .map(|(obs, _other)| obs.observed_box);
+        if let Some(observed_box) = existing_observed_box {
+            if observed_box == options.box_ {
+                return;
+            }
             self.Unobserve(no_gc, target);
         }
 
@@ -357,13 +360,13 @@ impl ResizeObservation {
     }
 
     /// <https://drafts.csswg.org/resize-observer/#dom-resizeobservation-isactive>
-    fn is_active(&self, cx: &mut JSContext, target: &Element) -> bool {
+    fn is_active(&self, target: &Element) -> bool {
         let Some(last_reported_size) = self.last_reported_sizes.borrow().first().copied() else {
             return true;
         };
-        let box_size = calculate_box_size(cx, target, &self.observed_box);
-        box_size.width() != last_reported_size.inline_size() ||
-            box_size.height() != last_reported_size.block_size()
+        let box_size = calculate_box_size(target, &self.observed_box);
+        box_size.inline_size() != last_reported_size.inline_size() ||
+            box_size.block_size() != last_reported_size.block_size()
     }
 }
 
@@ -376,67 +379,168 @@ fn calculate_depth_for_node(no_gc: &NoGC, target: &Element) -> ResizeObservation
     ResizeObservationDepth(depth)
 }
 
+fn rect_au_to_css_px(rect: &Rect<Au, CSSPixel>) -> Rect<f64, CSSPixel> {
+    Rect::new(
+        rect.origin.map(|coordinate| coordinate.to_f64_px()),
+        Size2D::new(rect.size.width.to_f64_px(), rect.size.height.to_f64_px()),
+    )
+}
+
+fn is_vertical_writing_mode(window: &Window, target: &Element) -> bool {
+    let wm = window.resolved_style_query_without_reflow(
+        target,
+        None,
+        PropertyId::NonCustom(LonghandId::WritingMode.into()),
+    );
+    matches!(
+        wm.as_str(),
+        "vertical-rl" | "vertical-lr" | "sideways-rl" | "sideways-lr"
+    )
+}
+
+fn logical_size_from_rect(rect: &Rect<f64, CSSPixel>, is_vertical: bool) -> ResizeObserverSizeImpl {
+    if is_vertical {
+        ResizeObserverSizeImpl::new(rect.height(), rect.width())
+    } else {
+        ResizeObserverSizeImpl::new(rect.width(), rect.height())
+    }
+}
+
+fn scale_rect_to_device_px(
+    window: &Window,
+    target: &Element,
+    rect: &Rect<f64, CSSPixel>,
+) -> Rect<f64, CSSPixel> {
+    let css_zoom = window.current_css_zoom_query_without_reflow(target.upcast()) as f64;
+    let zoom_factor = if css_zoom.is_finite() && css_zoom > 0.0 {
+        css_zoom
+    } else {
+        1.0
+    };
+    let effective_scale = window.device_pixel_ratio().get() as f64 * zoom_factor;
+    let to_device_px = |coord: f64| (coord * effective_scale).round();
+    let left = to_device_px(rect.origin.x);
+    let top = to_device_px(rect.origin.y);
+    let right = to_device_px(rect.origin.x + rect.size.width);
+    let bottom = to_device_px(rect.origin.y + rect.size.height);
+    Rect::new(
+        Point2D::new(left, top),
+        Size2D::new((right - left).max(0.0), (bottom - top).max(0.0)),
+    )
+}
+
+fn parse_svg_non_negative_px_attr(element: &Element, name: &LocalName) -> Option<f64> {
+    let raw = element.get_string_attribute(name);
+    let raw_str = raw.str();
+    let trimmed = raw_str.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let numeric = trimmed.strip_suffix("px").unwrap_or(trimmed).trim();
+    numeric
+        .parse::<f64>()
+        .ok()
+        .filter(|v| v.is_finite() && *v >= 0.0)
+}
+
+fn resolve_svg_viewport_dim(target: &Element, name: &LocalName) -> Option<f64> {
+    if let Some(px) = parse_svg_non_negative_px_attr(target, name) {
+        return Some(px);
+    }
+    let raw = target.get_string_attribute(name);
+    let raw_str = raw.str();
+    let trimmed = raw_str.trim();
+    if let Some(pct_str) = trimmed.strip_suffix('%') {
+        if let Some(pct) = pct_str
+            .trim()
+            .parse::<f64>()
+            .ok()
+            .filter(|v| v.is_finite() && *v >= 0.0)
+        {
+            if let Some(parent_el) = target.upcast::<Node>().GetParentElement() {
+                if let Some(parent_dim) = parse_svg_non_negative_px_attr(&parent_el, name) {
+                    return Some(parent_dim * (pct / 100.0));
+                }
+            }
+        }
+    }
+    None
+}
+
+fn svg_non_css_box_rect(target: &Element) -> Option<Rect<f64, CSSPixel>> {
+    if *target.namespace() != ns!(svg) ||
+        target.has_css_layout_box() ||
+        !target.upcast::<Node>().is_connected()
+    {
+        return None;
+    }
+
+    let local = target.local_name();
+    if matches!(
+        *local,
+        local_name!("foreignObject") | local_name!("image") | local_name!("svg")
+    ) {
+        let width = resolve_svg_viewport_dim(target, &local_name!("width"));
+        let height = resolve_svg_viewport_dim(target, &local_name!("height"));
+        match (width, height) {
+            (Some(w), Some(h)) => {
+                return Some(Rect::new(Point2D::zero(), Size2D::new(w, h)));
+            },
+            (Some(w), None) if *local == local_name!("svg") => {
+                return Some(Rect::new(Point2D::zero(), Size2D::new(w, 0.0)));
+            },
+            (None, Some(h)) if *local == local_name!("svg") => {
+                return Some(Rect::new(Point2D::zero(), Size2D::new(0.0, h)));
+            },
+            _ => {},
+        }
+    }
+
+    target
+        .downcast::<SVGGraphicsElement>()
+        .and_then(|graphics| graphics.bounding_box())
+        .map(|(_, _, w, h)| Rect::new(Point2D::zero(), Size2D::new(w.max(0.0), h.max(0.0))))
+}
+
 /// <https://drafts.csswg.org/resize-observer/#calculate-box-size>
 ///
-/// The dimensions of the returned `Rect` depend on the type of box being observed.
+/// The dimensions of the returned value depend on the type of box being observed.
 /// For `ResizeObserverBoxOptions::Content_box` and `ResizeObserverBoxOptions::Border_box`,
 /// the values will be in `px`. For `ResizeObserverBoxOptions::Device_pixel_content_box` they
 /// will be in integral device pixels.
 fn calculate_box_size(
-    cx: &mut JSContext,
     target: &Element,
     observed_box: &ResizeObserverBoxOptions,
-) -> Rect<f64, CSSPixel> {
-    match observed_box {
-        ResizeObserverBoxOptions::Content_box => {
-            // Note: only taking first fragment,
-            // but the spec will expand to cover all fragments.
-            let content_box = target
-                .owner_window()
-                .box_area_query(cx, target.upcast(), BoxAreaType::Content, true)
-                .unwrap_or_else(Rect::zero);
+) -> ResizeObserverSizeImpl {
+    let window = target.owner_window();
+    let is_vertical = is_vertical_writing_mode(&window, target);
+    let svg_box = svg_non_css_box_rect(target);
 
-            Rect::new(
-                content_box.origin.map(|coordinate| coordinate.to_f64_px()),
-                Size2D::new(
-                    content_box.size.width.to_f64_px(),
-                    content_box.size.height.to_f64_px(),
-                ),
-            )
-        },
-        ResizeObserverBoxOptions::Border_box => {
-            // Note: only taking first fragment,
-            // but the spec will expand to cover all fragments.
-            let border_box = target
-                .owner_window()
-                .box_area_query(cx, target.upcast(), BoxAreaType::Border, true)
+    let physical_rect = match observed_box {
+        ResizeObserverBoxOptions::Content_box => svg_box.unwrap_or_else(|| {
+            let content_box = window
+                .box_area_query_without_reflow(target.upcast(), BoxAreaType::Content, true)
                 .unwrap_or_else(Rect::zero);
-
-            Rect::new(
-                border_box.origin.map(|coordinate| coordinate.to_f64_px()),
-                Size2D::new(
-                    border_box.size.width.to_f64_px(),
-                    border_box.size.height.to_f64_px(),
-                ),
-            )
-        },
+            rect_au_to_css_px(&content_box)
+        }),
+        ResizeObserverBoxOptions::Border_box => svg_box.unwrap_or_else(|| {
+            let border_box = window
+                .box_area_query_without_reflow(target.upcast(), BoxAreaType::Border, true)
+                .unwrap_or_else(Rect::zero);
+            rect_au_to_css_px(&border_box)
+        }),
         ResizeObserverBoxOptions::Device_pixel_content_box => {
-            let device_pixel_ratio = target.owner_window().device_pixel_ratio().get() as f64;
-            let content_box = target
-                .owner_window()
-                .box_area_query(cx, target.upcast(), BoxAreaType::Content, true)
-                .unwrap_or_else(Rect::zero);
-
-            let to_device_px = |length: Au| (length.to_f64_px() * device_pixel_ratio).round();
-            Rect::new(
-                content_box.origin.map(to_device_px),
-                Size2D::new(
-                    to_device_px(content_box.size.width),
-                    to_device_px(content_box.size.height),
-                ),
-            )
+            let content_box_css = svg_box.unwrap_or_else(|| {
+                let content_box = window
+                    .box_area_query_without_reflow(target.upcast(), BoxAreaType::Content, true)
+                    .unwrap_or_else(Rect::zero);
+                rect_au_to_css_px(&content_box)
+            });
+            scale_rect_to_device_px(&window, target, &content_box_css)
         },
-    }
+    };
+
+    logical_size_from_rect(&physical_rect, is_vertical)
 }
 
 impl script_bindings::callback::OwnerWindow<crate::DomTypeHolder> for ResizeObserver {}

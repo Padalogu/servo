@@ -108,7 +108,7 @@ impl MixedMessage {
                 ScriptThreadMessage::PreferencesUpdated(..) => None,
                 ScriptThreadMessage::NoLongerWaitingOnAsychronousImageUpdates(_) => None,
                 ScriptThreadMessage::ForwardKeyboardScroll(id, _) => Some(*id),
-                ScriptThreadMessage::RequestScreenshotReadiness(_, id) => Some(*id),
+                ScriptThreadMessage::RequestScreenshotReadiness(_, id, _) => Some(*id),
                 ScriptThreadMessage::EmbedderControlResponse(id, _) => Some(id.pipeline_id),
                 ScriptThreadMessage::SetUserContents(..) => None,
                 ScriptThreadMessage::DestroyUserContentManager(..) => None,

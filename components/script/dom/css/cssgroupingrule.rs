@@ -12,6 +12,7 @@ use super::cssconditionrule::CSSConditionRule;
 use super::csslayerblockrule::CSSLayerBlockRule;
 use super::cssrule::CSSRule;
 use super::cssrulelist::{CSSRuleList, RulesSource};
+use super::cssstartingstylerule::CSSStartingStyleRule;
 use super::cssstylerule::CSSStyleRule;
 use super::cssstylesheet::CSSStyleSheet;
 use crate::dom::bindings::codegen::Bindings::CSSGroupingRuleBinding::CSSGroupingRuleMethods;
@@ -45,6 +46,8 @@ impl CSSGroupingRule {
                 rule.clone_rules()
             } else if let Some(rule) = self.downcast::<CSSLayerBlockRule>() {
                 rule.clone_rules()
+            } else if let Some(rule) = self.downcast::<CSSStartingStyleRule>() {
+                rule.clone_rules()
             } else if let Some(rule) = self.downcast::<CSSStyleRule>() {
                 rule.ensure_rules()
             } else {
@@ -53,7 +56,7 @@ impl CSSGroupingRule {
             CSSRuleList::new(
                 cx,
                 self.global().as_window(),
-                Some(self),
+                Some(self.upcast()),
                 parent_stylesheet,
                 RulesSource::Rules(rules),
             )
@@ -75,6 +78,12 @@ impl CSSGroupingRule {
     ) {
         if let Some(rulelist) = self.rule_list.get() {
             rulelist.update_rules(RulesSource::Rules(rules.clone()), guard);
+        }
+    }
+
+    pub(crate) fn deparent_children(&self) {
+        if let Some(list) = self.rule_list.get() {
+            list.deparent_all();
         }
     }
 }

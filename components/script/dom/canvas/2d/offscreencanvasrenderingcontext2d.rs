@@ -13,7 +13,7 @@ use crate::canvas_context::{CanvasContext, HTMLCanvasElementOrOffscreenCanvas};
 use crate::dom::bindings::codegen::Bindings::CanvasRenderingContext2DBinding::{
     CanvasDirection, CanvasFillRule, CanvasImageSource, CanvasLineCap, CanvasLineJoin,
     CanvasRenderingContext2DMethods, CanvasRenderingContext2DSettings, CanvasTextAlign,
-    CanvasTextBaseline,
+    CanvasTextBaseline, ImageDataSettings, PredefinedColorSpace,
 };
 use crate::dom::bindings::codegen::Bindings::DOMMatrixBinding::DOMMatrix2DInit;
 use crate::dom::bindings::codegen::Bindings::OffscreenCanvasRenderingContext2DBinding::OffscreenCanvasRenderingContext2DMethods;
@@ -76,6 +76,10 @@ impl OffscreenCanvasRenderingContext2D {
 
     pub(crate) fn send_canvas_command_immediate(&self, msg: CanvasCommand) {
         self.context.send_canvas_command_immediate(msg)
+    }
+
+    pub(crate) fn color_space(&self) -> PredefinedColorSpace {
+        self.context.color_space()
     }
 }
 
@@ -420,8 +424,9 @@ impl OffscreenCanvasRenderingContext2DMethods<crate::DomTypeHolder>
         cx: &mut JSContext,
         sw: i32,
         sh: i32,
+        settings: &ImageDataSettings,
     ) -> Fallible<DomRoot<ImageData>> {
-        self.context.CreateImageData(cx, sw, sh)
+        self.context.CreateImageData(cx, sw, sh, settings)
     }
 
     /// <https://html.spec.whatwg.org/multipage/#dom-context-2d-createimagedata>
@@ -441,8 +446,9 @@ impl OffscreenCanvasRenderingContext2DMethods<crate::DomTypeHolder>
         sy: i32,
         sw: i32,
         sh: i32,
+        settings: &ImageDataSettings,
     ) -> Fallible<DomRoot<ImageData>> {
-        self.context.GetImageData(cx, sx, sy, sw, sh)
+        self.context.GetImageData(cx, sx, sy, sw, sh, settings)
     }
 
     /// <https://html.spec.whatwg.org/multipage/#dom-context-2d-putimagedata>

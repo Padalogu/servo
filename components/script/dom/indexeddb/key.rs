@@ -417,12 +417,41 @@ pub fn convert_value_to_key_range(
     Ok(IndexedDBKeyRange::only(key))
 }
 
+/// Returns true if `input` is a JS object kind that represents an IndexedDB key
+/// or key range (`IDBKeyRange`, `Date`, `ArrayBuffer`, `ArrayBufferView`, or `Array`),
+/// rather than an `IDBGetAllOptions` dictionary.
+#[expect(unsafe_code)]
+pub(crate) fn is_js_key_object(cx: &mut JSContext, input: HandleValue) -> Result<bool, Error> {
+    if !input.is_object() {
+        return Ok(false);
+    }
+    if root_from_handlevalue::<IDBKeyRange>(cx, input).is_ok() {
+        return Ok(true);
+    }
+    rooted!(&in(cx) let object = input.to_object());
+    unsafe {
+        let mut is_date = false;
+        if !ObjectIsDate(cx, object.handle(), &mut is_date) {
+            return Err(Error::JSFailed);
+        }
+        if is_date || IsArrayBufferObject(*object) || JS_IsArrayBufferViewObject(*object) {
+            return Ok(true);
+        }
+        let mut is_array = false;
+        if !IsArrayObject(cx, input, &mut is_array) {
+            return Err(Error::JSFailed);
+        }
+        Ok(is_array)
+    }
+}
+
 pub(crate) fn map_backend_error_to_dom_error(error: BackendError) -> Error {
     match error {
         BackendError::QuotaExceeded => Error::QuotaExceeded {
             quota: None,
             requested: None,
         },
+        BackendError::Constraint => Error::Constraint(None),
         BackendError::DbErr(details) => {
             Error::Operation(Some(format!("IndexedDB open failed: {details}")))
         },
@@ -449,7 +478,10 @@ pub(crate) fn evaluate_key_path_on_value(
         // Step 1. If keyPath is a list of strings, then:
         KeyPath::StringSequence(key_path) => {
             // Step 1.1. Let result be a new Array object created as if by the expression [].
-            rooted!(&in(cx) let mut result = JS_NewObject(cx, None));
+            rooted!(&in(cx) let result = unsafe { NewArrayObject1(cx.raw_cx(), 0) });
+            if result.get().is_null() {
+                return Err(Error::JSFailed);
+            }
 
             // Step 1.2. Let i be 0.
             // Step 1.3. For each item in keyPath:
@@ -785,6 +817,64 @@ pub(crate) fn inject_key_into_value(
     Ok(true)
 }
 
+/// <https://www.w3.org/TR/IndexedDB-3/#convert-a-value-to-a-multientry-key>
+#[expect(unsafe_code)]
+fn convert_value_to_multientry_key(
+    cx: &mut JSContext,
+    input: HandleValue,
+) -> Result<ConversionResult, Error> {
+    // Step 1. If input is an Array exotic object, then:
+    if input.is_object() {
+        rooted!(&in(cx) let object = input.to_object());
+        let mut is_array = false;
+        if unsafe { !IsArrayObject(cx, input, &mut is_array) } {
+            return Err(Error::JSFailed);
+        }
+        if is_array {
+            // Step 1.1. Let len be ? ToLength(? Get(input, "length")).
+            let mut len = 0;
+            if unsafe { !GetArrayLength(cx, object.handle(), &mut len) } {
+                return Err(Error::JSFailed);
+            }
+            // Step 1.2. Let keys be a new empty list.
+            let mut keys = Vec::new();
+            // Step 1.3. Let index be 0.
+            let mut index: u32 = 0;
+            // Step 1.4. While index is less than len:
+            while index < len {
+                // Step 1.4.1. Let entry be ? Get(input, index).
+                rooted!(&in(cx) let mut id: PropertyKey);
+                if unsafe { !JS_IndexToId(cx, index, id.handle_mut()) } {
+                    return Err(Error::JSFailed);
+                }
+                rooted!(&in(cx) let mut entry = UndefinedValue());
+                if !JS_GetPropertyById(cx, object.handle(), id.handle(), entry.handle_mut()) {
+                    return Err(Error::JSFailed);
+                }
+
+                // Step 1.4.2. Let key be the result of converting a value to a key with arguments
+                // entry and a new empty set. ReturnIfAbrupt(key).
+                // Step 1.4.3. If key is not "invalid value" or "invalid type", and keys does not
+                // contain key, append key to keys.
+                if let ConversionResult::Valid(key) =
+                    convert_value_to_key(cx, entry.handle(), None)?
+                    && !keys.contains(&key)
+                {
+                    keys.push(key);
+                }
+
+                // Step 1.4.4. Increase index by 1.
+                index += 1;
+            }
+            // Step 1.5. Return a new array key with value keys.
+            return Ok(ConversionResult::Valid(IndexedDBKeyType::Array(keys)));
+        }
+    }
+
+    // Step 2. Otherwise, return the result of converting a value to a key with argument input.
+    convert_value_to_key(cx, input, None)
+}
+
 /// <https://www.w3.org/TR/IndexedDB-3/#extract-a-key-from-a-value-using-a-key-path>
 pub(crate) fn extract_key(
     cx: &mut JSContext,
@@ -805,16 +895,15 @@ pub(crate) fn extract_key(
     // Step 3. Let key be the result of running the steps to convert a value to a key with r if the
     // multiEntry flag is unset, and the result of running the steps to convert a value to a
     // multiEntry key with r otherwise. Rethrow any exceptions.
-    let key = match multi_entry {
-        Some(true) => {
-            // TODO: implement convert_value_to_multientry_key
-            unimplemented!("multiEntry keys are not yet supported");
-        },
-        _ => match convert_value_to_key(cx, r.handle(), None)? {
-            ConversionResult::Valid(key) => key,
-            // Step 4. If key is invalid, return invalid.
-            ConversionResult::Invalid => return Ok(ExtractionResult::Invalid),
-        },
+    let conversion = if multi_entry == Some(true) {
+        convert_value_to_multientry_key(cx, r.handle())?
+    } else {
+        convert_value_to_key(cx, r.handle(), None)?
+    };
+    let key = match conversion {
+        ConversionResult::Valid(key) => key,
+        // Step 4. If key is invalid, return invalid.
+        ConversionResult::Invalid => return Ok(ExtractionResult::Invalid),
     };
 
     // Step 5. Return key.

@@ -261,6 +261,90 @@ pub fn get_range_request_bounds(range: Option<Range>, len: u64) -> RangeRequestB
     }
 }
 
+/// <https://fetch.spec.whatwg.org/#parse-a-single-range-header-value>
+pub fn parse_single_range_header_value(
+    value: &[u8],
+    allow_whitespace: bool,
+) -> Result<RangeRequestBounds, ()> {
+    let rest = value.strip_prefix(b"bytes").ok_or(())?;
+    let mut i = 0usize;
+    let skip_ws = |bytes: &[u8], idx: &mut usize| {
+        if allow_whitespace {
+            while *idx < bytes.len() && matches!(bytes[*idx], b' ' | b'\t') {
+                *idx += 1;
+            }
+        }
+    };
+
+    skip_ws(rest, &mut i);
+    if rest.get(i) != Some(&b'=') {
+        return Err(());
+    }
+    i += 1;
+    skip_ws(rest, &mut i);
+
+    let start_begin = i;
+    while i < rest.len() && rest[i].is_ascii_digit() {
+        i += 1;
+    }
+    let range_start = if i > start_begin {
+        let s = std::str::from_utf8(&rest[start_begin..i]).map_err(|_| ())?;
+        Some(s.parse::<u64>().map_err(|_| ())?)
+    } else {
+        None
+    };
+
+    skip_ws(rest, &mut i);
+    if rest.get(i) != Some(&b'-') {
+        return Err(());
+    }
+    i += 1;
+    skip_ws(rest, &mut i);
+
+    let end_begin = i;
+    while i < rest.len() && rest[i].is_ascii_digit() {
+        i += 1;
+    }
+    let range_end = if i > end_begin {
+        let s = std::str::from_utf8(&rest[end_begin..i]).map_err(|_| ())?;
+        Some(s.parse::<u64>().map_err(|_| ())?)
+    } else {
+        None
+    };
+
+    if i != rest.len() {
+        return Err(());
+    }
+
+    match (range_start, range_end) {
+        (None, None) => Err(()),
+        (Some(start), Some(end)) => {
+            if start > end {
+                return Err(());
+            }
+            let start = i64::try_from(start).map_err(|_| ())?;
+            let end = end.min(i64::MAX as u64) as i64;
+            Ok(RangeRequestBounds::Final(RelativePos::from_opts(
+                Some(start),
+                Some(end),
+            )))
+        },
+        (Some(start), None) => {
+            let start = i64::try_from(start).map_err(|_| ())?;
+            Ok(RangeRequestBounds::Final(RelativePos::from_opts(
+                Some(start),
+                None,
+            )))
+        },
+        (None, Some(suffix)) => {
+            if suffix == 0 {
+                return Err(());
+            }
+            Ok(RangeRequestBounds::Pending(suffix))
+        },
+    }
+}
+
 pub fn partial_content(response: &mut Response) {
     response.status = StatusCode::PARTIAL_CONTENT.into();
 }

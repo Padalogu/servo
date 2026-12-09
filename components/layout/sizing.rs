@@ -145,9 +145,10 @@ pub(crate) fn outer_inline(
     let ContentBoxSizesAndPBM {
         content_box_sizes,
         pbm,
-        mut depends_on_block_constraints,
+        depends_on_block_constraints,
         preferred_size_computes_to_auto,
     } = layout_style.content_box_sizes_and_padding_border_margin(containing_block);
+    let depends_on_block_constraints = Cell::new(depends_on_block_constraints);
     let margin = pbm.margin.map(|v| v.auto_is(Au::zero));
     let pbm_sums = LogicalVec2 {
         block: pbm.padding_border_sums.block + margin.block_sum(),
@@ -155,48 +156,58 @@ pub(crate) fn outer_inline(
     };
     let style = layout_style.style();
     let is_table = layout_style.is_table();
+    let aspect_ratio = establishes_containing_block
+        .then(|| get_preferred_aspect_ratio(&pbm.padding_border_sums))
+        .flatten();
+    let block_stretch_size = containing_block.block_stretch_size(pbm_sums.block);
+    let block_automatic_size =
+        if preferred_size_computes_to_auto.block && auto_block_size_stretches_to_containing_block {
+            Size::Stretch
+        } else {
+            Size::FitContent
+        };
+    let tentative_block_size = if establishes_containing_block {
+        let mut block_size =
+            if let Some(block_content_size) = get_tentative_block_content_size(aspect_ratio) {
+                SizeConstraint::Definite(content_box_sizes.block.resolve(
+                    LogicalAxis::Block,
+                    block_automatic_size,
+                    || auto_minimum.block,
+                    block_stretch_size,
+                    || block_content_size,
+                    is_table,
+                ))
+            } else {
+                content_box_sizes.block.resolve_extrinsic(
+                    block_automatic_size,
+                    auto_minimum.block,
+                    block_stretch_size,
+                )
+            };
+        if skippable_for_block_percentage_quirk {
+            block_size.replace_if_indefinite_with(containing_block.size.block.into())
+        }
+        block_size
+    } else {
+        SizeConstraint::default()
+    };
     // TODO: Replace `depends_on_contents` with `content_size.get().is_some()` once `LazyCell::get()`
     // becomes stable.
     let depends_on_contents = Cell::new(false);
     let content_size = LazyCell::new(|| {
         depends_on_contents.set(true);
         let constraint_space = if establishes_containing_block {
-            let block_stretch_size = containing_block.block_stretch_size(pbm_sums.block);
-            let automatic_size = if preferred_size_computes_to_auto.block &&
+            if preferred_size_computes_to_auto.block &&
                 auto_block_size_stretches_to_containing_block
             {
-                depends_on_block_constraints = true;
-                Size::Stretch
-            } else {
-                Size::FitContent
-            };
-            let aspect_ratio = get_preferred_aspect_ratio(&pbm.padding_border_sums);
-            let mut block_size =
-                if let Some(block_content_size) = get_tentative_block_content_size(aspect_ratio) {
-                    SizeConstraint::Definite(content_box_sizes.block.resolve(
-                        LogicalAxis::Block,
-                        automatic_size,
-                        || auto_minimum.block,
-                        block_stretch_size,
-                        || block_content_size,
-                        is_table,
-                    ))
-                } else {
-                    content_box_sizes.block.resolve_extrinsic(
-                        automatic_size,
-                        auto_minimum.block,
-                        block_stretch_size,
-                    )
-                };
-            if skippable_for_block_percentage_quirk {
-                block_size.replace_if_indefinite_with(containing_block.size.block.into())
+                depends_on_block_constraints.set(true);
             }
-            ConstraintSpace::new(block_size, style, aspect_ratio)
+            ConstraintSpace::new(tentative_block_size, style, aspect_ratio)
         } else {
             // Even if the size doesn't directly depend on block constraints, since this box
             // doesn't establish a containing block, its contents can depend on its block
             // constraints. And thus have a dependency via the intrinsic size.
-            depends_on_block_constraints = true;
+            depends_on_block_constraints.set(true);
             // This assumes that there is no preferred aspect ratio, or that there is no
             // block size constraint to be transferred so the ratio is irrelevant.
             // We only get into here for anonymous blocks, for which the assumption holds.
@@ -235,16 +246,19 @@ pub(crate) fn outer_inline(
             Size::QuirkyStretch => unreachable!("Quirky stretch can't be an inline size"),
         })
     };
-    let (mut preferred_min_content, preferred_max_content, preferred_depends_on_block_constraints) =
-        resolve_non_initial(content_box_sizes.inline.preferred, None)
-            .unwrap_or_else(|| resolve_non_initial(Size::FitContent, None).unwrap());
+    let (
+        mut preferred_min_content,
+        mut preferred_max_content,
+        mut preferred_depends_on_block_constraints,
+    ) = resolve_non_initial(content_box_sizes.inline.preferred, None)
+        .unwrap_or_else(|| resolve_non_initial(Size::FitContent, None).unwrap());
     let (mut min_min_content, mut min_max_content, mut min_depends_on_block_constraints) =
         resolve_non_initial(
             content_box_sizes.inline.min,
             Some((Au::zero(), Au::zero(), false)),
         )
         .unwrap_or((auto_minimum.inline, auto_minimum.inline, false));
-    let (mut max_min_content, max_max_content, max_depends_on_block_constraints) =
+    let (mut max_min_content, mut max_max_content, mut max_depends_on_block_constraints) =
         resolve_non_initial(content_box_sizes.inline.max, None)
             .map(|(min_content, max_content, depends_on_block_constraints)| {
                 (
@@ -286,6 +300,94 @@ pub(crate) fn outer_inline(
         min_min_content.max_assign(content_size.sizes.min_content);
         min_max_content.max_assign(content_size.sizes.min_content);
         min_depends_on_block_constraints |= content_size.depends_on_block_constraints;
+    } else if !is_replaced &&
+        establishes_containing_block &&
+        let Some(ratio) = aspect_ratio
+    {
+        let overflow = AxesOverflow::from(style);
+        let inline_overflow = if style.writing_mode.is_horizontal() {
+            overflow.x
+        } else {
+            overflow.y
+        };
+        let inline_overflow_is_non_scrollable =
+            matches!(inline_overflow, Overflow::Visible | Overflow::Clip);
+        let inline_is_auto_or_intrinsic = matches!(
+            content_box_sizes.inline.preferred,
+            Size::Initial | Size::MinContent | Size::MaxContent | Size::FitContent
+        );
+        match tentative_block_size {
+            SizeConstraint::Definite(block_size) if inline_is_auto_or_intrinsic => {
+                let ratio_inline = ratio
+                    .compute_dependent_size(LogicalAxis::Inline, block_size)
+                    .max(Au::zero());
+                preferred_min_content = ratio_inline;
+                preferred_max_content = ratio_inline;
+                preferred_depends_on_block_constraints = true;
+                depends_on_block_constraints.set(true);
+                if matches!(
+                    content_box_sizes.inline.min,
+                    Size::MinContent | Size::MaxContent | Size::FitContent
+                ) {
+                    min_min_content = ratio_inline;
+                    min_max_content = ratio_inline;
+                    min_depends_on_block_constraints = true;
+                }
+                if matches!(
+                    content_box_sizes.inline.max,
+                    Size::MinContent | Size::MaxContent | Size::FitContent
+                ) {
+                    max_min_content = Some(ratio_inline);
+                    max_max_content = Some(ratio_inline);
+                    max_depends_on_block_constraints = true;
+                }
+                if content_box_sizes.inline.min.is_initial() && inline_overflow_is_non_scrollable {
+                    let auto_min = auto_minimum.inline.max(content_size.sizes.min_content);
+                    min_min_content.max_assign(auto_min.clamp_below_max(max_min_content));
+                    min_max_content.max_assign(auto_min.clamp_below_max(max_max_content));
+                    min_depends_on_block_constraints |= content_size.depends_on_block_constraints;
+                }
+            },
+            SizeConstraint::MinMax(min_b, max_b) if inline_is_auto_or_intrinsic => {
+                if !min_b.is_zero() {
+                    let transferred_min = ratio
+                        .compute_dependent_size(LogicalAxis::Inline, min_b)
+                        .max(Au::zero());
+                    min_min_content.max_assign(transferred_min.clamp_below_max(max_min_content));
+                    min_max_content.max_assign(transferred_min.clamp_below_max(max_max_content));
+                    min_depends_on_block_constraints = true;
+                    depends_on_block_constraints.set(true);
+                }
+                if let Some(max_b) = max_b {
+                    let max_b = max_b.max(min_b);
+                    let transferred_max = ratio
+                        .compute_dependent_size(LogicalAxis::Inline, max_b)
+                        .max(Au::zero());
+                    max_min_content = Some(
+                        max_min_content
+                            .map_or(transferred_max, |m| m.min(transferred_max))
+                            .max(min_min_content),
+                    );
+                    max_max_content = Some(
+                        max_max_content
+                            .map_or(transferred_max, |m| m.min(transferred_max))
+                            .max(min_max_content),
+                    );
+                    max_depends_on_block_constraints = true;
+                    depends_on_block_constraints.set(true);
+                }
+                if content_box_sizes.inline.min.is_initial() &&
+                    max_b.is_some() &&
+                    inline_overflow_is_non_scrollable
+                {
+                    let auto_min = auto_minimum.inline.max(content_size.sizes.min_content);
+                    min_min_content.max_assign(auto_min.clamp_below_max(max_min_content));
+                    min_max_content.max_assign(auto_min.clamp_below_max(max_max_content));
+                    min_depends_on_block_constraints |= content_size.depends_on_block_constraints;
+                }
+            },
+            _ => {},
+        }
     }
 
     base.outer_inline_content_sizes_depend_on_content
@@ -299,7 +401,7 @@ pub(crate) fn outer_inline(
                 .clamp_between_extremums(min_max_content, max_max_content) +
                 pbm_sums.inline,
         },
-        depends_on_block_constraints: depends_on_block_constraints &&
+        depends_on_block_constraints: depends_on_block_constraints.get() &&
             (preferred_depends_on_block_constraints ||
                 min_depends_on_block_constraints ||
                 max_depends_on_block_constraints),
@@ -715,6 +817,133 @@ impl Sizes {
         preferred.clamp_between_extremums(min, max)
     }
 
+    /// Resolves inline sizes for a formatting context box, accounting for CSS Sizing 4
+    /// `aspect-ratio` transfer and automatic minimum size on non-replaced boxes.
+    #[expect(clippy::too_many_arguments)]
+    pub(crate) fn resolve_with_non_replaced_aspect_ratio(
+        &self,
+        style: &ComputedValues,
+        automatic_size: Size<Au>,
+        stretch_size: Option<Au>,
+        get_content_size: impl FnOnce() -> ContentSizes,
+        is_table: bool,
+        is_replaced: bool,
+        preferred_aspect_ratio: Option<AspectRatio>,
+        opposite_axis_constraint: SizeConstraint,
+    ) -> Au {
+        if is_table || is_replaced {
+            return self.resolve(
+                LogicalAxis::Inline,
+                automatic_size,
+                Au::zero,
+                stretch_size,
+                get_content_size,
+                is_table,
+            );
+        }
+        let Some(ratio) = preferred_aspect_ratio else {
+            return self.resolve(
+                LogicalAxis::Inline,
+                automatic_size,
+                Au::zero,
+                stretch_size,
+                get_content_size,
+                is_table,
+            );
+        };
+
+        let content_size = LazyCell::new(get_content_size);
+        let overflow = AxesOverflow::from(style);
+        let inline_overflow = if style.writing_mode.is_horizontal() {
+            overflow.x
+        } else {
+            overflow.y
+        };
+        let inline_overflow_is_non_scrollable =
+            matches!(inline_overflow, Overflow::Visible | Overflow::Clip);
+        let inline_is_auto_or_intrinsic = matches!(
+            self.preferred,
+            Size::Initial | Size::MinContent | Size::MaxContent | Size::FitContent
+        );
+        let can_apply_ratio_preferred = match self.preferred {
+            Size::MinContent | Size::MaxContent | Size::FitContent => true,
+            Size::Initial => automatic_size != Size::Stretch,
+            _ => false,
+        };
+        let definite_ratio_inline = match opposite_axis_constraint {
+            SizeConstraint::Definite(block_size) => Some(
+                ratio
+                    .compute_dependent_size(LogicalAxis::Inline, block_size)
+                    .max(Au::zero()),
+            ),
+            _ => None,
+        };
+        let preferred = if can_apply_ratio_preferred && let Some(ratio_inline) = definite_ratio_inline {
+            ratio_inline
+        } else {
+            self.preferred
+                .resolve_for_preferred(automatic_size, stretch_size, &content_size)
+        };
+        let ratio_content_size = definite_ratio_inline
+            .map(|ratio_inline| LazyCell::new(move || ContentSizes::from(ratio_inline)));
+        let mut min = if let Some(ref ratio_sizes) = ratio_content_size &&
+            matches!(
+                self.min,
+                Size::MinContent | Size::MaxContent | Size::FitContent
+            )
+        {
+            self.min
+                .resolve_for_min(Au::zero, stretch_size, ratio_sizes, is_table)
+        } else {
+            self.min
+                .resolve_for_min(Au::zero, stretch_size, &content_size, is_table)
+        };
+        let mut max = if let Some(ref ratio_sizes) = ratio_content_size &&
+            matches!(
+                self.max,
+                Size::MinContent | Size::MaxContent | Size::FitContent
+            )
+        {
+            self.max.resolve_for_max(stretch_size, ratio_sizes)
+        } else {
+            self.max.resolve_for_max(stretch_size, &content_size)
+        };
+
+        if inline_is_auto_or_intrinsic &&
+            let SizeConstraint::MinMax(min_b, max_b) = opposite_axis_constraint
+        {
+            if !min_b.is_zero() {
+                let transferred_min = ratio
+                    .compute_dependent_size(LogicalAxis::Inline, min_b)
+                    .max(Au::zero())
+                    .clamp_below_max(max);
+                min.max_assign(transferred_min);
+            }
+            if let Some(max_b) = max_b {
+                let max_b = max_b.max(min_b);
+                let transferred_max = ratio
+                    .compute_dependent_size(LogicalAxis::Inline, max_b)
+                    .max(Au::zero())
+                    .max(min);
+                max = Some(max.map_or(transferred_max, |explicit_max| {
+                    explicit_max.min(transferred_max)
+                }));
+            }
+        }
+        if self.min.is_initial() &&
+            inline_overflow_is_non_scrollable &&
+            inline_is_auto_or_intrinsic
+        {
+            let ratio_constrains_inline = (opposite_axis_constraint.is_definite() &&
+                automatic_size != Size::Stretch) ||
+                matches!(opposite_axis_constraint, SizeConstraint::MinMax(_, Some(_)));
+            if ratio_constrains_inline {
+                min.max_assign(content_size.min_content.clamp_below_max(max));
+            }
+        }
+        preferred.clamp_between_extremums(min, max)
+    }
+
     /// Resolves each of the three sizes into a numerical value, separately.
     /// - The 1st returned value is the resolved preferred size.
     /// - The 2nd returned value is the resolved minimum size.
@@ -808,13 +1037,13 @@ impl NonReplacedAspectRatioBlockSize {
         inline_size: Au,
     ) -> Option<Self> {
         let overflow = AxesOverflow::from(style);
-        let block_overflow_is_visible = if style.writing_mode.is_horizontal() {
-            overflow.y == Overflow::Visible
+        let block_overflow_is_non_scrollable = if style.writing_mode.is_horizontal() {
+            matches!(overflow.y, Overflow::Visible | Overflow::Clip)
         } else {
-            overflow.x == Overflow::Visible
+            matches!(overflow.x, Overflow::Visible | Overflow::Clip)
         };
         Self::compute(
-            block_overflow_is_visible,
+            block_overflow_is_non_scrollable,
             preferred_aspect_ratio,
             block_sizes,
             block_stretch_size,
@@ -832,20 +1061,30 @@ impl NonReplacedAspectRatioBlockSize {
         inline_size: Au,
     ) -> Option<Self> {
         let ratio = preferred_aspect_ratio?;
-        if !block_sizes.preferred.is_initial() || tentative_block_size.is_definite() {
+        if tentative_block_size.is_definite() ||
+            !matches!(
+                block_sizes.preferred,
+                Size::Initial |
+                    Size::MinContent |
+                    Size::MaxContent |
+                    Size::FitContent |
+                    Size::Stretch
+            )
+        {
             return None;
         }
         let ratio_block_size = ratio
             .compute_dependent_size(LogicalAxis::Block, inline_size)
             .max(Au::zero());
-        let clamped_ratio_block_size = block_sizes.resolve(
-            LogicalAxis::Block,
-            Size::Numeric(ratio_block_size),
-            Au::zero,
-            block_stretch_size,
-            ContentSizes::zero,
-            false,
-        );
+        let content_size = LazyCell::new(|| ContentSizes::from(ratio_block_size));
+        let min =
+            block_sizes
+                .min
+                .resolve_for_min(Au::zero, block_stretch_size, &content_size, false);
+        let max = block_sizes
+            .max
+            .resolve_for_max(block_stretch_size, &content_size);
+        let clamped_ratio_block_size = ratio_block_size.clamp_between_extremums(min, max);
         let auto_min_content_floor = block_sizes.min.is_initial() && block_overflow_is_visible;
         Some(Self {
             ratio_block_size,
@@ -860,18 +1099,20 @@ impl NonReplacedAspectRatioBlockSize {
         block_stretch_size: Option<Au>,
         content_block_size: Au,
     ) -> Au {
-        if self.auto_min_content_floor {
-            block_sizes.resolve(
-                LogicalAxis::Block,
-                Size::Numeric(self.ratio_block_size.max(content_block_size)),
-                Au::zero,
-                block_stretch_size,
-                || content_block_size.into(),
-                false,
-            )
+        let preferred = if self.auto_min_content_floor {
+            self.ratio_block_size.max(content_block_size)
         } else {
-            self.clamped_ratio_block_size
-        }
+            self.ratio_block_size
+        };
+        let content_size = LazyCell::new(|| ContentSizes::from(self.ratio_block_size));
+        let min =
+            block_sizes
+                .min
+                .resolve_for_min(Au::zero, block_stretch_size, &content_size, false);
+        let max = block_sizes
+            .max
+            .resolve_for_max(block_stretch_size, &content_size);
+        preferred.clamp_between_extremums(min, max)
     }
 }
 
@@ -920,6 +1161,72 @@ impl<'a> LazySize<'a> {
         if let Some(ref mut data) = self.data {
             data.aspect_ratio = Some(aspect_ratio);
         }
+    }
+
+    pub(crate) fn block_constraint_for_row_flex_container(
+        &self,
+        containing_block_size: SizeConstraint,
+    ) -> SizeConstraint {
+        if self.has_intrinsic_extremum() {
+            return SizeConstraint::default();
+        }
+        containing_block_size
+    }
+
+    pub(crate) fn row_flex_cross_size_has_aspect_ratio_floor(&self) -> bool {
+        !self.has_intrinsic_extremum() &&
+            self.data
+                .as_ref()
+                .and_then(|data| data.aspect_ratio)
+                .is_some_and(|ar| ar.auto_min_content_floor)
+    }
+
+    pub(crate) fn column_wrap_max_block_size(&self) -> Option<Au> {
+        let data = self.data.as_ref()?;
+        if let Some(ar) = data.aspect_ratio {
+            return Some(ar.clamped_ratio_block_size);
+        }
+        match data.sizes.max {
+            Size::Numeric(max) => {
+                let min = match data.sizes.min {
+                    Size::Numeric(min) => min,
+                    Size::Stretch => data.stretch_size.unwrap_or_default(),
+                    _ => Au::zero(),
+                };
+                Some(max.max(min))
+            },
+            Size::Stretch => {
+                let stretch = data.stretch_size?;
+                let min = match data.sizes.min {
+                    Size::Numeric(min) => min,
+                    _ => Au::zero(),
+                };
+                Some(stretch.max(min))
+            },
+            _ => None,
+        }
+    }
+
+    /// Returns `true` if either `min` or `max` sizing constraint on this [`LazySize`]
+    /// depends on the box's intrinsic content size (so an extrinsic preferred size cannot
+    /// be treated as final before layout).
+    pub(crate) fn has_intrinsic_extremum(&self) -> bool {
+        if self.result.get().is_some() {
+            return false;
+        }
+        let Some(ref data) = self.data else {
+            return true;
+        };
+        let is_intrinsic = |size: &Size<Au>| {
+            matches!(
+                size,
+                Size::MinContent |
+                    Size::MaxContent |
+                    Size::FitContent |
+                    Size::FitContentFunction(_)
+            ) || (*size == Size::Stretch && data.stretch_size.is_none())
+        };
+        is_intrinsic(&data.sizes.min) || is_intrinsic(&data.sizes.max)
     }
 
     /// Creates a [`LazySize`] that will resolve to the intrinsic size.
@@ -995,7 +1302,10 @@ mod tests {
         )
         .expect("should resolve aspect-ratio");
         assert_eq!(ar.clamped_ratio_block_size, Au::from_px(300));
-        assert_eq!(ar.resolve_with_content_size(&sizes, None, Au::zero()), Au::from_px(300));
+        assert_eq!(
+            ar.resolve_with_content_size(&sizes, None, Au::zero()),
+            Au::from_px(300)
+        );
 
         // 2. overflow: visible with taller content (400px) => expands to 400px
         assert_eq!(
@@ -1019,7 +1329,11 @@ mod tests {
         );
 
         // 4. max-height: 200px clamps ratio size and content size
-        let max_sizes = Sizes::new(Size::Initial, Size::Initial, Size::Numeric(Au::from_px(200)));
+        let max_sizes = Sizes::new(
+            Size::Initial,
+            Size::Initial,
+            Size::Numeric(Au::from_px(200)),
+        );
         let ar_max = NonReplacedAspectRatioBlockSize::compute(
             true,
             ratio,

@@ -331,8 +331,14 @@ impl<'dom> style::dom::TElement for ServoDangerousStyleElement<'dom> {
     }
 
     unsafe fn clear_data(&self) {
-        unsafe { self.element.clear_style_data() };
-        unsafe { self.as_node().node.clear_layout_data() }
+        unsafe {
+            self.unset_dirty_descendants();
+            self.as_node()
+                .node
+                .set_flag(NodeFlags::HAS_DIRTY_LAYOUT_DESCENDANTS, false);
+            self.element.clear_style_data();
+            self.as_node().node.clear_layout_data();
+        }
     }
 
     unsafe fn ensure_data(&self) -> ElementDataMut<'_> {
@@ -463,9 +469,43 @@ impl<'dom> style::dom::TElement for ServoDangerousStyleElement<'dom> {
         self.element.namespace()
     }
 
-    fn query_container_size(&self, _display: &Display) -> Size2D<Option<app_units::Au>> {
-        // Container queries are not yet wired into layout; return unknown size instead of panicking.
+    fn query_container_size(&self, display: &Display) -> Size2D<Option<app_units::Au>> {
+        // Servo resolves container query geometry on `style::device::Device` in
+        // `style::stylesheets::container_rule`; eligibility is checked via
+        // `is_size_container_eligible`.
+        let _ = self.is_size_container_eligible(display);
         Size2D::new(None, None)
+    }
+
+    fn is_size_container_eligible(&self, display: &Display) -> bool {
+        match display.outside() {
+            DisplayOutside::None | DisplayOutside::InternalTable => return false,
+            _ => {},
+        }
+        match display.inside() {
+            DisplayInside::Table => return false,
+            DisplayInside::Flow if display.outside() == DisplayOutside::Inline => {
+                let name = self.local_name();
+                if *self.namespace() == ns!(html) {
+                    return name == &local_name!("img") ||
+                        name == &local_name!("canvas") ||
+                        name == &local_name!("video") ||
+                        name == &local_name!("iframe") ||
+                        name == &local_name!("embed") ||
+                        name == &local_name!("object") ||
+                        name == &local_name!("audio") ||
+                        name == &local_name!("button") ||
+                        name == &local_name!("input") ||
+                        name == &local_name!("meter") ||
+                        name == &local_name!("progress") ||
+                        name == &local_name!("select") ||
+                        name == &local_name!("textarea");
+                }
+                return *self.namespace() == ns!(svg) && name == &local_name!("svg");
+            },
+            _ => {},
+        }
+        true
     }
 
     fn has_selector_flags(&self, flags: ElementSelectorFlags) -> bool {
@@ -582,7 +622,9 @@ impl<'dom> style::dom::TElement for ServoDangerousStyleElement<'dom> {
                     old_column.is_multicol() != new_column.is_multicol() ||
                     old_column.column_span != new_column.column_span ||
                     alignment_establishes_new_block_formatting_context(old) !=
-                        alignment_establishes_new_block_formatting_context(new)
+                        alignment_establishes_new_block_formatting_context(new) ||
+                    old_box.get_container_type().is_size_container_type() !=
+                        new_box.get_container_type().is_size_container_type()
                 {
                     return true;
                 }

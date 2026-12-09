@@ -111,7 +111,7 @@ pub(crate) struct WindowProxy {
 
     // https://html.spec.whatwg.org/multipage/#opener-browsing-context
     #[no_trace]
-    opener: Option<BrowsingContextId>,
+    opener: Cell<Option<BrowsingContextId>>,
 
     /// The frame id of the top-level ancestor browsing context.
     /// In the case that this is a top-level window, this is our id.
@@ -160,6 +160,12 @@ pub(crate) struct WindowProxy {
     /// The window proxies the script thread knows.
     #[conditional_malloc_size_of]
     script_window_proxies: Rc<ScriptWindowProxies>,
+
+    /// Cached identifier of the browsing context group containing this window proxy.
+    browsing_context_group_id: Cell<Option<u64>>,
+
+    /// Cached flag indicating whether this top-level window proxy is an auxiliary webview.
+    is_auxiliary_webview: Cell<bool>,
 }
 
 impl WindowProxy {
@@ -187,10 +193,12 @@ impl WindowProxy {
             frame_element: frame_element.map(Dom::from_ref),
             parent: parent.map(Dom::from_ref),
             delaying_load_events_mode: Cell::new(false),
-            opener,
+            opener: Cell::new(opener),
             creator_url: creator.url,
             creator_origin: creator.origin,
             script_window_proxies: ScriptThread::window_proxies(),
+            browsing_context_group_id: Cell::new(None),
+            is_auxiliary_webview: Cell::new(false),
         }
     }
 
@@ -380,6 +388,7 @@ impl WindowProxy {
             load_data: load_data.clone(),
             opener_webview_id: window.webview_id(),
             opener_pipeline_id: self.currently_active.get().unwrap(),
+            noopener,
             response_sender,
         };
         let constellation_msg = ScriptToConstellationMessage::CreateAuxiliaryWebView(load_info);
@@ -416,6 +425,7 @@ impl WindowProxy {
 
         let new_window_proxy = ScriptThread::find_document(response.new_pipeline_id)
             .and_then(|doc| doc.browsing_context())?;
+        new_window_proxy.set_webview_group_info(response.browsing_context_group_id, true);
         if !name.eq_ignore_ascii_case("_blank") {
             new_window_proxy.set_name(name);
         }
@@ -453,6 +463,51 @@ impl WindowProxy {
     /// <https://html.spec.whatwg.org/multipage/#disowned-its-opener>
     pub(crate) fn disown(&self) {
         self.disowned.set(true);
+        if !self.reflector.get_jsobject().is_null() {
+            let _ = self.global().script_to_constellation_chan().send(
+                ScriptToConstellationMessage::SetOpenerDisowned(self.browsing_context_id, true),
+            );
+        }
+    }
+
+    pub(crate) fn set_opener(&self, opener: Option<BrowsingContextId>) {
+        self.opener.set(opener);
+        if opener.is_some() {
+            self.disowned.set(false);
+            if !self.reflector.get_jsobject().is_null() {
+                let _ = self.global().script_to_constellation_chan().send(
+                    ScriptToConstellationMessage::SetOpenerDisowned(
+                        self.browsing_context_id,
+                        false,
+                    ),
+                );
+            }
+        }
+    }
+
+    pub(crate) fn set_webview_group_info(&self, group_id: u64, is_auxiliary: bool) {
+        self.browsing_context_group_id.set(Some(group_id));
+        self.is_auxiliary_webview.set(is_auxiliary);
+    }
+
+    fn ensure_webview_group_info(&self) -> Option<(u64, bool)> {
+        if let Some(group_id) = self.browsing_context_group_id.get() {
+            return Some((group_id, self.is_auxiliary_webview.get()));
+        }
+        if self.is_browsing_context_discarded() || self.reflector.get_jsobject().is_null() {
+            return None;
+        }
+        let (result_sender, result_receiver) = generic_channel::channel()?;
+        self.global()
+            .script_to_constellation_chan()
+            .send(ScriptToConstellationMessage::GetWebViewGroupInfo(
+                self.webview_id,
+                result_sender,
+            ))
+            .ok()?;
+        let (group_id, is_auxiliary) = result_receiver.recv().ok().flatten()?;
+        self.set_webview_group_info(group_id, is_auxiliary);
+        Some((group_id, is_auxiliary))
     }
 
     /// <https://html.spec.whatwg.org/multipage/#dom-window-close>
@@ -471,7 +526,7 @@ impl WindowProxy {
         if self.disowned.get() {
             return retval.set(NullValue());
         }
-        let opener_id = match self.opener {
+        let opener_id = match self.opener.get() {
             Some(opener_browsing_context_id) => opener_browsing_context_id,
             None => return retval.set(NullValue()),
         };
@@ -479,7 +534,13 @@ impl WindowProxy {
         let opener_proxy = match self.script_window_proxies.find_window_proxy(opener_id) {
             Some(window_proxy) => window_proxy,
             None => {
-                let sender_pipeline_id = self.currently_active().unwrap();
+                let Some(sender_pipeline_id) = self.currently_active().or_else(|| {
+                    GlobalScope::incumbent()
+                        .filter(|global| !global.is::<DissimilarOriginWindow>())
+                        .map(|global| global.pipeline_id())
+                }) else {
+                    return retval.set(NullValue());
+                };
                 match ScriptThread::get_top_level_for_browsing_context(
                     self.webview_id(),
                     sender_pipeline_id,
@@ -578,15 +639,58 @@ impl WindowProxy {
         // Let targetNavigable and windowType be the result of applying the rules for
         // choosing a navigable given target, sourceDocument's node navigable, and noopener.
         // If targetNavigable is null, then return null.
+        let targets_self_or_ancestor_keyword = non_empty_target.eq_ignore_ascii_case("_self") ||
+            non_empty_target.eq_ignore_ascii_case("_parent") ||
+            non_empty_target.eq_ignore_ascii_case("_top");
         let (chosen, new) = match self.choose_a_navigable(cx, non_empty_target, noopener) {
             (Some(chosen), new) => (chosen, new),
             (None, _) => return Ok(None),
         };
+        if !new && !noopener && !targets_self_or_ancestor_keyword {
+            let source_bc = source_document.browsing_context();
+            if !chosen.is_inclusive_ancestor(self) &&
+                !source_bc
+                    .as_deref()
+                    .is_some_and(|bc| chosen.is_inclusive_ancestor(bc))
+            {
+                let opener_id = source_bc.map(|bc| bc.browsing_context_id());
+                chosen.set_opener(opener_id);
+            }
+        }
         // TODO Step 15.2, Set up browsing context features for targetNavigable's
         // active browsing context given tokenizedFeatures.
         let target_document = match chosen.document() {
             Some(target_document) => target_document,
-            None => return Ok(None),
+            None => {
+                if chosen.is_browsing_context_discarded() {
+                    return Ok(None);
+                }
+                let url_record =
+                    url_record.unwrap_or_else(|| ServoUrl::parse("about:blank").unwrap());
+                if !url_record.matches_about_blank() && url_record.scheme() != "javascript" {
+                    let source_window = source_document.window();
+                    let mut load_data =
+                        source_window.load_data_for_document(url_record, source_window.pipeline_id());
+                    if noreferrer {
+                        load_data.referrer = Referrer::NoReferrer;
+                    }
+                    load_data.creation_sandboxing_flag_set = SandboxingFlagSet::empty();
+                    let history_handling = if new {
+                        NavigationHistoryBehavior::Replace
+                    } else {
+                        NavigationHistoryBehavior::Push
+                    };
+                    let _ = source_window
+                        .as_global_scope()
+                        .script_to_constellation_chan()
+                        .send(ScriptToConstellationMessage::NavigateBrowsingContext {
+                            target_browsing_context_id: chosen.browsing_context_id(),
+                            load_data,
+                            history_handling,
+                        });
+                }
+                return Ok(if noopener { None } else { Some(chosen) });
+            },
         };
         let has_trustworthy_ancestor_origin = if new {
             target_document.has_trustworthy_ancestor_or_current_origin()
@@ -782,10 +886,19 @@ impl WindowProxy {
         // Step 5. Let currentTopLevelBrowsingContext be currentNavigable's active
         // browsing context's top-level browsing context.
         // Step 6. Let group be currentTopLevelBrowsingContext's group.
-        //
-        // TODO: Servo doesn't have a concept of the browsing context group in script, so
-        // we just look through all top-level WindowProxy instances.
+        let top_group_id = top
+            .ensure_webview_group_info()
+            .map(|(group_id, _)| group_id);
         let mut top_level_window_proxies = self.script_window_proxies.top_level_window_proxies();
+        top_level_window_proxies.retain(|proxy| {
+            &**proxy != top &&
+                !proxy.is_browsing_context_discarded() &&
+                top_group_id.is_some_and(|group_id| {
+                    proxy
+                        .ensure_webview_group_info()
+                        .is_some_and(|(other_group_id, _)| other_group_id == group_id)
+                })
+        });
 
         // Step 7. For each topLevelBrowsingContext of group's browsing context set, in an
         // implementation-defined order (the user agent should pick a consistent ordering,
@@ -862,7 +975,10 @@ impl WindowProxy {
     }
 
     pub(crate) fn is_auxiliary(&self) -> bool {
-        self.opener.is_some()
+        self.parent.is_none() &&
+            (self.opener.get().is_some() ||
+                self.ensure_webview_group_info()
+                    .is_some_and(|(_, is_aux)| is_aux))
     }
 
     pub(crate) fn discard_browsing_context(&self) {
@@ -910,6 +1026,17 @@ impl WindowProxy {
             result = parent;
         }
         result
+    }
+
+    pub(crate) fn is_inclusive_ancestor(&self, descendant: &WindowProxy) -> bool {
+        let mut current = Some(descendant);
+        while let Some(proxy) = current {
+            if proxy == self {
+                return true;
+            }
+            current = proxy.parent();
+        }
+        false
     }
 
     pub(crate) fn document_origin_and_internal_ancestor_origin_objects_list(
@@ -1057,7 +1184,16 @@ impl WindowProxy {
     }
 
     pub(crate) fn set_name(&self, name: DOMString) {
+        let name_str = name.to_string();
         *self.name.borrow_mut() = name.traced();
+        if !self.reflector.get_jsobject().is_null() {
+            let _ = self.global().script_to_constellation_chan().send(
+                ScriptToConstellationMessage::SetBrowsingContextName(
+                    self.browsing_context_id,
+                    name_str,
+                ),
+            );
+        }
     }
 }
 
@@ -1227,7 +1363,7 @@ unsafe extern "C" fn get_own_property_descriptor(
         // Step 2.2. Let children be the document-tree child navigables of W's associated Document.
         // Step 2.3. Let value be undefined.
         // Step 2.4. If index is less than children's size:
-        if let Some(window_proxy) = window.window_proxy_for_child_navigable_at_index(index) {
+        if let Some(window_proxy) = window.window_proxy_for_child_navigable_at_index(cx, index) {
             // Step 2.4.1. Sort children in ascending order, with navigableA being less than
             // navigableB if navigableA's container was inserted into W's
             // associated Document earlier than navigableB's container was.
@@ -1406,7 +1542,7 @@ unsafe fn has_or_has_own(
     let (success, found) = if is_platform_object_same_origin(cx, proxy) {
         if let Some(array_index) = get_array_index_from_id(id) &&
             window
-                .window_proxy_for_child_navigable_at_index(array_index)
+                .window_proxy_for_child_navigable_at_index(cx, array_index)
                 .is_some()
         {
             unsafe { *bp = true };
@@ -1477,7 +1613,7 @@ unsafe extern "C" fn get(
     // Step 3. If IsPlatformObjectSameOrigin(W) is true, then return ? OrdinaryGet(this, P, Receiver).
     if is_platform_object_same_origin(cx, proxy) {
         if let Some(index) = get_array_index_from_id(id) &&
-            let Some(window_proxy) = window.window_proxy_for_child_navigable_at_index(index)
+            let Some(window_proxy) = window.window_proxy_for_child_navigable_at_index(cx, index)
         {
             window_proxy.to_jsval(cx, return_value);
             return true;
@@ -1612,7 +1748,7 @@ unsafe extern "C" fn delete(
         if let Some(array_index) = get_array_index_from_id(id) {
             // Step 2.1.1. Let desc be ! this.[[GetOwnProperty]](P).
             let code = if window
-                .window_proxy_for_child_navigable_at_index(array_index)
+                .window_proxy_for_child_navigable_at_index(cx, array_index)
                 .is_none()
             {
                 // Step 2.1.2. If desc is undefined, then return true.
@@ -1917,6 +2053,7 @@ impl WindowOrDissimilarOriginWindow {
 
     fn window_proxy_for_child_navigable_at_index(
         &self,
+        cx: &mut JSContext,
         index: u32,
     ) -> Option<DomRoot<WindowProxy>> {
         let window_proxy = self.window_proxy();
@@ -1934,7 +2071,22 @@ impl WindowOrDissimilarOriginWindow {
             );
             result_receiver.recv().ok().flatten()?
         };
-        ScriptThread::window_proxies().find_window_proxy(browsing_context_id)
+        if let Some(child_proxy) = ScriptThread::window_proxies().find_window_proxy(browsing_context_id) {
+            return Some(child_proxy);
+        }
+        let global_to_clone = self.global_scope();
+        let creator = CreatorBrowsingContextInfo::from(Some(&*window_proxy), None);
+        let child_proxy = WindowProxy::new_dissimilar_origin(
+            cx,
+            &global_to_clone,
+            browsing_context_id,
+            window_proxy.webview_id(),
+            Some(&*window_proxy),
+            None,
+            creator,
+        );
+        ScriptThread::window_proxies().insert(browsing_context_id, &child_proxy);
+        Some(child_proxy)
     }
 
     /// <https://html.spec.whatwg.org/multipage/#document-tree-child-navigable-target-name-property-set>
@@ -1962,20 +2114,46 @@ impl WindowOrDissimilarOriginWindow {
         cx: &mut CurrentRealm,
         id: HandleId,
     ) -> Option<DomRoot<WindowProxy>> {
-        // TODO: We cannot yet enumerate cross-origin child navigable target names.
-        let Self::Window(window) = &self else {
-            return None;
-        };
-
         let name = jsid_to_string(cx, id)?;
         if name.is_empty() {
             return None;
         }
-        window
-            .Document()
-            .iframes()
-            .iter()
-            .filter_map(|iframe| iframe.GetContentWindow())
-            .find(|window_proxy| window_proxy.get_name() == name)
+
+        if let Self::Window(window) = &self {
+            return window
+                .Document()
+                .iframes()
+                .iter()
+                .filter_map(|iframe| iframe.GetContentWindow())
+                .find(|window_proxy| window_proxy.get_name() == name);
+        }
+
+        let window_proxy = self.window_proxy();
+        let parent_browsing_context_id = window_proxy.browsing_context_id();
+        let (result_sender, result_receiver) = generic_channel::channel().unwrap();
+        let _ = self.global_scope().script_to_constellation_chan().send(
+            ScriptToConstellationMessage::GetChildBrowsingContextIdByName(
+                parent_browsing_context_id,
+                name.to_string(),
+                result_sender,
+            ),
+        );
+        let browsing_context_id = result_receiver.recv().ok().flatten()?;
+        if let Some(child_proxy) = ScriptThread::window_proxies().find_window_proxy(browsing_context_id) {
+            return Some(child_proxy);
+        }
+        let global_to_clone = self.global_scope();
+        let creator = CreatorBrowsingContextInfo::from(Some(&*window_proxy), None);
+        let child_proxy = WindowProxy::new_dissimilar_origin(
+            cx,
+            &global_to_clone,
+            browsing_context_id,
+            window_proxy.webview_id(),
+            Some(&*window_proxy),
+            None,
+            creator,
+        );
+        ScriptThread::window_proxies().insert(browsing_context_id, &child_proxy);
+        Some(child_proxy)
     }
 }

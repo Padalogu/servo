@@ -73,6 +73,12 @@ pub struct CSSFontFaceDescriptors {
     pub width: Option<ComputedFontWidthRange>,
     pub style: Option<ComputedFontStyleRange>,
     pub unicode_range: Option<Vec<RangeInclusive<u32>>>,
+    pub ascent_override: Option<f32>,
+    pub descent_override: Option<f32>,
+    pub line_gap_override: Option<f32>,
+    pub size_adjust: Option<f32>,
+    pub variation_settings: Vec<FontVariation>,
+    pub feature_settings: Vec<(u32, u32)>,
 }
 
 impl CSSFontFaceDescriptors {
@@ -108,6 +114,56 @@ impl From<&Descriptors> for CSSFontFaceDescriptors {
             .unicode_range
             .as_ref()
             .map(|ranges| ranges.iter().map(|range| range.start..=range.end).collect());
+        let ascent_override = descriptors
+            .ascent_override
+            .as_ref()
+            .and_then(|value| value.compute())
+            .map(|percentage| percentage.0)
+            .filter(|&value| value >= 0.0);
+        let descent_override = descriptors
+            .descent_override
+            .as_ref()
+            .and_then(|value| value.compute())
+            .map(|percentage| percentage.0)
+            .filter(|&value| value >= 0.0);
+        let line_gap_override = descriptors
+            .line_gap_override
+            .as_ref()
+            .and_then(|value| value.compute())
+            .map(|percentage| percentage.0)
+            .filter(|&value| value >= 0.0);
+        let size_adjust = descriptors
+            .size_adjust
+            .as_ref()
+            .and_then(|value| value.compute())
+            .map(|percentage| percentage.0);
+        let variation_settings = descriptors
+            .font_variation_settings
+            .as_ref()
+            .map(|settings| {
+                settings
+                    .0
+                    .iter()
+                    .filter_map(|variation| {
+                        Some(FontVariation {
+                            tag: variation.tag.0,
+                            value: variation.value.get()?,
+                        })
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
+        let feature_settings = descriptors
+            .font_feature_settings
+            .as_ref()
+            .map(|settings| {
+                settings
+                    .0
+                    .iter()
+                    .filter_map(|feature| Some((feature.tag.0, feature.value.resolve()? as u32)))
+                    .collect()
+            })
+            .unwrap_or_default();
 
         CSSFontFaceDescriptors {
             family_name: family_name.into(),
@@ -115,6 +171,12 @@ impl From<&Descriptors> for CSSFontFaceDescriptors {
             width,
             style,
             unicode_range,
+            ascent_override,
+            descent_override,
+            line_gap_override,
+            size_adjust,
+            variation_settings,
+            feature_settings,
         }
     }
 }

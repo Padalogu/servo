@@ -130,6 +130,8 @@ pub struct Preferences {
     pub dom_async_clipboard_enabled: bool,
     pub dom_bluetooth_enabled: bool,
     pub dom_bluetooth_testing_enabled: bool,
+    // feature: Cache API | W3C ServiceWorker CacheStorage
+    pub dom_cache_storage_enabled: bool,
     pub dom_allow_scripts_to_close_windows: bool,
     // feature: Media Capture and Streams API | #26861 | Web/API/Media_Capture_and_Streams_API
     pub dom_canvas_capture_enabled: bool,
@@ -232,6 +234,7 @@ pub struct Preferences {
     pub dom_transient_activation_duration_ms: i64,
     // feature: Web Animations | #36950 | Web/API/Web_Animations_API
     pub dom_web_animations_enabled: bool,
+    pub dom_webdriver_enabled: bool,
     /// Enable WebGL2 APIs.
     // feature: WebGL2 | #41394 | Web/API/WebGL2RenderingContext
     pub dom_webgl2_enabled: bool,
@@ -446,6 +449,7 @@ impl Preferences {
             dom_async_clipboard_enabled: false,
             dom_bluetooth_enabled: false,
             dom_bluetooth_testing_enabled: false,
+            dom_cache_storage_enabled: false,
             dom_canvas_capture_enabled: false,
             dom_canvas_text_enabled: true,
             dom_canvas_backend: String::new(),
@@ -506,6 +510,7 @@ impl Preferences {
                 cfg!(target_env = "ohos"),
             dom_transient_activation_duration_ms: 5000,
             dom_web_animations_enabled: false,
+            dom_webdriver_enabled: false,
             dom_webgl2_enabled: false,
             dom_webgpu_enabled: false,
             dom_webgpu_wgpu_backend: String::new(),

@@ -12,6 +12,8 @@ use embedder_traits::{
     FilterPattern, InputEventId, InputEventResult, InputMethodType, LoadStatus, MediaSessionEvent,
     NewWebViewDetails, Notification, PermissionFeature, PromptResponse, RgbColor, ScreenGeometry,
     SelectElementOptionOrOptgroup, SelectElementRequest, SimpleDialogRequest, TraversalId,
+    WebAuthnAssertionResult, WebAuthnAttestationResult, WebAuthnCreateResult, WebAuthnError,
+    WebAuthnGetAssertionOptions, WebAuthnGetResult, WebAuthnMakeCredentialOptions,
     WebResourceRequest, WebResourceResponse, WebResourceResponseMsg,
 };
 use paint_api::rendering_context::RenderingContext;
@@ -32,6 +34,7 @@ use crate::{RegisterOrUnregister, Servo, WebView, WebViewBuilder};
 pub struct NavigationRequest {
     pub url: Url,
     pub(crate) pipeline_id: PipelineId,
+    pub(crate) approval_id: u64,
     pub(crate) constellation_proxy: ConstellationProxy,
     pub(crate) response_sent: bool,
 }
@@ -42,6 +45,7 @@ impl NavigationRequest {
         self.constellation_proxy
             .send(EmbedderToConstellationMessage::AllowNavigationResponse(
                 self.pipeline_id,
+                self.approval_id,
                 true,
             ));
         self.response_sent = true;
@@ -52,6 +56,7 @@ impl NavigationRequest {
         self.constellation_proxy
             .send(EmbedderToConstellationMessage::AllowNavigationResponse(
                 self.pipeline_id,
+                self.approval_id,
                 false,
             ));
         self.response_sent = true;
@@ -64,6 +69,7 @@ impl Drop for NavigationRequest {
             self.constellation_proxy
                 .send(EmbedderToConstellationMessage::AllowNavigationResponse(
                     self.pipeline_id,
+                    self.approval_id,
                     true,
                 ));
         }
@@ -92,6 +98,127 @@ impl PermissionRequest {
     /// Deny permission to the web content to access the requested feature.
     pub fn deny(self) {
         self.allow_deny_request.deny();
+    }
+}
+
+struct WebAuthnResponder<R>(AutomaticResponder<Result<R, WebAuthnError>>, ServoErrorSender);
+
+impl<R: 'static> WebAuthnResponder<R> {
+    fn new(callback: GenericCallback<Result<R, WebAuthnError>>, error_sender: ServoErrorSender) -> Self
+    where
+        R: serde::Serialize + for<'de> serde::Deserialize<'de> + Send,
+    {
+        Self(
+            AutomaticResponder::new_same_process(Box::new(callback), Err(WebAuthnError::NotAllowed)),
+            error_sender,
+        )
+    }
+
+    fn resolve(mut self, result: Result<R, WebAuthnError>) {
+        if let Err(error) = self.0.send(result) {
+            self.1.raise_response_send_error(error);
+        }
+    }
+}
+
+/// A WebAuthn credential creation request (`navigator.credentials.create({ publicKey })`)
+/// for a [`WebView`]. If dropped without responding, it automatically responds with
+/// `Err(WebAuthnError::NotAllowed)`.
+pub struct WebAuthnCreateRequest {
+    options: WebAuthnMakeCredentialOptions,
+    responder: WebAuthnResponder<WebAuthnAttestationResult>,
+}
+
+impl WebAuthnCreateRequest {
+    pub(crate) fn new(
+        options: WebAuthnMakeCredentialOptions,
+        callback: GenericCallback<WebAuthnCreateResult>,
+        error_sender: ServoErrorSender,
+    ) -> Self {
+        Self {
+            options,
+            responder: WebAuthnResponder::new(callback, error_sender),
+        }
+    }
+
+    /// The credential creation options provided by script.
+    pub fn options(&self) -> &WebAuthnMakeCredentialOptions {
+        &self.options
+    }
+
+    /// Complete the request with an attestation result or a [`WebAuthnError`].
+    pub fn resolve(self, result: WebAuthnCreateResult) {
+        self.responder.resolve(result);
+    }
+
+    /// Complete the request with a successful [`WebAuthnAttestationResult`].
+    pub fn succeed(self, result: WebAuthnAttestationResult) {
+        self.resolve(Ok(result));
+    }
+
+    /// Fail the request with the given [`WebAuthnError`].
+    pub fn fail(self, error: WebAuthnError) {
+        self.resolve(Err(error));
+    }
+}
+
+/// A WebAuthn assertion request (`navigator.credentials.get({ publicKey })`) for a [`WebView`].
+/// If dropped without responding, it automatically responds with `Err(WebAuthnError::NotAllowed)`.
+pub struct WebAuthnGetRequest {
+    options: WebAuthnGetAssertionOptions,
+    responder: WebAuthnResponder<WebAuthnAssertionResult>,
+}
+
+impl WebAuthnGetRequest {
+    pub(crate) fn new(
+        options: WebAuthnGetAssertionOptions,
+        callback: GenericCallback<WebAuthnGetResult>,
+        error_sender: ServoErrorSender,
+    ) -> Self {
+        Self {
+            options,
+            responder: WebAuthnResponder::new(callback, error_sender),
+        }
+    }
+
+    /// The assertion request options provided by script.
+    pub fn options(&self) -> &WebAuthnGetAssertionOptions {
+        &self.options
+    }
+
+    /// Complete the request with an assertion result or a [`WebAuthnError`].
+    pub fn resolve(self, result: WebAuthnGetResult) {
+        self.responder.resolve(result);
+    }
+
+    /// Complete the request with a successful [`WebAuthnAssertionResult`].
+    pub fn succeed(self, result: WebAuthnAssertionResult) {
+        self.resolve(Ok(result));
+    }
+
+    /// Fail the request with the given [`WebAuthnError`].
+    pub fn fail(self, error: WebAuthnError) {
+        self.resolve(Err(error));
+    }
+}
+
+/// A query for `PublicKeyCredential.isUserVerifyingPlatformAuthenticatorAvailable()`.
+/// If dropped without responding, it automatically responds with `false`.
+pub struct WebAuthnIsUvpaaRequest(AutomaticResponder<bool>, ServoErrorSender);
+
+impl WebAuthnIsUvpaaRequest {
+    pub(crate) fn new(callback: GenericCallback<bool>, error_sender: ServoErrorSender) -> Self {
+        Self(
+            AutomaticResponder::new_same_process(Box::new(callback), false),
+            error_sender,
+        )
+    }
+
+    /// Respond with whether a user-verifying platform authenticator is available.
+    pub fn respond(mut self, available: bool) {
+        if let Err(error) = self.0.send(available) {
+            self.1.raise_response_send_error(error);
+        }
     }
 }
 
@@ -1031,6 +1158,21 @@ pub trait WebViewDelegate {
     /// reading a cached value or querying the user for permission via the user interface.
     fn request_permission(&self, _webview: WebView, _request: PermissionRequest) {}
 
+    /// Content in a [`WebView`] is requesting WebAuthn credential creation
+    /// (`navigator.credentials.create({ publicKey })`).
+    /// By default, dropping `_request` responds with `WebAuthnError::NotAllowed`.
+    fn request_webauthn_create(&self, _webview: WebView, _request: WebAuthnCreateRequest) {}
+
+    /// Content in a [`WebView`] is requesting a WebAuthn assertion
+    /// (`navigator.credentials.get({ publicKey })`).
+    /// By default, dropping `_request` responds with `WebAuthnError::NotAllowed`.
+    fn request_webauthn_get(&self, _webview: WebView, _request: WebAuthnGetRequest) {}
+
+    /// Content in a [`WebView`] is querying
+    /// `PublicKeyCredential.isUserVerifyingPlatformAuthenticatorAvailable()`.
+    /// By default, dropping `_request` responds with `false`.
+    fn request_webauthn_is_uvpaa(&self, _webview: WebView, _request: WebAuthnIsUvpaaRequest) {}
+
     /// Request that the embedder supply credentials to use for HTTP authentication.
     fn request_authentication(
         &self,
@@ -1297,6 +1439,121 @@ mod test {
         let request = WebResourceLoad::new(web_resource_request(), sender, errors.sender());
         drop(receiver);
         drop(request);
+        assert!(errors.try_recv().is_none());
+    }
+
+    #[test]
+    fn test_webauthn_requests_default_on_drop() {
+        use std::sync::{Arc, Mutex};
+
+        use crate::responders::ServoErrorChannel;
+
+        let make_opts = WebAuthnMakeCredentialOptions {
+            origin: "https://example.com".to_owned(),
+            rp_id: "example.com".to_owned(),
+            rp_name: "Example".to_owned(),
+            user_id: vec![1, 2, 3],
+            user_name: "alice".to_owned(),
+            user_display_name: "Alice".to_owned(),
+            challenge: vec![4, 5, 6],
+            client_data_json: b"{}".to_vec(),
+            pub_key_cred_params: vec![],
+            exclude_credentials: vec![],
+            authenticator_selection: None,
+            attestation: "none".to_owned(),
+            timeout_ms: None,
+        };
+
+        // Dropping WebAuthnCreateRequest without responding yields Err(WebAuthnError::NotAllowed).
+        let errors = ServoErrorChannel::default();
+        let received = Arc::new(Mutex::new(None));
+        let received_cb = received.clone();
+        let callback = GenericCallback::new(move |result| {
+            *received_cb.lock().unwrap() = Some(result.unwrap());
+        })
+        .expect("Failed to create GenericCallback");
+        let request = WebAuthnCreateRequest::new(make_opts.clone(), callback, errors.sender());
+        drop(request);
+        assert_eq!(
+            received.lock().unwrap().take(),
+            Some(Err(WebAuthnError::NotAllowed))
+        );
+        assert!(errors.try_recv().is_none());
+
+        // Explicit succeed/fail on WebAuthnCreateRequest delivers the exact result.
+        let attestation = WebAuthnAttestationResult {
+            credential_id: vec![10, 11],
+            attestation_object: vec![12, 13],
+            authenticator_data: vec![14, 15],
+            public_key_spki: Some(vec![16, 17]),
+            public_key_algorithm: Some(-7),
+            transports: vec!["usb".to_owned()],
+            authenticator_attachment: Some("cross-platform".to_owned()),
+        };
+        let errors = ServoErrorChannel::default();
+        let received = Arc::new(Mutex::new(None));
+        let received_cb = received.clone();
+        let callback = GenericCallback::new(move |result| {
+            *received_cb.lock().unwrap() = Some(result.unwrap());
+        })
+        .expect("Failed to create GenericCallback");
+        let request = WebAuthnCreateRequest::new(make_opts, callback, errors.sender());
+        request.succeed(attestation.clone());
+        assert_eq!(received.lock().unwrap().take(), Some(Ok(attestation)));
+        assert!(errors.try_recv().is_none());
+
+        // Dropping WebAuthnGetRequest without responding yields Err(WebAuthnError::NotAllowed).
+        let get_opts = WebAuthnGetAssertionOptions {
+            origin: "https://example.com".to_owned(),
+            rp_id: "example.com".to_owned(),
+            challenge: vec![7, 8, 9],
+            client_data_json: b"{}".to_vec(),
+            allow_credentials: vec![],
+            user_verification: "preferred".to_owned(),
+            timeout_ms: None,
+        };
+        let errors = ServoErrorChannel::default();
+        let received = Arc::new(Mutex::new(None));
+        let received_cb = received.clone();
+        let callback = GenericCallback::new(move |result| {
+            *received_cb.lock().unwrap() = Some(result.unwrap());
+        })
+        .expect("Failed to create GenericCallback");
+        let request = WebAuthnGetRequest::new(get_opts.clone(), callback, errors.sender());
+        drop(request);
+        assert_eq!(
+            received.lock().unwrap().take(),
+            Some(Err(WebAuthnError::NotAllowed))
+        );
+        assert!(errors.try_recv().is_none());
+
+        // Explicit fail on WebAuthnGetRequest delivers the specified error.
+        let errors = ServoErrorChannel::default();
+        let received = Arc::new(Mutex::new(None));
+        let received_cb = received.clone();
+        let callback = GenericCallback::new(move |result| {
+            *received_cb.lock().unwrap() = Some(result.unwrap());
+        })
+        .expect("Failed to create GenericCallback");
+        let request = WebAuthnGetRequest::new(get_opts, callback, errors.sender());
+        request.fail(WebAuthnError::InvalidState);
+        assert_eq!(
+            received.lock().unwrap().take(),
+            Some(Err(WebAuthnError::InvalidState))
+        );
+        assert!(errors.try_recv().is_none());
+
+        // Dropping WebAuthnIsUvpaaRequest defaults to false.
+        let errors = ServoErrorChannel::default();
+        let received = Arc::new(Mutex::new(None));
+        let received_cb = received.clone();
+        let callback = GenericCallback::new(move |result| {
+            *received_cb.lock().unwrap() = Some(result.unwrap());
+        })
+        .expect("Failed to create GenericCallback");
+        let request = WebAuthnIsUvpaaRequest::new(callback, errors.sender());
+        drop(request);
+        assert_eq!(received.lock().unwrap().take(), Some(false));
         assert!(errors.try_recv().is_none());
     }
 }

@@ -3,7 +3,7 @@
  * file, You can obtain one at https://mozilla.org/MPL/2.0/. */
 
 use dom_struct::dom_struct;
-use html5ever::{LocalName, Prefix, local_name};
+use html5ever::{LocalName, Prefix, local_name, ns};
 use js::context::JSContext;
 use stylo_dom::ElementState;
 
@@ -11,7 +11,8 @@ use crate::dom::bindings::codegen::Bindings::SVGGradientElementBinding::SVGGradi
 use crate::dom::bindings::inheritance::Castable;
 use crate::dom::bindings::root::{DomRoot, MutNullableDom};
 use crate::dom::document::Document;
-use crate::dom::element::Element;
+use crate::dom::element::attributes::storage::AttrRef;
+use crate::dom::element::{AttributeMutation, Element};
 use crate::dom::node::virtualmethods::VirtualMethods;
 use crate::dom::svg::svganimatedtransformlist::SVGAnimatedTransformList;
 use crate::dom::svg::svgelement::SVGElement;
@@ -65,5 +66,22 @@ impl SVGGradientElementMethods<crate::DomTypeHolder> for SVGGradientElement {
 impl VirtualMethods for SVGGradientElement {
     fn super_type(&self) -> Option<&dyn VirtualMethods> {
         Some(self.upcast::<SVGElement>() as &dyn VirtualMethods)
+    }
+
+    fn attribute_mutated(
+        &self,
+        cx: &mut JSContext,
+        attr: AttrRef<'_>,
+        mutation: AttributeMutation,
+    ) {
+        self.super_type()
+            .unwrap()
+            .attribute_mutated(cx, attr, mutation);
+        if *attr.namespace() == ns!()
+            && *attr.local_name() == local_name!("gradientTransform")
+            && let Some(gradient_transform) = self.gradient_transform.get()
+        {
+            gradient_transform.synchronize_from_attribute(cx);
+        }
     }
 }

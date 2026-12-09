@@ -17,6 +17,7 @@ use http::header;
 use js::context::JSContext;
 use net_traits::blob_url_store::UrlWithBlobClaim;
 use net_traits::fetch::fetch_controller::FetchController;
+use net_traits::pub_domains::Site;
 use net_traits::request::{
     CredentialsMode, InsecureRequestsPolicy, Origin, PreloadedResources, RedirectMode,
     RequestBuilder, RequestClient, RequestMode,
@@ -233,6 +234,11 @@ impl InProgressLoad {
             .inherited_insecure_requests_policy
             .unwrap_or(InsecureRequestsPolicy::DoNotUpgrade);
 
+        let network_partition_key = self
+            .parent_info
+            .is_none()
+            .then(|| Site::from_origin(&self.load_data.url.origin()));
+
         let request_client = RequestClient {
             preloaded_resources: PreloadedResources::default(),
             policy_container: self.load_data.policy_container.clone().unwrap_or_default(),
@@ -240,7 +246,7 @@ impl InProgressLoad {
             is_nested_browsing_context: self.parent_info.is_some(),
             insecure_requests_policy,
             has_trustworthy_ancestor_origin: self.load_data.has_trustworthy_ancestor_origin,
-            network_partition_key: None,
+            network_partition_key,
         };
 
         let mut request_builder = RequestBuilder::new(
@@ -265,6 +271,11 @@ impl InProgressLoad {
 
         request_builder.reload_navigation = self.load_data.reload_navigation;
         request_builder.history_navigation = self.load_data.history_navigation;
+        request_builder.user_initiated_navigation = self.parent_info.is_none() &&
+            matches!(
+                self.load_data.load_origin,
+                LoadOrigin::Constellation | LoadOrigin::WebDriver
+            );
 
         if !request_builder.headers.contains_key(header::ACCEPT) {
             request_builder

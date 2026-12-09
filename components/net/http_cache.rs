@@ -7,7 +7,8 @@
 //! A memory cache implementing the logic specified in <http://tools.ietf.org/html/rfc7234>
 //! and <http://tools.ietf.org/html/rfc7232>.
 
-use std::ops::Bound;
+use std::collections::HashMap;
+use std::ops::{Bound, Deref, DerefMut};
 use std::sync::Arc as StdArc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, SystemTime};
@@ -22,7 +23,9 @@ use log::{debug, error, info};
 use malloc_size_of::{MallocSizeOf, MallocSizeOfOps};
 use malloc_size_of_derive::MallocSizeOf;
 use net_traits::http_status::HttpStatus;
-use net_traits::request::{CacheMode, Request};
+use net_traits::request::{
+    CacheMode, CredentialsMode, NetworkPartitionKey, Request, ResponseTainting,
+};
 use net_traits::response::{Response, ResponseBody};
 use net_traits::{CacheEntryDescriptor, Metadata, ResourceFetchTiming};
 use parking_lot::{Mutex as ParkingLotMutex, RwLock as ParkingLotRwLock};
@@ -36,6 +39,7 @@ use tokio::sync::mpsc::{UnboundedSender as TokioSender, unbounded_channel as unb
 use tokio::sync::{OwnedRwLockWriteGuard, RwLock as TokioRwLock};
 
 use crate::disk_cache::DiskCache;
+use crate::fetch::cors_cache::network_partition_key_for_request;
 use crate::fetch::methods::{Data, DoneChannel};
 
 /// A duration in seconds.
@@ -130,10 +134,326 @@ impl CacheKey {
     }
 }
 
+/// Compute whether `request` carries credentials according to Fetch §4.5 Step 8.3.
+fn request_includes_credentials(request: &Request) -> bool {
+    match request.credentials_mode {
+        CredentialsMode::Include => true,
+        CredentialsMode::CredentialsSameOrigin
+            if request.response_tainting == ResponseTainting::Basic =>
+        {
+            true
+        },
+        _ => false,
+    }
+}
+
+/// Base URL string with query and fragment stripped, used for No-Vary-Search candidate lookup.
+fn base_url_without_query(url: &ServoUrl) -> String {
+    let mut base = url.as_url().clone();
+    base.set_query(None);
+    base.set_fragment(None);
+    base.into()
+}
+
+/// Which query parameters are ignored by a `No-Vary-Search` header.
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+enum NoVaryParams {
+    #[default]
+    None,
+    All,
+    List(Vec<String>),
+}
+
+/// Parsed `No-Vary-Search` response header
+/// (<https://httpwg.org/http-extensions/draft-ietf-httpbis-no-vary-search.html>).
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+struct NoVarySearch {
+    key_order: bool,
+    params: NoVaryParams,
+    except: Vec<String>,
+}
+
+enum SfMemberValue {
+    Bool(bool),
+    StringList(Vec<String>),
+    Other,
+}
+
+fn percent_decode_sf_key(input: &str) -> Option<String> {
+    let bytes = input.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%' && i + 2 < bytes.len() {
+            let hex = std::str::from_utf8(&bytes[i + 1..i + 3]).ok()?;
+            if let Ok(byte) = u8::from_str_radix(hex, 16) {
+                out.push(byte);
+                i += 3;
+                continue;
+            }
+        }
+        out.push(bytes[i]);
+        i += 1;
+    }
+    String::from_utf8(out).ok()
+}
+
+fn parse_sf_string(bytes: &[u8], pos: &mut usize) -> Option<String> {
+    if bytes.get(*pos) != Some(&b'"') {
+        return None;
+    }
+    *pos += 1;
+    let mut out = String::new();
+    while *pos < bytes.len() {
+        let b = bytes[*pos];
+        *pos += 1;
+        match b {
+            b'"' => return percent_decode_sf_key(&out),
+            b'\\' => {
+                let escaped = *bytes.get(*pos)?;
+                if !matches!(escaped, b'\\' | b'"') {
+                    return None;
+                }
+                out.push(escaped as char);
+                *pos += 1;
+            },
+            0x20..=0x7E => out.push(b as char),
+            _ => return None,
+        }
+    }
+    None
+}
+
+fn skip_ows(bytes: &[u8], pos: &mut usize) {
+    while *pos < bytes.len() && matches!(bytes[*pos], b' ' | b'\t') {
+        *pos += 1;
+    }
+}
+
+fn parse_sf_inner_string_list(bytes: &[u8], pos: &mut usize) -> Option<Vec<String>> {
+    if bytes.get(*pos) != Some(&b'(') {
+        return None;
+    }
+    *pos += 1;
+    let mut items = Vec::new();
+    loop {
+        while *pos < bytes.len() && bytes[*pos] == b' ' {
+            *pos += 1;
+        }
+        if bytes.get(*pos) == Some(&b')') {
+            *pos += 1;
+            return Some(items);
+        }
+        let s = parse_sf_string(bytes, pos)?;
+        items.push(s);
+        // Optional item parameters (if none, must be followed by SP or ')').
+        if *pos < bytes.len() && !matches!(bytes[*pos], b' ' | b')') {
+            return None;
+        }
+    }
+}
+
+fn parse_sf_bool(bytes: &[u8], pos: &mut usize) -> Option<bool> {
+    if bytes.get(*pos) != Some(&b'?') {
+        return None;
+    }
+    *pos += 1;
+    let val = match bytes.get(*pos) {
+        Some(&b'1') => true,
+        Some(&b'0') => false,
+        _ => return None,
+    };
+    *pos += 1;
+    Some(val)
+}
+
+fn skip_unknown_sf_value(bytes: &[u8], pos: &mut usize) -> Option<()> {
+    if *pos >= bytes.len() {
+        return None;
+    }
+    if bytes[*pos] == b'"' {
+        let _ = parse_sf_string(bytes, pos)?;
+        return Some(());
+    }
+    if bytes[*pos] == b'(' {
+        *pos += 1;
+        let mut in_quotes = false;
+        while *pos < bytes.len() {
+            let b = bytes[*pos];
+            *pos += 1;
+            if in_quotes {
+                if b == b'\\' {
+                    *pos += 1;
+                } else if b == b'"' {
+                    in_quotes = false;
+                }
+            } else if b == b'"' {
+                in_quotes = true;
+            } else if b == b')' {
+                return Some(());
+            }
+        }
+        return None;
+    }
+    while *pos < bytes.len() && !matches!(bytes[*pos], b',' | b' ' | b'\t' | b';') {
+        *pos += 1;
+    }
+    Some(())
+}
+
+impl NoVarySearch {
+    fn from_headers(headers: &HeaderMap) -> Option<Self> {
+        let mut combined = String::new();
+        for value in headers.get_all("no-vary-search") {
+            let s = value.to_str().ok()?.trim();
+            if s.is_empty() {
+                continue;
+            }
+            if !combined.is_empty() {
+                combined.push_str(", ");
+            }
+            combined.push_str(s);
+        }
+        if combined.is_empty() {
+            return None;
+        }
+        Self::parse(&combined)
+    }
+
+    fn parse(input: &str) -> Option<Self> {
+        let bytes = input.as_bytes();
+        let mut pos = 0;
+        let mut key_order = false;
+        let mut params = NoVaryParams::None;
+        let mut except: Option<Vec<String>> = None;
+
+        skip_ows(bytes, &mut pos);
+        if pos == bytes.len() {
+            return None;
+        }
+
+        loop {
+            let key_start = pos;
+            if pos >= bytes.len() || !(bytes[pos].is_ascii_lowercase() || bytes[pos] == b'*') {
+                return None;
+            }
+            pos += 1;
+            while pos < bytes.len() &&
+                (bytes[pos].is_ascii_lowercase() ||
+                    bytes[pos].is_ascii_digit() ||
+                    matches!(bytes[pos], b'_' | b'-' | b'.' | b'*'))
+            {
+                pos += 1;
+            }
+            let key = std::str::from_utf8(&bytes[key_start..pos]).ok()?;
+
+            let member_value = if pos < bytes.len() && bytes[pos] == b'=' {
+                pos += 1;
+                match bytes.get(pos) {
+                    Some(&b'?') => SfMemberValue::Bool(parse_sf_bool(bytes, &mut pos)?),
+                    Some(&b'(') => {
+                        SfMemberValue::StringList(parse_sf_inner_string_list(bytes, &mut pos)?)
+                    },
+                    _ => {
+                        if matches!(key, "key-order" | "params" | "except") {
+                            return None;
+                        }
+                        skip_unknown_sf_value(bytes, &mut pos)?;
+                        SfMemberValue::Other
+                    },
+                }
+            } else {
+                SfMemberValue::Bool(true)
+            };
+
+            match (key, member_value) {
+                ("key-order", SfMemberValue::Bool(b)) => key_order = b,
+                ("key-order", _) => return None,
+                ("params", SfMemberValue::Bool(b)) => {
+                    params = if b {
+                        NoVaryParams::All
+                    } else {
+                        NoVaryParams::None
+                    };
+                },
+                ("params", SfMemberValue::StringList(list)) => {
+                    params = NoVaryParams::List(list);
+                },
+                ("params", _) => return None,
+                ("except", SfMemberValue::StringList(list)) => except = Some(list),
+                ("except", _) => return None,
+                _ => {},
+            }
+
+            skip_ows(bytes, &mut pos);
+            if pos == bytes.len() {
+                break;
+            }
+            if bytes[pos] != b',' {
+                return None;
+            }
+            pos += 1;
+            skip_ows(bytes, &mut pos);
+            if pos == bytes.len() {
+                return None;
+            }
+        }
+
+        let except = match except {
+            Some(list) => {
+                if params != NoVaryParams::All {
+                    return None;
+                }
+                list
+            },
+            None => Vec::new(),
+        };
+
+        let nvs = Self {
+            key_order,
+            params,
+            except,
+        };
+        if nvs == Self::default() {
+            return None;
+        }
+        Some(nvs)
+    }
+
+    fn urls_match(&self, stored_url: &ServoUrl, request_url: &ServoUrl) -> bool {
+        if base_url_without_query(stored_url) != base_url_without_query(request_url) {
+            return false;
+        }
+        let mut stored_pairs = self.filtered_query_pairs(stored_url);
+        let mut request_pairs = self.filtered_query_pairs(request_url);
+        if self.key_order {
+            stored_pairs.sort_by(|a, b| a.0.cmp(&b.0));
+            request_pairs.sort_by(|a, b| a.0.cmp(&b.0));
+        }
+        stored_pairs == request_pairs
+    }
+
+    fn filtered_query_pairs(&self, url: &ServoUrl) -> Vec<(String, String)> {
+        url.as_url()
+            .query_pairs()
+            .filter(|(key, _)| match &self.params {
+                NoVaryParams::None => true,
+                NoVaryParams::All => self.except.iter().any(|kept| kept == key.as_ref()),
+                NoVaryParams::List(ignored) => !ignored.iter().any(|ign| ign == key.as_ref()),
+            })
+            .map(|(k, v)| (k.into_owned(), v.into_owned()))
+            .collect()
+    }
+}
+
 /// A complete cached resource.
 #[derive(Debug, Deserialize, MallocSizeOf, Serialize)]
 pub struct CachedResource {
     request_headers: Serde<HeaderMap>,
+    #[serde(default)]
+    include_credentials: bool,
+    #[serde(default)]
+    network_partition_key: NetworkPartitionKey,
     #[conditional_malloc_size_of]
     body: Arc<ParkingLotMutex<ResponseBody>>,
     #[conditional_malloc_size_of]
@@ -150,12 +470,63 @@ pub struct CachedResource {
     #[conditional_malloc_size_of]
     #[serde(skip)]
     revalidating: StdArc<AtomicBool>,
+    #[conditional_malloc_size_of]
+    #[serde(skip)]
+    persisted_to_disk: StdArc<AtomicBool>,
     last_validated: SystemTime,
 }
 
 impl CachedResource {
     pub(crate) fn is_done(&self) -> bool {
         self.body.lock().is_done()
+    }
+
+    pub(crate) fn is_aborted(&self) -> bool {
+        self.aborted.load(Ordering::Acquire)
+    }
+
+    pub(crate) fn is_persisted_to_disk(&self) -> bool {
+        self.persisted_to_disk.load(Ordering::Acquire)
+    }
+
+    pub(crate) fn mark_persisted_to_disk(&self) {
+        self.persisted_to_disk.store(true, Ordering::Release);
+    }
+
+    pub(crate) fn clear_persisted_to_disk(&self) {
+        self.persisted_to_disk.store(false, Ordering::Release);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn new_for_test(url: ServoUrl, body: Vec<u8>) -> Self {
+        let mut headers = HeaderMap::new();
+        headers.insert(
+            header::CACHE_CONTROL,
+            http::HeaderValue::from_static("max-age=3600"),
+        );
+        Self {
+            request_headers: Serde(HeaderMap::new()),
+            include_credentials: true,
+            network_partition_key: None,
+            body: Arc::new(ParkingLotMutex::new(ResponseBody::Done(body))),
+            aborted: Arc::new(AtomicBool::new(false)),
+            awaiting_body: Arc::new(ParkingLotMutex::new(vec![])),
+            metadata: CachedMetadata {
+                headers: Arc::new(ParkingLotRwLock::new(Serde(headers))),
+                final_url: url.clone(),
+                content_type: None,
+                charset: None,
+                status: StatusCode::OK.into(),
+            },
+            location_url: None,
+            status: StatusCode::OK.into(),
+            url_list: vec![url],
+            expires: ApproxDuration::from_secs(3600),
+            stale_while_revalidate: ApproxDuration::zero(),
+            revalidating: StdArc::new(AtomicBool::new(false)),
+            persisted_to_disk: StdArc::new(AtomicBool::new(false)),
+            last_validated: SystemTime::now(),
+        }
     }
 
     /// Whether this [`CachedResource`] can be used to answer the given `Request`. This
@@ -167,6 +538,12 @@ impl CachedResource {
     ///    has a `Range` header the caller is expected to decide which part of the resource to use.
     fn can_be_used_to_answer(&self, request: &Request) -> bool {
         if self.aborted.load(Ordering::Acquire) {
+            return false;
+        }
+        if self.include_credentials != request_includes_credentials(request) {
+            return false;
+        }
+        if self.network_partition_key != network_partition_key_for_request(request) {
             return false;
         }
         if !self.vary_header_matches(&request.headers) {
@@ -292,6 +669,7 @@ pub struct HttpCache {
     /// cached responses.
     entries: QuickCache,
     disk_cache: Option<std::sync::Arc<DiskCache>>,
+    no_vary_search_index: StdArc<ParkingLotRwLock<HashMap<String, Vec<ServoUrl>>>>,
 }
 
 impl std::fmt::Debug for HttpCache {
@@ -309,7 +687,8 @@ impl MallocSizeOf for HttpCache {
             self.disk_cache
                 .as_ref()
                 .map(|data| data.size_of(ops))
-                .unwrap_or(0)
+                .unwrap_or(0) +
+            self.no_vary_search_index.read().size_of(ops)
     }
 }
 
@@ -331,6 +710,7 @@ impl HttpCache {
         Self {
             entries: memory_cache,
             disk_cache,
+            no_vary_search_index: StdArc::new(ParkingLotRwLock::new(HashMap::new())),
         }
     }
 
@@ -370,9 +750,17 @@ impl Lifecycle<CacheKey, CacheEntry> for MemoryCacheLifecycle {
 
     fn on_evict(&self, _state: &mut Self::RequestState, key: CacheKey, value: CacheEntry) {
         info!("Evicting {key:?} from memory cache");
-        if let Some(disk_cache_data) = &self.disk_cache {
+        if value
+            .try_read()
+            .is_ok_and(|g| !g.is_empty() && g.iter().all(|r| r.is_persisted_to_disk()))
+        {
+            return;
+        }
+        if let Some(disk_cache_data) = &self.disk_cache &&
+            let Ok(handle) = tokio::runtime::Handle::try_current()
+        {
             let disk_cache_data = disk_cache_data.clone();
-            tokio::spawn(async move { disk_cache_data.store(key, value).await });
+            handle.spawn(async move { disk_cache_data.store(key, value).await });
         }
     }
 }
@@ -413,23 +801,26 @@ fn response_is_cacheable(metadata: &Metadata) -> bool {
     {
         is_cacheable = true;
     }
-    if let Some(ref directive) = headers.typed_get::<CacheControl>() {
-        if directive.no_store() {
-            return false;
-        }
-        if directive.public() ||
-            directive.s_max_age().is_some() ||
-            directive.max_age().is_some() ||
-            directive.no_cache()
-        {
-            // If cache-control is understood, we can use it and ignore pragma.
-            return true;
-        }
-    }
-    if let Some(pragma) = headers.typed_get::<Pragma>() &&
-        pragma.is_no_cache()
+    let cache_control = headers.typed_get::<CacheControl>();
+    if let Some(ref directive) = cache_control &&
+        directive.no_store()
     {
         return false;
+    }
+    if let Some(pragma) = headers.typed_get::<Pragma>() &&
+        pragma.is_no_cache() &&
+        !cache_control.as_ref().is_some_and(CacheControl::immutable)
+    {
+        return false;
+    }
+    if let Some(ref directive) = cache_control &&
+        (directive.public() ||
+            directive.s_max_age().is_some() ||
+            directive.max_age().is_some() ||
+            directive.no_cache() ||
+            directive.immutable())
+    {
+        return true;
     }
 
     is_cacheable
@@ -689,6 +1080,8 @@ fn create_resource_with_bytes_from_resource(
 ) -> CachedResource {
     CachedResource {
         request_headers: resource.request_headers.clone(),
+        include_credentials: resource.include_credentials,
+        network_partition_key: resource.network_partition_key.clone(),
         body: Arc::new(ParkingLotMutex::new(ResponseBody::Done(bytes.to_owned()))),
         aborted: Arc::new(AtomicBool::new(false)),
         awaiting_body: Arc::new(ParkingLotMutex::new(vec![])),
@@ -699,6 +1092,7 @@ fn create_resource_with_bytes_from_resource(
         expires: resource.expires,
         stale_while_revalidate: resource.stale_while_revalidate,
         revalidating: resource.revalidating.clone(),
+        persisted_to_disk: StdArc::new(AtomicBool::new(false)),
         last_validated: resource.last_validated,
     }
 }
@@ -998,6 +1392,7 @@ pub fn refresh(
         cached_resource.stale_while_revalidate =
             get_stale_while_revalidate(&constructed_response.headers);
         cached_resource.last_validated = SystemTime::now();
+        cached_resource.clear_persisted_to_disk();
     }
 
     constructed_response
@@ -1006,6 +1401,7 @@ pub fn refresh(
 pub(crate) fn invalidate_cached_resources(cached_resources: &mut [CachedResource]) {
     for cached_resource in cached_resources.iter_mut() {
         cached_resource.expires = ApproxDuration::zero();
+        cached_resource.clear_persisted_to_disk();
     }
 }
 
@@ -1082,9 +1478,49 @@ impl HttpCache {
     /// Clear the contents of this cache.
     pub(crate) fn clear(&self) {
         self.entries.clear();
+        self.no_vary_search_index.write().clear();
         if let Some(disk_cache) = &self.disk_cache {
             disk_cache.clear();
         }
+    }
+
+    /// Return whether any `No-Vary-Search` entry is indexed for `request`'s base URL.
+    pub(crate) fn has_no_vary_search_candidates(&self, request: &Request) -> bool {
+        if pref!(network_http_cache_disabled) || request.method != Method::GET {
+            return false;
+        }
+        let base = base_url_without_query(&request.current_url());
+        self.no_vary_search_index.read().contains_key(&base)
+    }
+
+    /// Find an existing [`CacheKey`] whose cached resource matches `request` via `No-Vary-Search`.
+    pub(crate) async fn find_no_vary_search_key(&self, request: &Request) -> Option<CacheKey> {
+        if pref!(network_http_cache_disabled) || request.method != Method::GET {
+            return None;
+        }
+        let request_url = request.current_url();
+        let base = base_url_without_query(&request_url);
+        let candidates = self.no_vary_search_index.read().get(&base)?.clone();
+
+        for candidate_url in candidates.into_iter().rev() {
+            if candidate_url == request_url {
+                continue;
+            }
+            let candidate_key = CacheKey::from_url(candidate_url.clone());
+            let Some(entry) = self.entries.get(&candidate_key) else {
+                continue;
+            };
+            let cached_resources = entry.read().await;
+            let matched = cached_resources.iter().any(|resource| {
+                resource.can_be_used_to_answer(request) &&
+                    NoVarySearch::from_headers(&resource.metadata.headers.read())
+                        .is_some_and(|nvs| nvs.urls_match(&candidate_url, &request_url))
+            });
+            if matched {
+                return Some(candidate_key);
+            }
+        }
+        None
     }
 
     /// Insert a response for `request` into the cache (used by tests that need direct access).
@@ -1099,7 +1535,15 @@ impl HttpCache {
         request: &Request,
         done_chan: &mut DoneChannel,
     ) -> Option<Response> {
-        let entry = self.entries.get(&CacheKey::new(request))?;
+        if let Some(entry) = self.entries.get(&CacheKey::new(request)) {
+            let cached_resources = entry.read().await;
+            if let Some(cached) = construct_response(request, done_chan, cached_resources.as_slice())
+            {
+                return Some(cached.response);
+            }
+        }
+        let nvs_key = self.find_no_vary_search_key(request).await?;
+        let entry = self.entries.get(&nvs_key)?;
         let cached_resources = entry.read().await;
         construct_response(request, done_chan, cached_resources.as_slice())
             .map(|cached| cached.response)
@@ -1113,7 +1557,15 @@ impl HttpCache {
         request: &Request,
         done_chan: &mut DoneChannel,
     ) -> Option<ValidationStatus> {
-        let entry = self.entries.get(&CacheKey::new(request))?;
+        if let Some(entry) = self.entries.get(&CacheKey::new(request)) {
+            let cached_resources = entry.read().await;
+            if let Some(cached) = construct_response(request, done_chan, cached_resources.as_slice())
+            {
+                return Some(cached.validation_status);
+            }
+        }
+        let nvs_key = self.find_no_vary_search_key(request).await?;
+        let entry = self.entries.get(&nvs_key)?;
         let cached_resources = entry.read().await;
         construct_response(request, done_chan, cached_resources.as_slice())
             .map(|cached| cached.validation_status)
@@ -1142,6 +1594,9 @@ impl HttpCache {
             let mut guarded_resources = entry.write().await;
             invalidate_cached_resources(guarded_resources.as_mut_slice());
         }
+        if let Some(disk_cache) = &self.disk_cache {
+            disk_cache.invalidate(key).await;
+        }
     }
 
     /// If the value exist in the cache, return it. If the value does not exist, return a guard you can use to insert values in the cache.
@@ -1150,35 +1605,171 @@ impl HttpCache {
     pub async fn get_or_guard(&self, entry_key: CacheKey) -> CachedResourcesOrGuard<'_> {
         let guard_or_value = self.entries.get_value_or_guard_async(&entry_key).await;
         if let Ok(value) = guard_or_value {
-            return CachedResourcesOrGuard::Value(value.write_owned().await);
+            let guard = value.clone().write_owned().await;
+            return CachedResourcesOrGuard::Value(CachedResourceValueGuard {
+                guard,
+                entry: value,
+                key: entry_key,
+                disk_cache: self.disk_cache.clone(),
+                no_vary_search_index: self.no_vary_search_index.clone(),
+            });
         }
         let guard = guard_or_value.unwrap_err();
 
         if let Some(disk_cache) = &self.disk_cache {
-            if let Some(response) = disk_cache.get(entry_key).await {
+            if let Some(response) = disk_cache.get(entry_key.clone()).await {
                 if guard.insert(response.clone()).is_err() {
                     error!(
                         "Cache guard is invalid. This should not happen. Cache will be in inconsistent state."
                     );
                 }
-                let response = response.write_owned().await;
-                CachedResourcesOrGuard::Value(response)
+                let write_guard = response.clone().write_owned().await;
+                CachedResourcesOrGuard::Value(CachedResourceValueGuard {
+                    guard: write_guard,
+                    entry: response,
+                    key: entry_key,
+                    disk_cache: self.disk_cache.clone(),
+                    no_vary_search_index: self.no_vary_search_index.clone(),
+                })
             } else {
-                CachedResourcesOrGuard::Guard(guard)
+                CachedResourcesOrGuard::Guard(CachedResourcePlaceholderGuard {
+                    guard,
+                    key: entry_key,
+                    disk_cache: self.disk_cache.clone(),
+                    no_vary_search_index: self.no_vary_search_index.clone(),
+                })
             }
         } else {
-            CachedResourcesOrGuard::Guard(guard)
+            CachedResourcesOrGuard::Guard(CachedResourcePlaceholderGuard {
+                guard,
+                key: entry_key,
+                disk_cache: None,
+                no_vary_search_index: self.no_vary_search_index.clone(),
+            })
         }
     }
+}
+
+/// Write guard around an existing cache entry, carrying disk cache write-through context.
+pub struct CachedResourceValueGuard {
+    guard: OwnedRwLockWriteGuard<Vec<CachedResource>>,
+    entry: CacheEntry,
+    key: CacheKey,
+    disk_cache: Option<StdArc<DiskCache>>,
+    no_vary_search_index: StdArc<ParkingLotRwLock<HashMap<String, Vec<ServoUrl>>>>,
+}
+
+impl Deref for CachedResourceValueGuard {
+    type Target = Vec<CachedResource>;
+
+    fn deref(&self) -> &Self::Target {
+        &self.guard
+    }
+}
+
+impl DerefMut for CachedResourceValueGuard {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        &mut self.guard
+    }
+}
+
+/// Placeholder guard for inserting a new cache entry, carrying disk cache write-through context.
+pub struct CachedResourcePlaceholderGuard<'a> {
+    guard: QuickCachePlaceholderGuard<'a>,
+    key: CacheKey,
+    disk_cache: Option<StdArc<DiskCache>>,
+    no_vary_search_index: StdArc<ParkingLotRwLock<HashMap<String, Vec<ServoUrl>>>>,
+}
+
+/// Spawn a write-through task to persist completed non-aborted resources to disk.
+fn spawn_disk_write_through(
+    disk_cache: Option<StdArc<DiskCache>>,
+    key: CacheKey,
+    entry: CacheEntry,
+) {
+    let Some(disk_cache) = disk_cache else {
+        return;
+    };
+    let Ok(handle) = tokio::runtime::Handle::try_current() else {
+        return;
+    };
+    handle.spawn(async move {
+        const BACKOFF_MS: [u64; 5] = [20, 80, 250, 1000, 3000];
+        let mut backoff_idx = 0;
+        loop {
+            let (has_done, has_pending) = {
+                let guard = entry.read().await;
+                let has_done = guard.iter().any(|r| r.is_done() && !r.is_aborted());
+                let has_pending = guard.iter().any(|r| !r.is_done() && !r.is_aborted());
+                (has_done, has_pending)
+            };
+            if !has_pending {
+                if has_done {
+                    disk_cache.store(key, entry).await;
+                }
+                return;
+            }
+            let Some(&delay_ms) = BACKOFF_MS.get(backoff_idx) else {
+                if has_done {
+                    disk_cache.store(key, entry).await;
+                }
+                return;
+            };
+            backoff_idx += 1;
+            tokio::time::sleep(Duration::from_millis(delay_ms)).await;
+        }
+    });
 }
 
 /// Returns an writeable entry into the cache or a guard for insertint an entry
 /// The guard will block other queries to the cache entry in both cases.
 pub enum CachedResourcesOrGuard<'a> {
     /// The value of the resource in the cache.
-    Value(OwnedRwLockWriteGuard<Vec<CachedResource>>),
+    Value(CachedResourceValueGuard),
     /// A guard that blocks requests to the cache entry this guard is for.
-    Guard(QuickCachePlaceholderGuard<'a>),
+    Guard(CachedResourcePlaceholderGuard<'a>),
+}
+
+fn has_explicit_freshness(response: &Response) -> bool {
+    if let Some(directives) = response.headers.typed_get::<CacheControl>() {
+        if directives.no_store() {
+            return false;
+        }
+        if directives.max_age().is_some() || directives.s_max_age().is_some() {
+            return true;
+        }
+    }
+    response.headers.typed_get::<Expires>().is_some()
+}
+
+fn is_cacheable_unsafe_response(request: &Request, response: &Response) -> bool {
+    matches!(request.method.as_str(), "POST" | "PATCH") &&
+        response
+            .status
+            .try_code()
+            .is_some_and(is_cacheable_by_default) &&
+        has_explicit_freshness(response) &&
+        resolve_location_url(request, response, header::CONTENT_LOCATION)
+            .as_ref()
+            .is_some_and(|url| *url == request.current_url())
+}
+
+fn record_no_vary_search_index(
+    index: &ParkingLotRwLock<HashMap<String, Vec<ServoUrl>>>,
+    url: &ServoUrl,
+) {
+    const MAX_NVS_URLS_PER_BASE: usize = 64;
+    let base = base_url_without_query(url);
+    let mut map = index.write();
+    let urls = map.entry(base).or_default();
+    if let Some(pos) = urls.iter().position(|u| u == url) {
+        urls.remove(pos);
+    }
+    urls.push(url.clone());
+    if urls.len() > MAX_NVS_URLS_PER_BASE {
+        let excess = urls.len() - MAX_NVS_URLS_PER_BASE;
+        urls.drain(..excess);
+    }
 }
 
 impl<'a> CachedResourcesOrGuard<'a> {
@@ -1188,8 +1779,7 @@ impl<'a> CachedResourcesOrGuard<'a> {
             return;
         }
 
-        if request.method != Method::GET {
-            // Only Get requests are cached.
+        if request.method != Method::GET && !is_cacheable_unsafe_response(request, response) {
             return;
         }
         if request.headers.contains_key(header::AUTHORIZATION) {
@@ -1209,6 +1799,10 @@ impl<'a> CachedResourcesOrGuard<'a> {
         }
         let expiry = get_response_expiry(response);
         let stale_while_revalidate = get_stale_while_revalidate(&response.headers);
+        let include_credentials = request_includes_credentials(request);
+        let network_partition_key = network_partition_key_for_request(request);
+        let has_no_vary_search =
+            request.method == Method::GET && NoVarySearch::from_headers(&response.headers).is_some();
         let cacheable_metadata = CachedMetadata {
             headers: Arc::new(ParkingLotRwLock::new(Serde(response.headers.clone()))),
             final_url: metadata.final_url,
@@ -1218,6 +1812,8 @@ impl<'a> CachedResourcesOrGuard<'a> {
         };
         let entry_resource = CachedResource {
             request_headers: Serde(request.headers.clone()),
+            include_credentials,
+            network_partition_key: network_partition_key.clone(),
             body: response.body.clone(),
             aborted: response.aborted.clone(),
             awaiting_body: Arc::new(ParkingLotMutex::new(vec![])),
@@ -1228,30 +1824,51 @@ impl<'a> CachedResourcesOrGuard<'a> {
             expires: expiry,
             stale_while_revalidate,
             revalidating: StdArc::new(AtomicBool::new(false)),
+            persisted_to_disk: StdArc::new(AtomicBool::new(false)),
             last_validated: SystemTime::now(),
         };
 
         match self {
-            CachedResourcesOrGuard::Value(mut cached_resources) => {
+            CachedResourcesOrGuard::Value(mut value_guard) => {
                 // Ensure that any existing complete response is replaced by the new
                 // complete response if the two responses match according to the fields
-                // named in the `Vary` header.
+                // named in the `Vary` header and the cache partition keys.
                 if response.status == StatusCode::OK {
-                    cached_resources.retain(|cached_resource| {
+                    value_guard.guard.retain(|cached_resource| {
                         cached_resource.status != StatusCode::OK ||
                             !cached_resource.is_done() ||
-                            !cached_resource.vary_header_matches(&request.headers)
+                            !cached_resource.vary_header_matches(&request.headers) ||
+                            cached_resource.include_credentials != include_credentials ||
+                            cached_resource.network_partition_key != network_partition_key
                     });
                 }
 
-                cached_resources.push(entry_resource);
+                value_guard.guard.push(entry_resource);
+                drop(value_guard.guard);
+                if has_no_vary_search {
+                    record_no_vary_search_index(
+                        &value_guard.no_vary_search_index,
+                        &value_guard.key.url,
+                    );
+                }
+                spawn_disk_write_through(
+                    value_guard.disk_cache,
+                    value_guard.key,
+                    value_guard.entry,
+                );
             },
-            CachedResourcesOrGuard::Guard(placeholder_guard) => {
-                if placeholder_guard
-                    .insert(std::sync::Arc::new(TokioRwLock::new(vec![entry_resource])))
-                    .is_err()
-                {
+            CachedResourcesOrGuard::Guard(placeholder) => {
+                let entry = std::sync::Arc::new(TokioRwLock::new(vec![entry_resource]));
+                if placeholder.guard.insert(entry.clone()).is_err() {
                     error!("Could not insert into cache");
+                } else {
+                    if has_no_vary_search {
+                        record_no_vary_search_index(
+                            &placeholder.no_vary_search_index,
+                            &placeholder.key.url,
+                        );
+                    }
+                    spawn_disk_write_through(placeholder.disk_cache, placeholder.key, entry);
                 }
             },
         }
@@ -1260,9 +1877,7 @@ impl<'a> CachedResourcesOrGuard<'a> {
     /// If the guard is a value, return it as a mut reference. If the guard is a guard, return None
     pub fn try_as_mut(&mut self) -> Option<&mut Vec<CachedResource>> {
         match self {
-            CachedResourcesOrGuard::Value(owned_rw_lock_write_guard) => {
-                Some(owned_rw_lock_write_guard.as_mut())
-            },
+            CachedResourcesOrGuard::Value(value_guard) => Some(&mut *value_guard.guard),
             CachedResourcesOrGuard::Guard(_) => None,
         }
     }

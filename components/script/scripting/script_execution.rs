@@ -337,7 +337,7 @@ impl GlobalScope {
         &self,
         cx: &mut JSContext,
         module_tree: RootedTraceableBox<Rc<ModuleTree>>,
-        _rethrow_errors: bool,
+        rethrow_errors: bool,
     ) {
         // Step 1. Let settings be the settings object of script.
         // NOTE(pylbrecht): "settings" is `self` here.
@@ -380,11 +380,16 @@ impl GlobalScope {
             // Step 8. If preventErrorReporting is false, then upon rejection of evaluationPromise
             // with reason, report an exception given by reason for script's settings object's
             // global object.
+            let error_behaviour = if rethrow_errors {
+                ModuleErrorBehaviour::ThrowModuleErrorsSync
+            } else {
+                ModuleErrorBehaviour::ReportModuleErrorsAsync
+            };
             let throw_result = unsafe {
                 ThrowOnModuleEvaluationFailure(
                     cx,
                     evaluation_promise.handle(),
-                    ModuleErrorBehaviour::ThrowModuleErrorsSync,
+                    error_behaviour,
                 )
             };
 

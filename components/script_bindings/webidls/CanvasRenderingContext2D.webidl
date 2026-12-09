@@ -186,12 +186,14 @@ interface mixin CanvasDrawImage {
 interface mixin CanvasImageData {
   // pixel manipulation
   [Throws]
-  ImageData createImageData([EnforceRange] long sw, [EnforceRange] long sh);
+  ImageData createImageData([EnforceRange] long sw, [EnforceRange] long sh,
+                            optional ImageDataSettings settings = {});
   [Throws]
   ImageData createImageData(ImageData imagedata);
   [Throws]
   ImageData getImageData([EnforceRange] long sx, [EnforceRange] long sy,
-                         [EnforceRange] long sw, [EnforceRange] long sh);
+                         [EnforceRange] long sw, [EnforceRange] long sh,
+                         optional ImageDataSettings settings = {});
   undefined putImageData(ImageData imagedata, [EnforceRange] long dx, [EnforceRange] long dy);
   undefined putImageData(ImageData imagedata, [EnforceRange] long dx, [EnforceRange] long dy,
                          [EnforceRange] long dirtyX, [EnforceRange] long dirtyY,
@@ -279,7 +281,7 @@ interface CanvasPattern {
 // TODO: Float16Array
 typedef Uint8ClampedArray ImageDataArray;
 
-enum ImageDataPixelFormat { "rgba-unorm8"/*, "rgba-float16"*/ };
+enum ImageDataPixelFormat { "rgba-unorm8", "rgba-float16" };
 
 dictionary ImageDataSettings {
   PredefinedColorSpace colorSpace;

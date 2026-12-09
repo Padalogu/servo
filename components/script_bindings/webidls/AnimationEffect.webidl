@@ -46,4 +46,5 @@ dictionary ComputedEffectTiming : EffectTiming {
   double?              localTime;
   double?              progress;
   unrestricted double? currentIteration;
+  double               startTime;
 };

@@ -26,4 +26,11 @@ interface StorageManager {
 dictionary StorageEstimate {
   unsigned long long usage;
   unsigned long long quota;
+  StorageUsageDetails usageDetails;
+};
+
+dictionary StorageUsageDetails {
+  unsigned long long indexedDB;
+  unsigned long long caches;
+  unsigned long long serviceWorkerRegistrations;
 };

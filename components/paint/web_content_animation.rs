@@ -6,15 +6,18 @@ use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use embedder_traits::EventLoopWaker;
+use paint_api::display_list::{CompositorOpacityAnimation, CompositorTransformAnimation};
 use rustc_hash::FxHashMap;
 use servo_base::id::WebViewId;
 use servo_config::prefs;
+use webrender_api::units::LayoutTransform;
 use webrender_api::{ColorF, PropertyBindingKey, PropertyValue};
 
-use crate::refresh_driver::TimerRefreshDriver;
+use crate::painter::Painter;
+use crate::refresh_driver::{RefreshDriverObserver, TimerRefreshDriver};
 use crate::webview_renderer::WebViewRenderer;
 
 /// The amount of the time the caret blinks before ceasing, in order to preserve power. User
@@ -35,6 +38,8 @@ pub(crate) struct WebContentAnimator {
     caret_visible: Cell<bool>,
     timer_scheduled: Cell<bool>,
     need_update: Arc<AtomicBool>,
+    compositor_observer_active: Cell<bool>,
+    compositor_frame_advance_pending: Cell<bool>,
 }
 
 impl WebContentAnimator {
@@ -48,7 +53,25 @@ impl WebContentAnimator {
             caret_visible: Cell::new(true),
             timer_scheduled: Default::default(),
             need_update: Default::default(),
+            compositor_observer_active: Cell::new(false),
+            compositor_frame_advance_pending: Cell::new(false),
         }
+    }
+
+    pub(crate) fn is_compositor_observer_active(&self) -> bool {
+        self.compositor_observer_active.get()
+    }
+
+    pub(crate) fn set_compositor_observer_active(&self, active: bool) {
+        self.compositor_observer_active.set(active);
+    }
+
+    pub(crate) fn set_compositor_frame_advance_pending(&self, pending: bool) {
+        self.compositor_frame_advance_pending.set(pending);
+    }
+
+    pub(crate) fn take_compositor_frame_advance_pending(&self) -> bool {
+        self.compositor_frame_advance_pending.replace(false)
     }
 
     pub(crate) fn schedule_timer_if_necessary(&self) {
@@ -117,13 +140,121 @@ impl WebContentAnimator {
         }
         colors
     }
+
+    /// Advance all active compositor-driven `opacity` and `transform` animations in visible,
+    /// unthrottled pipelines to `now`. Returns `(any_changed, any_still_active)`.
+    pub(crate) fn update_compositor(
+        &self,
+        webview_renderers: &FxHashMap<WebViewId, WebViewRenderer>,
+        now: Instant,
+    ) -> (bool, bool) {
+        let mut any_changed = false;
+        let mut any_active = false;
+        for renderer in webview_renderers.values() {
+            if renderer.hidden() {
+                continue;
+            }
+            renderer.for_each_connected_pipeline(&mut |pipeline_details| {
+                if pipeline_details.throttled {
+                    return;
+                }
+                let (changed, active) = pipeline_details.animations.update_compositor(now);
+                any_changed |= changed;
+                any_active |= active;
+            });
+        }
+        if !any_active {
+            self.compositor_observer_active.set(false);
+        }
+        (any_changed, any_active)
+    }
+
+    pub(crate) fn has_active_compositor_animations(
+        &self,
+        webview_renderers: &FxHashMap<WebViewId, WebViewRenderer>,
+    ) -> bool {
+        let mut any_active = false;
+        for renderer in webview_renderers.values() {
+            if renderer.hidden() {
+                continue;
+            }
+            renderer.for_each_connected_pipeline(&mut |pipeline_details| {
+                if !pipeline_details.throttled
+                    && pipeline_details
+                        .animations
+                        .has_active_compositor_animations()
+                {
+                    any_active = true;
+                }
+            });
+            if any_active {
+                break;
+            }
+        }
+        any_active
+    }
+
+    pub(crate) fn compositor_values(
+        &self,
+        webview_renderers: &FxHashMap<WebViewId, WebViewRenderer>,
+    ) -> (Vec<PropertyValue<f32>>, Vec<PropertyValue<LayoutTransform>>) {
+        let mut floats = Vec::new();
+        let mut transforms = Vec::new();
+        for renderer in webview_renderers.values() {
+            if renderer.hidden() {
+                continue;
+            }
+            renderer.for_each_connected_pipeline(&mut |pipeline_details| {
+                pipeline_details
+                    .animations
+                    .compositor_values(&mut floats, &mut transforms);
+            });
+        }
+        (floats, transforms)
+    }
 }
 
-/// This structure tracks the animations active for a given pipeline. Currently only caret
-/// blinking is tracked, but in the future this could perhaps track paint-side animations.
+/// A [`RefreshDriverObserver`] that advances compositor-driven `opacity` and `transform`
+/// animations on every `BaseRefreshDriver` frame tick without waiting on `ScriptThread`.
+pub(crate) struct CompositorAnimationRefreshDriverObserver;
+
+impl RefreshDriverObserver for CompositorAnimationRefreshDriverObserver {
+    fn frame_started(&self, painter: &mut Painter) -> bool {
+        painter.update_compositor_animations_on_frame_start()
+    }
+}
+
+/// This structure tracks the animations active for a given pipeline (text caret blinking
+/// and off-main-thread compositor `opacity` / `transform` animations).
 #[derive(Default)]
 pub(crate) struct PipelineAnimations {
     caret: RefCell<Option<CaretAnimation>>,
+    compositor: RefCell<CompositorPipelineState>,
+}
+
+#[derive(Default)]
+struct CompositorPipelineState {
+    base_instant: Option<Instant>,
+    opacities: Vec<CompositorOpacityRuntime>,
+    transforms: Vec<CompositorTransformRuntime>,
+}
+
+struct CompositorOpacityRuntime {
+    descriptor: CompositorOpacityAnimation,
+    current_value: f32,
+    finished_emitted: bool,
+}
+
+struct CompositorTransformRuntime {
+    descriptor: CompositorTransformAnimation,
+    current_value: LayoutTransform,
+    finished_emitted: bool,
+}
+
+fn transform_approx_eq(a: &LayoutTransform, b: &LayoutTransform) -> bool {
+    let a = a.to_array();
+    let b = b.to_array();
+    a.iter().zip(b.iter()).all(|(x, y)| (x - y).abs() <= 1e-5)
 }
 
 impl PipelineAnimations {
@@ -141,6 +272,76 @@ impl PipelineAnimations {
         true
     }
 
+    pub(crate) fn update_compositor(&self, now: Instant) -> (bool, bool) {
+        let mut state = self.compositor.borrow_mut();
+        let Some(base_instant) = state.base_instant else {
+            return (false, false);
+        };
+        let delta_secs = now.saturating_duration_since(base_instant).as_secs_f64();
+        let mut changed = false;
+        let mut any_active = false;
+
+        for runtime in &mut state.opacities {
+            if runtime.finished_emitted {
+                continue;
+            }
+            let (next_val, finished) = runtime.descriptor.evaluate(delta_secs);
+            if (next_val - runtime.current_value).abs() > 1e-5 {
+                runtime.current_value = next_val;
+                changed = true;
+            }
+            if finished {
+                runtime.finished_emitted = true;
+            } else {
+                any_active = true;
+            }
+        }
+
+        for runtime in &mut state.transforms {
+            if runtime.finished_emitted {
+                continue;
+            }
+            let (next_val, finished) = runtime.descriptor.evaluate(delta_secs);
+            if !transform_approx_eq(&next_val, &runtime.current_value) {
+                runtime.current_value = next_val;
+                changed = true;
+            }
+            if finished {
+                runtime.finished_emitted = true;
+            } else {
+                any_active = true;
+            }
+        }
+
+        (changed, any_active)
+    }
+
+    pub(crate) fn has_active_compositor_animations(&self) -> bool {
+        let state = self.compositor.borrow();
+        state.opacities.iter().any(|r| !r.finished_emitted)
+            || state.transforms.iter().any(|r| !r.finished_emitted)
+    }
+
+    pub(crate) fn compositor_values(
+        &self,
+        floats: &mut Vec<PropertyValue<f32>>,
+        transforms: &mut Vec<PropertyValue<LayoutTransform>>,
+    ) {
+        let state = self.compositor.borrow();
+        for runtime in &state.opacities {
+            floats.push(PropertyValue {
+                key: runtime.descriptor.key,
+                value: runtime.current_value,
+            });
+        }
+        for runtime in &state.transforms {
+            transforms.push(PropertyValue {
+                key: runtime.descriptor.key,
+                value: runtime.current_value,
+            });
+        }
+    }
+
     pub(crate) fn values(&self, caret_visible: bool) -> Option<PropertyValue<ColorF>> {
         let maybe_caret = self.caret.borrow();
         Some(maybe_caret.as_ref()?.value(caret_visible))
@@ -149,9 +350,47 @@ impl PipelineAnimations {
     pub(crate) fn handle_new_display_list(
         &self,
         caret_property_binding: Option<(PropertyBindingKey<ColorF>, ColorF)>,
+        compositor_opacity_animations: Vec<CompositorOpacityAnimation>,
+        compositor_transform_animations: Vec<CompositorTransformAnimation>,
         web_content_animator: &WebContentAnimator,
     ) {
+        {
+            let mut state = self.compositor.borrow_mut();
+            if compositor_opacity_animations.is_empty() && compositor_transform_animations.is_empty()
+            {
+                state.base_instant = None;
+                state.opacities.clear();
+                state.transforms.clear();
+            } else {
+                state.base_instant = Some(Instant::now());
+                state.opacities = compositor_opacity_animations
+                    .into_iter()
+                    .map(|descriptor| {
+                        let current_value = descriptor.initial_value;
+                        CompositorOpacityRuntime {
+                            descriptor,
+                            current_value,
+                            finished_emitted: false,
+                        }
+                    })
+                    .collect();
+                state.transforms = compositor_transform_animations
+                    .into_iter()
+                    .map(|descriptor| {
+                        let current_value = descriptor.initial_value;
+                        CompositorTransformRuntime {
+                            descriptor,
+                            current_value,
+                            finished_emitted: false,
+                        }
+                    })
+                    .collect();
+                web_content_animator.set_compositor_frame_advance_pending(true);
+            }
+        }
+
         let Some(caret_blink_time) = prefs::get().editing_caret_blink_time() else {
+            *self.caret.borrow_mut() = None;
             return;
         };
 

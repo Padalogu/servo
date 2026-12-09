@@ -17,16 +17,18 @@ use embedder_traits::GenericEmbedderProxy;
 use hyper_serde::Serde;
 use log::{debug, trace, warn};
 use malloc_size_of_derive::MallocSizeOf;
-use net_traits::blob_url_store::{BlobTokenCommunicator, parse_blob_url};
+use net_traits::blob_url_store::{BlobTokenCommunicator, UrlWithBlobClaim, parse_blob_url};
 use net_traits::filemanager_thread::FileTokenCheck;
 use net_traits::pub_domains::public_suffix_list_size_of;
-use net_traits::request::{Destination, PreloadEntry, PreloadId, RequestBuilder, RequestId};
+use net_traits::request::{
+    Destination, PreloadEntry, PreloadId, Referrer, RequestBuilder, RequestId, RequestMode,
+};
 use net_traits::response::{Response, ResponseInit};
 use net_traits::{
-    AsyncRuntime, CookieAsyncResponse, CookieData, CookieSource, CoreResourceMsg,
+    AsyncRuntime, CookieAsyncResponse, CookieContext, CookieData, CookieSource, CoreResourceMsg,
     CoreResourceThread, CustomResponseMediator, DiscardFetch, FetchChannels, FetchTaskTarget,
-    NetworkError, ResourceFetchTiming, ResourceThreads, ResourceTimingType, WebSocketDomAction,
-    WebSocketNetworkEvent,
+    NetworkError, ResourceFetchTiming, ResourceFetchTimingContainer, ResourceThreads,
+    ResourceTimingType, SharedCookieVersion, WebSocketDomAction, WebSocketNetworkEvent,
 };
 use parking_lot::{Mutex, RwLock};
 use profile_traits::generic_callback::GenericCallback as ProfileGenericCallback;
@@ -52,7 +54,7 @@ use crate::async_runtime::{init_async_runtime, spawn_task};
 use crate::connector::{
     CACertificates, CertificateErrorOverrideManager, create_http_client, create_tls_config,
 };
-use crate::cookie::ServoCookie;
+use crate::cookie::{CookieRequestContext, SameSiteContext, ServoCookie};
 use crate::cookie_storage::CookieStorage;
 use crate::embedder::NetToEmbedderMsg;
 use crate::fetch::cors_cache::CorsCache;
@@ -83,6 +85,20 @@ fn load_root_cert_store_from_file(file_path: String) -> io::Result<Vec<Certifica
     Ok(certs)
 }
 
+fn cookie_request_context_from_ipc(context: &CookieContext) -> CookieRequestContext {
+    let same_site = if context.is_cross_site {
+        SameSiteContext::CrossSite
+    } else {
+        SameSiteContext::Strict
+    };
+    CookieRequestContext {
+        same_site,
+        allow_set_same_site: !context.is_cross_site,
+        partition_key: context.partition_key.clone(),
+        enforce_partition: context.enforce_partition,
+    }
+}
+
 /// Returns a tuple of (public, private) senders to the new threads.
 #[expect(clippy::too_many_arguments)]
 pub fn new_resource_threads(
@@ -106,7 +122,9 @@ pub fn new_resource_threads(
         })
         .unwrap_or_default();
 
-    let (public_core, private_core) = new_core_resource_thread(
+    let public_cookie_version = SharedCookieVersion::new();
+    let private_cookie_version = SharedCookieVersion::new();
+    let (public_core, private_core) = new_core_resource_thread_with_cookie_versions(
         devtools_sender,
         time_profiler_chan,
         mem_profiler_chan,
@@ -115,10 +133,12 @@ pub fn new_resource_threads(
         ca_certificates,
         ignore_certificate_errors,
         protocols,
+        public_cookie_version.clone(),
+        private_cookie_version.clone(),
     );
     (
-        ResourceThreads::new(public_core),
-        ResourceThreads::new(private_core),
+        ResourceThreads::new_with_cookie_version(public_core, public_cookie_version),
+        ResourceThreads::new_with_cookie_version(private_core, private_cookie_version),
         async_runtime,
     )
 }
@@ -134,6 +154,33 @@ pub fn new_core_resource_thread(
     ca_certificates: CACertificates<'static>,
     ignore_certificate_errors: bool,
     protocols: Arc<ProtocolRegistry>,
+) -> (CoreResourceThread, CoreResourceThread) {
+    new_core_resource_thread_with_cookie_versions(
+        devtools_sender,
+        time_profiler_chan,
+        mem_profiler_chan,
+        embedder_proxy,
+        config_dir,
+        ca_certificates,
+        ignore_certificate_errors,
+        protocols,
+        SharedCookieVersion::new(),
+        SharedCookieVersion::new(),
+    )
+}
+
+#[expect(clippy::too_many_arguments)]
+pub fn new_core_resource_thread_with_cookie_versions(
+    devtools_sender: Option<crossbeam_channel::Sender<DevtoolsMessage>>,
+    time_profiler_chan: ProfilerChan,
+    mem_profiler_chan: MemProfilerChan,
+    embedder_proxy: GenericEmbedderProxy<NetToEmbedderMsg>,
+    config_dir: Option<PathBuf>,
+    ca_certificates: CACertificates<'static>,
+    ignore_certificate_errors: bool,
+    protocols: Arc<ProtocolRegistry>,
+    public_cookie_version: SharedCookieVersion,
+    private_cookie_version: SharedCookieVersion,
 ) -> (CoreResourceThread, CoreResourceThread) {
     let (public_setup_chan, public_setup_port) = generic_channel::channel().unwrap();
     let (private_setup_chan, private_setup_port) = generic_channel::channel().unwrap();
@@ -176,6 +223,8 @@ pub fn new_core_resource_thread(
                         refresh_receiver,
                         protocols,
                         embedder_proxy,
+                        public_cookie_version,
+                        private_cookie_version,
                     )
                 },
                 String::from("network-cache-reporter"),
@@ -202,6 +251,8 @@ fn create_http_states(
     ca_certificates: CACertificates<'static>,
     ignore_certificate_errors: bool,
     embedder_proxy: GenericEmbedderProxy<NetToEmbedderMsg>,
+    public_cookie_version: SharedCookieVersion,
+    private_cookie_version: SharedCookieVersion,
 ) -> (Arc<HttpState>, Arc<HttpState>) {
     let mut hsts_list = HstsList::default();
     let mut auth_cache = AuthCache::default();
@@ -210,12 +261,16 @@ fn create_http_states(
         servo_base::read_json_from_file(&mut auth_cache, config_dir, "auth_cache.json");
         servo_base::read_json_from_file(&mut hsts_list, config_dir, "hsts_list.json");
         servo_base::read_json_from_file(&mut cookie_jar, config_dir, "cookie_jar.json");
+        if cookie_jar.remove_oversized_cookies() {
+            servo_base::write_json_to_file(&cookie_jar, config_dir, "cookie_jar.json");
+        }
     }
 
     let override_manager = CertificateErrorOverrideManager::new();
     let http_state = HttpState {
         hsts_list: RwLock::new(hsts_list),
         cookie_jar: RwLock::new(cookie_jar),
+        cookie_version: public_cookie_version,
         auth_cache: RwLock::new(auth_cache),
         cors_cache: RwLock::new(CorsCache::default()),
         history_states: RwLock::new(FxHashMap::default()),
@@ -228,12 +283,15 @@ fn create_http_states(
         override_manager,
         embedder_proxy: embedder_proxy.clone(),
         host_gates: Default::default(),
+        config_dir: config_dir.map(Path::to_path_buf),
+        cookie_persist_scheduled: Default::default(),
     };
 
     let override_manager = CertificateErrorOverrideManager::new();
     let private_http_state = HttpState {
         hsts_list: RwLock::new(HstsList::default()),
         cookie_jar: RwLock::new(CookieStorage::new(150)),
+        cookie_version: private_cookie_version,
         auth_cache: RwLock::new(AuthCache::default()),
         cors_cache: RwLock::new(CorsCache::default()),
         history_states: RwLock::new(FxHashMap::default()),
@@ -246,6 +304,8 @@ fn create_http_states(
         override_manager,
         embedder_proxy,
         host_gates: Default::default(),
+        config_dir: None,
+        cookie_persist_scheduled: Default::default(),
     };
 
     (Arc::new(http_state), Arc::new(private_http_state))
@@ -262,12 +322,16 @@ impl ResourceChannelManager {
         refresh_receiver: GenericReceiver<CoreResourceMsg>,
         protocols: Arc<ProtocolRegistry>,
         embedder_proxy: GenericEmbedderProxy<NetToEmbedderMsg>,
+        public_cookie_version: SharedCookieVersion,
+        private_cookie_version: SharedCookieVersion,
     ) {
         let (public_http_state, private_http_state) = create_http_states(
             self.config_dir.as_deref(),
             self.ca_certificates.clone(),
             self.ignore_certificate_errors,
             embedder_proxy,
+            public_cookie_version,
+            private_cookie_version,
         );
 
         let mut rx_set = GenericReceiverSet::new();
@@ -461,10 +525,14 @@ impl ResourceChannelManager {
                     .cookie_jar
                     .write()
                     .delete_cookies_for_sites(&sites);
+                http_state.cookie_version.bump();
+                http_state.persist_cookie_jar_now();
                 let _ = sender.send(());
             },
             CoreResourceMsg::DeleteSessionCookies(sender) => {
                 http_state.cookie_jar.write().clear_session_cookies();
+                http_state.cookie_version.bump();
+                http_state.persist_cookie_jar_now();
                 let _ = sender.send(());
             },
             CoreResourceMsg::DeleteCookies(request, sender) => {
@@ -472,6 +540,8 @@ impl ResourceChannelManager {
                     .cookie_jar
                     .write()
                     .clear_storage(request.as_ref());
+                http_state.cookie_version.bump();
+                http_state.persist_cookie_jar_now();
                 if let Some(sender) = sender {
                     let _ = sender.send(());
                 }
@@ -482,6 +552,8 @@ impl ResourceChannelManager {
                     .cookie_jar
                     .write()
                     .delete_cookie_with_name(&request, name);
+                http_state.cookie_version.bump();
+                http_state.schedule_cookie_jar_persist();
                 return true;
             },
             CoreResourceMsg::DeleteCookieAsync(cookie_store_id, url, name) => {
@@ -489,6 +561,8 @@ impl ResourceChannelManager {
                     .cookie_jar
                     .write()
                     .delete_cookie_with_name(&url, name);
+                http_state.cookie_version.bump();
+                http_state.schedule_cookie_jar_persist();
                 self.send_cookie_response(cookie_store_id, CookieData::Delete(Ok(())));
             },
             CoreResourceMsg::FetchRedirect(request_builder, res_init, sender) => {
@@ -503,6 +577,42 @@ impl ResourceChannelManager {
                     protocols,
                 )
             },
+            CoreResourceMsg::WarmupOrigin { webview_id, url } => {
+                let scheme = url.scheme();
+                let Some(host) = url
+                    .host_str()
+                    .map(str::to_owned)
+                    .filter(|h| !h.is_empty())
+                else {
+                    return true;
+                };
+                if !scheme.eq_ignore_ascii_case("http") && !scheme.eq_ignore_ascii_case("https") {
+                    return true;
+                }
+                let interceptor = self.resource_manager.request_interceptor.clone();
+                spawn_task(async move {
+                    let mut req = RequestBuilder::new(
+                        webview_id,
+                        UrlWithBlobClaim::from_url_without_having_claimed_blob(url),
+                        Referrer::NoReferrer,
+                    )
+                    .destination(Destination::None)
+                    .build();
+                    let mut override_response = None;
+                    let timing = ResourceFetchTimingContainer::from(ResourceFetchTiming::new(
+                        ResourceTimingType::Resource,
+                    ));
+                    interceptor
+                        .intercept_request(&mut req, &mut override_response, &timing)
+                        .await;
+                    if let Some(resp) = override_response &&
+                        resp.is_network_error()
+                    {
+                        return;
+                    }
+                    crate::connector::warmup_dns(&host).await;
+                });
+            },
             CoreResourceMsg::SetCookieForUrl(request, cookie, source, sender) => {
                 self.resource_manager.set_cookie_for_url(
                     &request,
@@ -510,6 +620,7 @@ impl ResourceChannelManager {
                     source,
                     http_state,
                 );
+                http_state.schedule_cookie_jar_persist();
                 if let Some(sender) = sender {
                     let _ = sender.send(());
                 }
@@ -523,6 +634,25 @@ impl ResourceChannelManager {
                         http_state,
                     );
                 }
+                http_state.schedule_cookie_jar_persist();
+            },
+            CoreResourceMsg::SetCookiesForUrlWithContext(
+                request,
+                cookies,
+                source,
+                cookie_context,
+            ) => {
+                let cookie_context = cookie_request_context_from_ipc(&cookie_context);
+                for cookie in cookies {
+                    self.resource_manager.set_cookie_for_url_with_context(
+                        &request,
+                        cookie.into_inner(),
+                        source,
+                        &cookie_context,
+                        http_state,
+                    );
+                }
+                http_state.schedule_cookie_jar_persist();
             },
             CoreResourceMsg::SetCookieForUrlAsync(cookie_store_id, url, cookie, source) => {
                 self.resource_manager.set_cookie_for_url(
@@ -531,12 +661,35 @@ impl ResourceChannelManager {
                     source,
                     http_state,
                 );
+                http_state.schedule_cookie_jar_persist();
                 self.send_cookie_response(cookie_store_id, CookieData::Set(Ok(())));
             },
             CoreResourceMsg::GetCookieStringForUrl(url, consumer, source) => {
                 let mut cookie_jar = http_state.cookie_jar.write();
                 cookie_jar.remove_expired_cookies_for_url(&url);
                 consumer.send_or_ignore(cookie_jar.cookies_for_url(&url, source));
+            },
+            CoreResourceMsg::GetVersionedCookieStringForUrl(url, consumer, source) => {
+                let mut cookie_jar = http_state.cookie_jar.write();
+                cookie_jar.remove_expired_cookies_for_url(&url);
+                let version = http_state.cookie_version.load();
+                let cookies = cookie_jar.cookies_for_url(&url, source);
+                drop(cookie_jar);
+                consumer.send_or_ignore((version, cookies));
+            },
+            CoreResourceMsg::GetVersionedCookieStringForUrlWithContext(
+                url,
+                consumer,
+                source,
+                cookie_context,
+            ) => {
+                let cookie_context = cookie_request_context_from_ipc(&cookie_context);
+                let mut cookie_jar = http_state.cookie_jar.write();
+                cookie_jar.remove_expired_cookies_for_url(&url);
+                let version = http_state.cookie_version.load();
+                let cookies = cookie_jar.cookies_for_url_with_context(&url, source, &cookie_context);
+                drop(cookie_jar);
+                consumer.send_or_ignore((version, cookies));
             },
             CoreResourceMsg::GetCookiesForUrl(url, consumer, source) => {
                 let mut cookie_jar = http_state.cookie_jar.write();
@@ -586,6 +739,7 @@ impl ResourceChannelManager {
                     source,
                     http_state,
                 );
+                http_state.schedule_cookie_jar_persist();
                 http_state
                     .embedder_proxy
                     .send(NetToEmbedderMsg::EmbedderCookieOperationResponse(
@@ -594,6 +748,8 @@ impl ResourceChannelManager {
             },
             CoreResourceMsg::EmbedderClearCookies(operation_id) => {
                 http_state.cookie_jar.write().clear_storage(None);
+                http_state.cookie_version.bump();
+                http_state.schedule_cookie_jar_persist();
                 http_state
                     .embedder_proxy
                     .send(NetToEmbedderMsg::EmbedderCookieOperationResponse(
@@ -602,6 +758,8 @@ impl ResourceChannelManager {
             },
             CoreResourceMsg::EmbedderClearSessionCookies(operation_id) => {
                 http_state.cookie_jar.write().clear_session_cookies();
+                http_state.cookie_version.bump();
+                http_state.schedule_cookie_jar_persist();
                 http_state
                     .embedder_proxy
                     .send(NetToEmbedderMsg::EmbedderCookieOperationResponse(
@@ -668,11 +826,10 @@ impl ResourceChannelManager {
                 if let Some(ref config_dir) = self.config_dir {
                     let auth_cache = http_state.auth_cache.read();
                     servo_base::write_json_to_file(&*auth_cache, config_dir, "auth_cache.json");
-                    let jar = http_state.cookie_jar.read();
-                    servo_base::write_json_to_file(&*jar, config_dir, "cookie_jar.json");
                     let hsts = http_state.hsts_list.read();
                     servo_base::write_json_to_file(&*hsts, config_dir, "hsts_list.json");
                 }
+                http_state.persist_cookie_jar_now();
                 self.resource_manager.exit();
 
                 let _ = sender.send(());
@@ -781,9 +938,29 @@ impl CoreResourceManager {
         source: CookieSource,
         http_state: &Arc<HttpState>,
     ) {
-        if let Some(cookie) = ServoCookie::new_wrapped(cookie, request, source) {
+        self.set_cookie_for_url_with_context(
+            request,
+            cookie,
+            source,
+            &CookieRequestContext::default(),
+            http_state,
+        );
+    }
+
+    fn set_cookie_for_url_with_context(
+        &mut self,
+        request: &ServoUrl,
+        cookie: Cookie<'static>,
+        source: CookieSource,
+        cookie_context: &CookieRequestContext,
+        http_state: &Arc<HttpState>,
+    ) {
+        if let Some(cookie) =
+            ServoCookie::new_wrapped_with_context(cookie, request, source, cookie_context)
+        {
             let mut cookie_jar = http_state.cookie_jar.write();
-            cookie_jar.push(cookie, request, source)
+            cookie_jar.push(cookie, request, source);
+            http_state.cookie_version.bump();
         }
     }
 
@@ -872,10 +1049,11 @@ impl CoreResourceManager {
                     let mut fetch_params = FetchParams::new(request, timing);
                     let mut request_body_stream_closer =
                         AutoRequestBodyStreamCloser::new(fetch_params.request.body.as_ref());
+                    let cors_flag = fetch_params.request.mode != RequestMode::Navigate;
                     let response = http_redirect_fetch(
                         &mut fetch_params,
                         response,
-                        true,
+                        cors_flag,
                         &mut sender,
                         &mut None,
                         &context,

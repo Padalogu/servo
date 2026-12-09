@@ -447,23 +447,170 @@ fn gradient_items_to_color_stops(
         .collect()
 }
 
+/// Maximum stops per WebRender gradient so `2 + gpu_gradient_stops_blocks(n)`
+/// never exceeds WebRender's `MAX_VERTEX_TEXTURE_WIDTH` (1024 f32 blocks):
+/// at `n = 720`, `2 + (1 + 720 + 156 + 145) = 1024`; at `n = 721`, `1025 > 1024`.
+const MAX_WEBRENDER_GRADIENT_STOPS: usize = 720;
+const WEBRENDER_MAX_GRADIENT_GPU_BLOCKS: usize = 1024;
+const GRADIENT_STOP_OFFSET_EPS: f32 = 1e-6;
+const GRADIENT_STOP_COLOR_EPS: f32 = 1e-5;
+
+/// Computes WebRender's f32 GPU buffer block count (`2 + gpu_gradient_stops_blocks(num_stops)`).
+fn webrender_gradient_gpu_blocks(num_stops: usize) -> usize {
+    let header_blocks = 1;
+    let color_blocks = num_stops;
+    let mut num_blocks_for_level = 1;
+    let mut offset_blocks = 1;
+    while offset_blocks * 4 < num_stops {
+        num_blocks_for_level *= 5;
+        offset_blocks += num_blocks_for_level;
+    }
+    let num_blocks_for_last_level = num_blocks_for_level.min(num_stops / 5 + 1);
+    offset_blocks -= num_blocks_for_level;
+    offset_blocks += num_blocks_for_last_level;
+    2 + header_blocks + color_blocks + offset_blocks
+}
+
+fn gradient_colors_close(a: wr::ColorF, b: wr::ColorF) -> bool {
+    (a.r - b.r).abs() <= GRADIENT_STOP_COLOR_EPS &&
+        (a.g - b.g).abs() <= GRADIENT_STOP_COLOR_EPS &&
+        (a.b - b.b).abs() <= GRADIENT_STOP_COLOR_EPS &&
+        (a.a - b.a).abs() <= GRADIENT_STOP_COLOR_EPS
+}
+
+/// Caps gradient stops to `MAX_WEBRENDER_GRADIENT_STOPS` while preserving the first/last
+/// stops and hard-stop discontinuities via uniform resampling inside continuous runs.
+fn cap_webrender_gradient_stops(stops: Vec<wr::GradientStop>) -> Vec<wr::GradientStop> {
+    cap_webrender_gradient_stops_with_limit(stops, MAX_WEBRENDER_GRADIENT_STOPS)
+}
+
+fn cap_webrender_gradient_stops_with_limit(
+    stops: Vec<wr::GradientStop>,
+    max_stops: usize,
+) -> Vec<wr::GradientStop> {
+    if stops.len() <= max_stops || max_stops < 2 {
+        return stops;
+    }
+
+    // Drop exact/near-identical redundant stops emitted at segment boundaries while keeping
+    // any hard-stop transitions where color changes at the same offset.
+    let mut compact: Vec<wr::GradientStop> = Vec::with_capacity(stops.len());
+    for stop in stops {
+        if let Some(prev) = compact.last() {
+            if (stop.offset - prev.offset).abs() <= GRADIENT_STOP_OFFSET_EPS &&
+                gradient_colors_close(stop.color, prev.color)
+            {
+                continue;
+            }
+        }
+        compact.push(stop);
+    }
+
+    if compact.len() <= max_stops {
+        debug_assert!(webrender_gradient_gpu_blocks(compact.len()) <= WEBRENDER_MAX_GRADIENT_GPU_BLOCKS);
+        return compact;
+    }
+
+    // Partition into continuous runs split at hard-stop discontinuities.
+    let mut runs: Vec<&[wr::GradientStop]> = Vec::new();
+    let mut run_start = 0;
+    for i in 1..compact.len() {
+        if (compact[i].offset - compact[i - 1].offset).abs() <= GRADIENT_STOP_OFFSET_EPS {
+            runs.push(&compact[run_start..i]);
+            run_start = i;
+        }
+    }
+    runs.push(&compact[run_start..]);
+
+    let total_anchors: usize = runs.iter().map(|run| run.len().min(2)).sum();
+    if total_anchors > max_stops {
+        let mut anchors = Vec::with_capacity(total_anchors);
+        for run in &runs {
+            anchors.push(run[0]);
+            if run.len() >= 2 {
+                anchors.push(run[run.len() - 1]);
+            }
+        }
+        let interior_budget = max_stops - 2;
+        let interior_count = anchors.len() - 2;
+        let mut result = Vec::with_capacity(max_stops);
+        result.push(anchors[0]);
+        for j in 0..interior_budget {
+            let idx = 1 + (j * interior_count + interior_count / 2) / interior_budget;
+            result.push(anchors[idx]);
+        }
+        result.push(anchors[anchors.len() - 1]);
+        debug_assert!(webrender_gradient_gpu_blocks(result.len()) <= WEBRENDER_MAX_GRADIENT_GPU_BLOCKS);
+        return result;
+    }
+
+    let remaining_budget = max_stops - total_anchors;
+    let total_interior: usize = runs.iter().map(|run| run.len().saturating_sub(2)).sum();
+    let mut quotas = vec![0usize; runs.len()];
+    if remaining_budget > 0 && total_interior > 0 {
+        let mut assigned = 0usize;
+        for (i, run) in runs.iter().enumerate() {
+            let cap = run.len().saturating_sub(2);
+            quotas[i] = (remaining_budget * cap) / total_interior;
+            assigned += quotas[i];
+        }
+        let mut leftover = remaining_budget.saturating_sub(assigned);
+        if leftover > 0 {
+            let mut order: Vec<(usize, usize)> = runs
+                .iter()
+                .enumerate()
+                .filter_map(|(i, run)| {
+                    let cap = run.len().saturating_sub(2);
+                    (quotas[i] < cap).then_some((i, (remaining_budget * cap) % total_interior))
+                })
+                .collect();
+            order.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+            for (i, _) in order {
+                if leftover == 0 {
+                    break;
+                }
+                quotas[i] += 1;
+                leftover -= 1;
+            }
+        }
+    }
+
+    let mut result = Vec::with_capacity(max_stops.min(compact.len()));
+    for (i, run) in runs.iter().enumerate() {
+        result.push(run[0]);
+        let interior_count = run.len().saturating_sub(2);
+        let k = quotas[i];
+        for j in 0..k {
+            let idx = 1 + (j * interior_count + interior_count / 2) / k;
+            result.push(run[idx]);
+        }
+        if run.len() >= 2 {
+            result.push(run[run.len() - 1]);
+        }
+    }
+
+    debug_assert!(webrender_gradient_gpu_blocks(result.len()) <= WEBRENDER_MAX_GRADIENT_GPU_BLOCKS);
+    result
+}
+
 fn create_webrender_stops(
     stops: &mut [ColorStop<AbsoluteColor, f32>],
     interpolation_method: &ColorInterpolationMethod,
     extend_mode: ExtendMode,
 ) -> Vec<wr::GradientStop> {
     let stops = fixup_stops(stops);
-    if interpolation_method.space != ColorSpace::Srgb {
-        return interpolate_gradient_stop_colors(&stops, interpolation_method, extend_mode);
-    }
-
-    stops
-        .iter()
-        .map(|stop| wr::GradientStop {
-            color: super::rgba(stop.color),
-            offset: stop.position,
-        })
-        .collect()
+    let webrender_stops = if interpolation_method.space != ColorSpace::Srgb {
+        interpolate_gradient_stop_colors(&stops, interpolation_method, extend_mode)
+    } else {
+        stops
+            .iter()
+            .map(|stop| wr::GradientStop {
+                color: super::rgba(stop.color),
+                offset: stop.position,
+            })
+            .collect()
+    };
+    cap_webrender_gradient_stops(webrender_stops)
 }
 
 #[derive(Clone, Copy)]
@@ -542,6 +689,10 @@ fn interpolate_gradient_stop_colors(
     interpolation_method: &ColorInterpolationMethod,
     extend_mode: wr::ExtendMode,
 ) -> Vec<wr::GradientStop> {
+    if stops.is_empty() {
+        return Vec::new();
+    }
+
     // This could be made tunable, but at 1.0/128 the error is largely
     // irrelevant, as WebRender re-encodes it to 128 pairs of stops.
     //
@@ -557,9 +708,12 @@ fn interpolate_gradient_stop_colors(
     // For the specific case of longer hue interpolation on a CSS non-repeating
     // gradient, we have to pretend there is another stop at position=1.0 that
     // duplicates the last stop, this is probably only used for things like a
-    // color wheel.  No such problem for SVG as it doesn't have that complexity.
+    // color wheel. No such problem for SVG as it doesn't have that complexity.
     let extend = extend_mode == wr::ExtendMode::Clamp &&
         interpolation_method.hue == HueInterpolationMethod::Longer;
+    let extend_ends = extend || stops.len() == 1;
+    let extend_start = extend_ends && stops[0].position > 0.0;
+    let extend_end = extend_ends && stops[stops.len() - 1].position < 1.0;
 
     // We always emit at least two stops (start and end) for each input stop,
     // which avoids ambiguity with incomplete oklch/lch/hsv/hsb color stops for
@@ -567,72 +721,44 @@ fn interpolate_gradient_stop_colors(
     // own because it actually depends on the previous stop.
     let mut output = Vec::with_capacity(stops.len() * 2 + FULL_RANGE_EXTRA_STOPS);
 
-    // This loop intentionally iterates extra stops at the beginning and end
-    // if extending was requested, or in the degenerate case where only one
-    // color stop was specified.
-    let extend = extend || stops.len() == 1;
-    let mut iter_stops = stops.len() - 1;
-    if extend {
-        iter_stops += 2;
-    }
-
-    for index in 0..iter_stops {
-        let this_index = if extend {
-            index.saturating_sub(1)
+    let mut emit_segment = |start: &UsedColorStop,
+                            end: &UsedColorStop,
+                            start_position: f32,
+                            end_position: f32,
+                            forced_extra_stops: Option<u32>| {
+        let end_position = if start_position.is_finite() && end_position.is_finite() {
+            end_position.max(start_position)
         } else {
-            index
+            start_position
         };
-
-        let next_index = if extend && (index == iter_stops - 1 || index == 0) {
-            this_index
-        } else {
-            this_index + 1
+        let extra_stops = match forced_extra_stops {
+            Some(count) => count.max(1),
+            None => {
+                let raw_delta = end_position - start_position;
+                let delta = if raw_delta.is_finite() {
+                    raw_delta.clamp(0.0, 1.0)
+                } else {
+                    0.0
+                };
+                ((delta * FULL_RANGE_EXTRA_STOPS as f32).floor() as u32)
+                    .clamp(1, FULL_RANGE_EXTRA_STOPS as u32)
+            },
         };
-
-        let start = &stops[this_index];
-        let end = &stops[next_index];
-        let mut start_position = start.position;
-        let mut end_position = end.position;
-
-        // For CSS non-repeating gradients with longer hue specified, we have to
-        // pretend there is a stop beyond the last stop, and one before the first.
-        // This is never the case on SVG gradients as they only use shorter hue.
-        //
-        // See https://bugzilla.mozilla.org/show_bug.cgi?id=1885716 for more info.
-        let mut extra_stops = 0;
-        if extend {
-            // If we're extending, we just need a single new stop, which will
-            // duplicate the end being extended; do not create interpolated stops
-            // within the extension area!
-            if index == 0 {
-                start_position = start_position.min(0.0);
-                extra_stops = 1;
-            }
-            if index == iter_stops - 1 {
-                end_position = end_position.max(1.0);
-                extra_stops = 1;
-            }
-        }
-
-        if extra_stops == 0 {
-            // Within the actual gradient range, figure out how many extra stops
-            // to use for this section of the gradient.
-            extra_stops = (end_position * FULL_RANGE_EXTRA_STOPS as f32).floor() as u32;
-            extra_stops = extra_stops.clamp(1, FULL_RANGE_EXTRA_STOPS as u32);
-        }
 
         let step = 1.0 / (extra_stops as f32);
         for extra_stop in 0..=extra_stops {
-            let progress = (extra_stop as f32) * step;
+            let progress = if extra_stop == extra_stops {
+                1.0
+            } else {
+                (extra_stop as f32) * step
+            };
             let position = start_position + progress * (end_position - start_position);
 
-            let start_color = start.color;
-            let end_color = end.color;
             let color = mix_many(
                 *interpolation_method,
                 [
-                    ColorMixItem::new(start_color, 1.0 - progress),
-                    ColorMixItem::new(end_color, progress),
+                    ColorMixItem::new(start.color, 1.0 - progress),
+                    ColorMixItem::new(end.color, progress),
                 ],
                 ColorMixFlags::empty(),
             );
@@ -642,7 +768,226 @@ fn interpolate_gradient_stop_colors(
                 offset: position,
             });
         }
+    };
+
+    if extend_start {
+        let first = &stops[0];
+        emit_segment(first, first, 0.0, first.position, Some(1));
+    }
+
+    for pair in stops.windows(2) {
+        let start = &pair[0];
+        let end = &pair[1];
+        emit_segment(start, end, start.position, end.position, None);
+    }
+
+    if extend_end {
+        let last = &stops[stops.len() - 1];
+        emit_segment(last, last, last.position, 1.0, Some(1));
     }
 
     output
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_webrender_gradient_gpu_blocks_bound() {
+        for n in 0..=MAX_WEBRENDER_GRADIENT_STOPS {
+            assert!(
+                webrender_gradient_gpu_blocks(n) <= WEBRENDER_MAX_GRADIENT_GPU_BLOCKS,
+                "stop count {n} exceeded 1024 blocks: {}",
+                webrender_gradient_gpu_blocks(n),
+            );
+        }
+        assert_eq!(
+            webrender_gradient_gpu_blocks(MAX_WEBRENDER_GRADIENT_STOPS),
+            WEBRENDER_MAX_GRADIENT_GPU_BLOCKS,
+        );
+        assert!(
+            webrender_gradient_gpu_blocks(MAX_WEBRENDER_GRADIENT_STOPS + 1) >
+                WEBRENDER_MAX_GRADIENT_GPU_BLOCKS,
+        );
+    }
+
+    #[test]
+    fn test_interpolate_oklab_uses_segment_delta() {
+        let c1 = AbsoluteColor::srgb_legacy(255, 0, 0, 1.0);
+        let c2 = AbsoluteColor::srgb_legacy(0, 0, 255, 1.0);
+        let method = ColorInterpolationMethod::oklab();
+
+        // A short segment near the end (`0.95..1.0`, delta = 0.05) should generate
+        // `floor(0.05 * 128) = 6` extra steps (7 stops), not `floor(1.0 * 128) = 128`.
+        let short_stops = [
+            UsedColorStop {
+                color: c1,
+                position: 0.95,
+            },
+            UsedColorStop {
+                color: c2,
+                position: 1.0,
+            },
+        ];
+        let short_out = interpolate_gradient_stop_colors(&short_stops, &method, ExtendMode::Clamp);
+        assert_eq!(short_out.len(), 7);
+        assert!((short_out.first().unwrap().offset - 0.95).abs() < 1e-6);
+        assert!((short_out.last().unwrap().offset - 1.0).abs() < 1e-6);
+
+        // Hard stop / degenerate (`0.5..0.5`) should preserve exact 2-stop transition.
+        let hard_stops = [
+            UsedColorStop {
+                color: c1,
+                position: 0.5,
+            },
+            UsedColorStop {
+                color: c2,
+                position: 0.5,
+            },
+        ];
+        let hard_out = interpolate_gradient_stop_colors(&hard_stops, &method, ExtendMode::Clamp);
+        assert_eq!(hard_out.len(), 2);
+        assert!((hard_out[0].offset - 0.5).abs() < 1e-6);
+        assert!((hard_out[1].offset - 0.5).abs() < 1e-6);
+        assert!(hard_out[0].color.r > 0.9 && hard_out[1].color.b > 0.9);
+    }
+
+    #[test]
+    fn test_longer_hue_boundary_handling() {
+        let method = ColorInterpolationMethod {
+            space: ColorSpace::Oklch,
+            hue: HueInterpolationMethod::Longer,
+        };
+        let c1 = AbsoluteColor::srgb_legacy(255, 0, 0, 1.0);
+        let c2 = AbsoluteColor::srgb_legacy(0, 255, 0, 1.0);
+
+        // Already covering `0.0..=1.0`: should not emit redundant extension segments.
+        let full = interpolate_gradient_stop_colors(
+            &[
+                UsedColorStop {
+                    color: c1,
+                    position: 0.0,
+                },
+                UsedColorStop {
+                    color: c2,
+                    position: 1.0,
+                },
+            ],
+            &method,
+            ExtendMode::Clamp,
+        );
+        assert_eq!(full.len(), 129);
+        assert!((full.first().unwrap().offset - 0.0).abs() < 1e-6);
+        assert!((full.last().unwrap().offset - 1.0).abs() < 1e-6);
+
+        // Inset range `0.25..0.75`: should extend flat ends to `0.0` and `1.0`.
+        let inset = interpolate_gradient_stop_colors(
+            &[
+                UsedColorStop {
+                    color: c1,
+                    position: 0.25,
+                },
+                UsedColorStop {
+                    color: c2,
+                    position: 0.75,
+                },
+            ],
+            &method,
+            ExtendMode::Clamp,
+        );
+        assert!((inset.first().unwrap().offset - 0.0).abs() < 1e-6);
+        assert!((inset.last().unwrap().offset - 1.0).abs() < 1e-6);
+        assert!(inset.len() < 80);
+    }
+
+    #[test]
+    fn test_cap_preserves_endpoints_and_hard_stops() {
+        let mut stops = Vec::new();
+        for i in 0..500 {
+            let t = (i as f32 / 499.0) * 0.4;
+            stops.push(wr::GradientStop {
+                color: wr::ColorF::new(t, 0.2, 0.3, 1.0),
+                offset: t,
+            });
+        }
+        // Hard stop discontinuity at 0.4: green-ish jump to blue-ish.
+        stops.push(wr::GradientStop {
+            color: wr::ColorF::new(0.0, 1.0, 0.0, 1.0),
+            offset: 0.4,
+        });
+        for i in 1..500 {
+            let t = 0.4 + (i as f32 / 499.0) * 0.6;
+            stops.push(wr::GradientStop {
+                color: wr::ColorF::new(0.0, 0.5, t, 1.0),
+                offset: t,
+            });
+        }
+
+        let capped = cap_webrender_gradient_stops(stops);
+        assert!(capped.len() <= MAX_WEBRENDER_GRADIENT_STOPS);
+        assert!(webrender_gradient_gpu_blocks(capped.len()) <= WEBRENDER_MAX_GRADIENT_GPU_BLOCKS);
+        assert!((capped.first().unwrap().offset - 0.0).abs() < 1e-6);
+        assert!((capped.last().unwrap().offset - 1.0).abs() < 1e-6);
+        assert!(gradient_colors_close(
+            capped.last().unwrap().color,
+            wr::ColorF::new(0.0, 0.5, 1.0, 1.0),
+        ));
+
+        let hard_idx = capped
+            .windows(2)
+            .position(|w| (w[0].offset - w[1].offset).abs() <= GRADIENT_STOP_OFFSET_EPS)
+            .expect("hard stop discontinuity must be preserved");
+        assert!((capped[hard_idx].offset - 0.4).abs() < 1e-6);
+        assert!(gradient_colors_close(
+            capped[hard_idx].color,
+            wr::ColorF::new(0.4, 0.2, 0.3, 1.0),
+        ));
+        assert!(gradient_colors_close(
+            capped[hard_idx + 1].color,
+            wr::ColorF::new(0.0, 1.0, 0.0, 1.0),
+        ));
+
+        // Pathological case: > 1000 hard-stop pairs still obeys WebRender's 1024-block limit.
+        let mut hard_many = Vec::new();
+        for i in 0..800 {
+            let offset = i as f32 / 800.0;
+            hard_many.push(wr::GradientStop {
+                color: wr::ColorF::new(1.0, 0.0, 0.0, 1.0),
+                offset,
+            });
+            hard_many.push(wr::GradientStop {
+                color: wr::ColorF::new(0.0, 0.0, 1.0, 1.0),
+                offset,
+            });
+        }
+        let capped_many = cap_webrender_gradient_stops(hard_many);
+        assert!(capped_many.len() <= MAX_WEBRENDER_GRADIENT_STOPS);
+        assert!(
+            webrender_gradient_gpu_blocks(capped_many.len()) <= WEBRENDER_MAX_GRADIENT_GPU_BLOCKS,
+        );
+    }
+
+    #[test]
+    fn test_create_webrender_stops_multistop_oklab_within_gpu_limit() {
+        let method = ColorInterpolationMethod::oklab();
+        let mut input: Vec<ColorStop<AbsoluteColor, f32>> = (0..100)
+            .map(|i| {
+                let t = i as f32 / 99.0;
+                ColorStop {
+                    color: AbsoluteColor::srgb_legacy((t * 255.0) as u8, 128, 255 - (t * 255.0) as u8, 1.0),
+                    position: Some(t),
+                }
+            })
+            .collect();
+
+        let result = create_webrender_stops(&mut input, &method, ExtendMode::Clamp);
+        assert!(result.len() <= MAX_WEBRENDER_GRADIENT_STOPS);
+        assert!(webrender_gradient_gpu_blocks(result.len()) <= WEBRENDER_MAX_GRADIENT_GPU_BLOCKS);
+        assert!((result.first().unwrap().offset - 0.0).abs() < 1e-6);
+        assert!((result.last().unwrap().offset - 1.0).abs() < 1e-6);
+        for pair in result.windows(2) {
+            assert!(pair[0].offset <= pair[1].offset + 1e-6);
+        }
+    }
 }

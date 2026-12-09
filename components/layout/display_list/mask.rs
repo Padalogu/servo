@@ -12,8 +12,10 @@ use net_traits::image_cache::MaskImageMode;
 use style::computed_values::background_clip::single_value::T as Clip;
 use style::computed_values::background_origin::single_value::T as Origin;
 use style::values::computed::background::BackgroundSize as Size;
+use style::values::computed::basic_shape::{BasicShape, ClipPath};
 use style::values::computed::image::Gradient;
-use style::values::computed::{LengthPercentage, MaskComposite, MaskMode};
+use style::values::computed::{Length, LengthPercentage, MaskComposite, MaskMode};
+use style::values::generics::basic_shape::{FillRule, ShapeBox, ShapeGeometryBox};
 use webrender_api::units::{DeviceIntSize, LayoutPoint, LayoutRect, LayoutSize};
 use webrender_api::{self as wr, ClipChainId, ExtendMode, SpatialId};
 
@@ -396,6 +398,232 @@ pub(super) fn build_mask_clip_chain(
     Some(builder.wr().define_clip_chain(parent_clip_chain_id, clip_ids))
 }
 
+const MAX_POLYGON_CLIP_MASK_DIM: f32 = 2048.0;
+
+fn hash_polygon_clip_mask(
+    fill_rule: FillRule,
+    raster_size: DeviceIntSize,
+    mask_size: LayoutSize,
+    points: &[(f32, f32)],
+) -> u64 {
+    let mut hasher = DefaultHasher::new();
+    b"clip-path-polygon".hash(&mut hasher);
+    match fill_rule {
+        FillRule::Nonzero => 0u8.hash(&mut hasher),
+        FillRule::Evenodd => 1u8.hash(&mut hasher),
+    }
+    raster_size.width.hash(&mut hasher);
+    raster_size.height.hash(&mut hasher);
+    hash_f32(mask_size.width, &mut hasher);
+    hash_f32(mask_size.height, &mut hasher);
+    points.len().hash(&mut hasher);
+    for &(x, y) in points {
+        hash_f32(x, &mut hasher);
+        hash_f32(y, &mut hasher);
+    }
+    hasher.finish()
+}
+
+fn add_polygon_scanline_span(x_start: f32, x_end: f32, row_cov: &mut [f32]) {
+    let width = row_cov.len() as f32;
+    let x0 = x_start.clamp(0.0, width);
+    let x1 = x_end.clamp(0.0, width);
+    if x1 <= x0 {
+        return;
+    }
+    let last_col = row_cov.len().saturating_sub(1);
+    let start_ix = (x0.floor() as usize).min(last_col);
+    let end_ix = ((x1.ceil() as usize).saturating_sub(1)).min(last_col);
+    for (ix, cell) in row_cov[start_ix..=end_ix].iter_mut().enumerate() {
+        let col = (start_ix + ix) as f32;
+        let cov = (x1.min(col + 1.0) - x0.max(col)).max(0.0);
+        *cell += 0.25 * cov;
+    }
+}
+
+fn rasterize_polygon_clip_r8(
+    points: &[(f32, f32)],
+    fill_rule: FillRule,
+    raster_size: DeviceIntSize,
+    sx: f32,
+    sy: f32,
+) -> Vec<u8> {
+    let w = raster_size.width.max(1) as usize;
+    let h = raster_size.height.max(1) as usize;
+    let mut bytes = vec![0u8; w * h];
+    if points.len() < 3 {
+        return bytes;
+    }
+
+    let scaled: Vec<(f32, f32)> = points.iter().map(|&(x, y)| (x * sx, y * sy)).collect();
+    let mut row_cov = vec![0.0f32; w];
+    let mut crossings: Vec<(f32, i32)> = Vec::with_capacity(scaled.len());
+
+    for iy in 0..h {
+        row_cov.fill(0.0);
+        for sub in 0..4 {
+            let y = iy as f32 + (sub as f32 + 0.5) * 0.25;
+            crossings.clear();
+            for i in 0..scaled.len() {
+                let (x0, y0) = scaled[i];
+                let (x1, y1) = scaled[(i + 1) % scaled.len()];
+                if y0 <= y && y1 > y {
+                    let t = (y - y0) / (y1 - y0);
+                    crossings.push((x0 + t * (x1 - x0), 1));
+                } else if y1 <= y && y0 > y {
+                    let t = (y - y1) / (y0 - y1);
+                    crossings.push((x1 + t * (x0 - x1), -1));
+                }
+            }
+            if crossings.len() < 2 {
+                continue;
+            }
+            crossings.sort_by(|a, b| a.0.total_cmp(&b.0));
+            match fill_rule {
+                FillRule::Evenodd => {
+                    for pair in crossings.chunks_exact(2) {
+                        add_polygon_scanline_span(pair[0].0, pair[1].0, &mut row_cov);
+                    }
+                },
+                FillRule::Nonzero => {
+                    let mut winding = 0i32;
+                    let mut span_start = 0.0f32;
+                    for &(x, dir) in &crossings {
+                        let was_inside = winding != 0;
+                        winding += dir;
+                        let is_inside = winding != 0;
+                        if !was_inside && is_inside {
+                            span_start = x;
+                        } else if was_inside && !is_inside {
+                            add_polygon_scanline_span(span_start, x, &mut row_cov);
+                        }
+                    }
+                },
+            }
+        }
+        let row_out = &mut bytes[iy * w..(iy + 1) * w];
+        for (dst, &cov) in row_out.iter_mut().zip(row_cov.iter()) {
+            *dst = (cov.clamp(0.0, 1.0) * 255.0).round() as u8;
+        }
+    }
+
+    bytes
+}
+
+pub(super) fn build_polygon_clip_chain(
+    builder: &mut DisplayListBuilder,
+    stacking_context: &StackingContext,
+    fragment: &Arc<BoxFragment>,
+    spatial_id: SpatialId,
+    parent_clip_chain_id: Option<ClipChainId>,
+) -> Option<ClipChainId> {
+    let fragment_with_style = fragment.with_style();
+    let style = fragment_with_style.style();
+    let ClipPath::Shape(shape, geometry_box) = &style.get_svg().clip_path else {
+        return None;
+    };
+    let BasicShape::Polygon(polygon) = &**shape else {
+        return None;
+    };
+
+    let shape_box = match geometry_box {
+        ShapeGeometryBox::ShapeBox(shape_box) => *shape_box,
+        ShapeGeometryBox::ElementDependent |
+        ShapeGeometryBox::FillBox |
+        ShapeGeometryBox::StrokeBox |
+        ShapeGeometryBox::ViewBox => ShapeBox::BorderBox,
+    };
+    let fragment_builder =
+        BuilderForBoxFragment::new(&fragment_with_style, stacking_context.containing_block_origin);
+    let reference_rect = match shape_box {
+        ShapeBox::BorderBox => fragment_builder.border_rect,
+        ShapeBox::ContentBox => *fragment_builder.content_rect(),
+        ShapeBox::PaddingBox => *fragment_builder.padding_rect(),
+        ShapeBox::MarginBox => *fragment_builder.margin_rect(),
+    };
+
+    if reference_rect.is_empty() || polygon.coordinates.len() < 3 {
+        let empty_clip = builder.wr().define_clip_rect(spatial_id, LayoutRect::zero());
+        return Some(builder.wr().define_clip_chain(parent_clip_chain_id, [empty_clip]));
+    }
+
+    let ref_w = Length::new(reference_rect.width());
+    let ref_h = Length::new(reference_rect.height());
+    let mut points = Vec::with_capacity(polygon.coordinates.len());
+    let mut min_x = f32::INFINITY;
+    let mut min_y = f32::INFINITY;
+    let mut max_x = f32::NEG_INFINITY;
+    let mut max_y = f32::NEG_INFINITY;
+    for coord in polygon.coordinates.iter() {
+        let px = coord.0.resolve(ref_w).px();
+        let py = coord.1.resolve(ref_h).px();
+        if !px.is_finite() || !py.is_finite() {
+            return None;
+        }
+        min_x = min_x.min(px);
+        min_y = min_y.min(py);
+        max_x = max_x.max(px);
+        max_y = max_y.max(py);
+        points.push((px, py));
+    }
+
+    if max_x <= min_x || max_y <= min_y {
+        let empty_clip = builder.wr().define_clip_rect(spatial_id, LayoutRect::zero());
+        return Some(builder.wr().define_clip_chain(parent_clip_chain_id, [empty_clip]));
+    }
+
+    let bx = min_x.floor();
+    let by = min_y.floor();
+    let mask_w = (max_x.ceil() - bx).max(1.0);
+    let mask_h = (max_y.ceil() - by).max(1.0);
+    for point in &mut points {
+        point.0 -= bx;
+        point.1 -= by;
+    }
+
+    let mask_size = LayoutSize::new(mask_w, mask_h);
+    let mask_rect = LayoutRect::from_origin_and_size(
+        reference_rect.min + Vector2D::new(bx, by),
+        mask_size,
+    );
+
+    let scale = builder.device_pixel_ratio.get().max(1.0);
+    let raw_w = (mask_w * scale).max(1.0);
+    let raw_h = (mask_h * scale).max(1.0);
+    let downscale = (MAX_POLYGON_CLIP_MASK_DIM / raw_w.max(raw_h)).min(1.0);
+    let raster_w = (raw_w * downscale)
+        .round()
+        .clamp(1.0, MAX_POLYGON_CLIP_MASK_DIM) as i32;
+    let raster_h = (raw_h * downscale)
+        .round()
+        .clamp(1.0, MAX_POLYGON_CLIP_MASK_DIM) as i32;
+    let raster_size = DeviceIntSize::new(raster_w, raster_h);
+
+    let cache_key = hash_polygon_clip_mask(polygon.fill, raster_size, mask_size, &points);
+    let mask_key = builder
+        .image_resolver
+        .get_r8_mask_image_key(cache_key)
+        .or_else(|| {
+            let sx = raster_w as f32 / mask_w;
+            let sy = raster_h as f32 / mask_h;
+            let bytes = rasterize_polygon_clip_r8(&points, polygon.fill, raster_size, sx, sy);
+            builder
+                .image_resolver
+                .get_or_create_r8_mask_image_key(cache_key, raster_size, &bytes)
+        })?;
+
+    let clip_id = builder.wr().define_clip_image_mask(
+        spatial_id,
+        wr::ImageMask {
+            image: mask_key,
+            rect: mask_rect,
+        },
+        &[],
+        wr::FillRule::Nonzero,
+    );
+    Some(builder.wr().define_clip_chain(parent_clip_chain_id, [clip_id]))
+}
+
 #[cfg(test)]
 mod tests {
     use euclid::Point2D;
@@ -612,5 +840,41 @@ mod tests {
             hash_linear_gradient_mask(&params_d, MaskImageMode::Luminance, size_d, tile_d);
         assert_eq!(key_alpha, key_alpha_again);
         assert_ne!(key_alpha, key_lum);
+    }
+
+    #[test]
+    fn polygon_clip_r8_rasterizes_pentagon_and_evenodd_hole() {
+        let pentagon = vec![
+            (55.0, 0.0),
+            (110.0, 41.8),
+            (90.2, 110.0),
+            (19.8, 110.0),
+            (0.0, 41.8),
+        ];
+        let size = DeviceIntSize::new(110, 110);
+        let bytes = rasterize_polygon_clip_r8(&pentagon, FillRule::Nonzero, size, 1.0, 1.0);
+        assert_eq!(bytes[55 * 110 + 55], 255);
+        assert_eq!(bytes[2 * 110 + 2], 0);
+        assert_eq!(bytes[2 * 110 + 107], 0);
+
+        // Self-intersecting bow-tie / nested square test for Evenodd vs Nonzero.
+        let nested = vec![
+            (0.0, 0.0),
+            (20.0, 0.0),
+            (20.0, 20.0),
+            (0.0, 20.0),
+            (0.0, 5.0),
+            (5.0, 5.0),
+            (5.0, 15.0),
+            (15.0, 15.0),
+            (15.0, 5.0),
+            (0.0, 5.0),
+        ];
+        let sq_size = DeviceIntSize::new(20, 20);
+        let nonzero = rasterize_polygon_clip_r8(&nested, FillRule::Nonzero, sq_size, 1.0, 1.0);
+        let evenodd = rasterize_polygon_clip_r8(&nested, FillRule::Evenodd, sq_size, 1.0, 1.0);
+        assert_eq!(nonzero[10 * 20 + 10], 255);
+        assert_eq!(evenodd[10 * 20 + 10], 0);
+        assert_eq!(evenodd[2 * 20 + 10], 255);
     }
 }

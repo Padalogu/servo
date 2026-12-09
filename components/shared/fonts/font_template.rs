@@ -14,6 +14,7 @@ use style::computed_values::font_style::T as FontStyle;
 use style::computed_values::font_width::T as FontWidth;
 use style::font_face::{ComputedFontStyleRange, ComputedFontWeightRange, ComputedFontWidthRange};
 use style::values::computed::font::FontWeight;
+use webrender_api::FontVariation;
 
 use crate::{CSSFontFaceDescriptors, FontDescriptor, FontFaceRuleInfo, FontIdentifier};
 
@@ -34,6 +35,49 @@ impl Deref for FontTemplateRef {
     }
 }
 
+#[derive(Clone, Copy, Debug, Deserialize, Eq, Hash, MallocSizeOf, PartialEq, Serialize)]
+pub struct NormalizedFloatBits(u32);
+
+impl NormalizedFloatBits {
+    pub fn from_f32(value: f32) -> Self {
+        let normalized = if value == 0.0 { 0.0 } else { value };
+        Self(normalized.to_bits())
+    }
+
+    pub fn to_f32(self) -> f32 {
+        f32::from_bits(self.0)
+    }
+}
+
+#[derive(Clone, Debug, Default, Deserialize, Hash, MallocSizeOf, PartialEq, Serialize)]
+pub struct FontFaceTemplateExtras {
+    pub ascent_override: Option<NormalizedFloatBits>,
+    pub descent_override: Option<NormalizedFloatBits>,
+    pub line_gap_override: Option<NormalizedFloatBits>,
+    pub size_adjust: Option<NormalizedFloatBits>,
+    pub clamped_weight: Option<ComputedFontWeightRange>,
+    pub clamped_width: Option<ComputedFontWidthRange>,
+    pub clamped_style: Option<ComputedFontStyleRange>,
+    pub variation_settings: Vec<FontVariation>,
+    pub feature_settings: Vec<(u32, u32)>,
+}
+
+impl Eq for FontFaceTemplateExtras {}
+
+impl FontFaceTemplateExtras {
+    fn is_empty(&self) -> bool {
+        self.ascent_override.is_none() &&
+            self.descent_override.is_none() &&
+            self.line_gap_override.is_none() &&
+            self.size_adjust.is_none() &&
+            self.clamped_weight.is_none() &&
+            self.clamped_width.is_none() &&
+            self.clamped_style.is_none() &&
+            self.variation_settings.is_empty() &&
+            self.feature_settings.is_empty()
+    }
+}
+
 /// Describes how to select a font from a given family. This is very basic at the moment and needs
 /// to be expanded or refactored when we support more of the font styling parameters.
 ///
@@ -44,7 +88,10 @@ pub struct FontTemplateDescriptor {
     pub width: ComputedFontWidthRange,
     pub style: ComputedFontStyleRange,
     pub unicode_range: Option<Vec<RangeInclusive<u32>>>,
+    pub extras: Option<Box<FontFaceTemplateExtras>>,
 }
+
+impl Eq for FontTemplateDescriptor {}
 
 impl Default for FontTemplateDescriptor {
     fn default() -> Self {
@@ -60,7 +107,40 @@ impl FontTemplateDescriptor {
             width: ComputedFontWidthRange(width, width),
             style: ComputedFontStyleRange(style, style),
             unicode_range: None,
+            extras: None,
         }
+    }
+
+    pub fn size_adjust(&self) -> Option<f32> {
+        self.extras
+            .as_ref()
+            .and_then(|extras| extras.size_adjust)
+            .map(NormalizedFloatBits::to_f32)
+    }
+
+    pub fn ascent_override(&self) -> Option<f32> {
+        self.extras
+            .as_ref()
+            .and_then(|extras| extras.ascent_override)
+            .map(NormalizedFloatBits::to_f32)
+    }
+
+    pub fn descent_override(&self) -> Option<f32> {
+        self.extras
+            .as_ref()
+            .and_then(|extras| extras.descent_override)
+            .map(NormalizedFloatBits::to_f32)
+    }
+
+    pub fn line_gap_override(&self) -> Option<f32> {
+        self.extras
+            .as_ref()
+            .and_then(|extras| extras.line_gap_override)
+            .map(NormalizedFloatBits::to_f32)
+    }
+
+    pub fn descriptor_distance_public(&self, target: &FontDescriptor) -> f32 {
+        self.distance_from(target)
     }
 
     pub fn is_variation_font(&self) -> bool {
@@ -129,6 +209,30 @@ impl FontTemplateDescriptor {
         if let Some(ref unicode_range) = css_font_template_descriptors.unicode_range {
             self.unicode_range = Some(unicode_range.clone());
         }
+        let extras = FontFaceTemplateExtras {
+            ascent_override: css_font_template_descriptors
+                .ascent_override
+                .map(NormalizedFloatBits::from_f32),
+            descent_override: css_font_template_descriptors
+                .descent_override
+                .map(NormalizedFloatBits::from_f32),
+            line_gap_override: css_font_template_descriptors
+                .line_gap_override
+                .map(NormalizedFloatBits::from_f32),
+            size_adjust: css_font_template_descriptors
+                .size_adjust
+                .map(NormalizedFloatBits::from_f32),
+            clamped_weight: css_font_template_descriptors.weight.clone(),
+            clamped_width: css_font_template_descriptors.width.clone(),
+            clamped_style: css_font_template_descriptors.style.clone(),
+            variation_settings: css_font_template_descriptors.variation_settings.clone(),
+            feature_settings: css_font_template_descriptors.feature_settings.clone(),
+        };
+        self.extras = if extras.is_empty() {
+            None
+        } else {
+            Some(Box::new(extras))
+        };
     }
 }
 
@@ -145,6 +249,10 @@ pub struct FontTemplate {
     #[serde(skip)]
     #[conditional_malloc_size_of]
     pub font_face_rule: Option<ServoArc<FontFaceRuleInfo>>,
+
+    /// If this font was created by a script `FontFace` object, its unique identifier.
+    #[serde(skip)]
+    pub script_font_face_id: Option<u64>,
 }
 
 impl Debug for FontTemplate {
@@ -167,7 +275,13 @@ impl FontTemplate {
             identifier,
             descriptor,
             font_face_rule,
+            script_font_face_id: None,
         }
+    }
+
+    pub fn with_script_font_face_id(mut self, id: Option<u64>) -> Self {
+        self.script_font_face_id = id;
+        self
     }
 
     /// Create a new [`FontTemplate`] for a `@font-family` with a `local(...)` `src`. This takes in
@@ -194,6 +308,10 @@ impl FontTemplate {
         self.font_face_rule
             .as_ref()
             .is_some_and(|defining_rule| ServoArc::ptr_eq(rule, defining_rule))
+    }
+
+    pub fn is_defined_by_script_font_face(&self, id: u64) -> bool {
+        self.script_font_face_id == Some(id)
     }
 }
 

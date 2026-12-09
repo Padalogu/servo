@@ -682,6 +682,16 @@ impl NavigatorMethods<crate::DomTypeHolder> for Navigator {
         self.wake_lock.or_init(|| WakeLock::new(cx, &self.global()))
     }
 
+    /// <https://w3c.github.io/webdriver/#dom-navigatorautomationinformation-webdriver>
+    fn Webdriver(&self) -> bool {
+        pref!(dom_webdriver_enabled)
+    }
+
+    /// <https://w3c.github.io/pointerevents/#dom-navigator-maxtouchpoints>
+    fn MaxTouchPoints(&self) -> i32 {
+        0
+    }
+
     /// <https://w3c.github.io/encrypted-media/#dom-navigator-requestmediakeysystemaccess>
     fn RequestMediaKeySystemAccess(
         &self,
@@ -695,6 +705,15 @@ impl NavigatorMethods<crate::DomTypeHolder> for Navigator {
             promise.reject_error(
                 cx,
                 Error::Type(c"keySystem and supportedConfigurations must not be empty".to_owned()),
+            );
+            return promise;
+        }
+        if !self.global().origin().is_tuple() {
+            promise.reject_error(
+                cx,
+                Error::NotSupported(Some(
+                    "MediaKeySystemAccess is not supported in opaque origins".into(),
+                )),
             );
             return promise;
         }

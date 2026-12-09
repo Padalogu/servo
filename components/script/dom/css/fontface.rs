@@ -3,25 +3,28 @@
  * file, You can obtain one at https://mozilla.org/MPL/2.0/. */
 
 use std::cell::{Cell, Ref, RefCell};
+use std::sync::atomic::{AtomicU64, Ordering};
 
-use cssparser::Parser;
+use cssparser::{Parser, UnicodeRange};
 use dom_struct::dom_struct;
 use fonts::{
-    FontContext, FontContextWebFontMethods, FontFaceRuleInfo, FontTemplate, LowercaseFontFamilyName,
+    CSSFontFaceDescriptors, FontContext, FontContextWebFontMethods, FontFaceRuleInfo, FontTemplate,
+    LowercaseFontFamilyName,
 };
-use js::context::JSContext;
+use js::context::{JSContext, NoGC};
 use js::rust::HandleObject;
 use script_bindings::cell::DomRefCell;
 use script_bindings::domstring::TracedDOMString;
 use script_bindings::reflector::{Reflector, reflect_dom_object_with_proto};
 use servo_arc::Arc as ServoArc;
+use style::context::QuirksMode;
 use style::error_reporting::ParseErrorReporter;
-use style::font_face::SourceList;
+use style::font_face::{FamilyName, SourceList};
+use style::parser::ParserContext;
 use style::properties::font_face::Descriptors;
-use style::stylesheets::{CssRuleType, FontFaceRule, UrlExtraData};
+use style::stylesheets::{CssRuleType, FontFaceRule, Origin, UrlExtraData};
 use style_traits::{ParsingMode, ToCss};
 
-use crate::css::css::parser_context_for_document_with_reporter;
 use crate::dom::bindings::buffer_source::get_buffer_source_copy;
 use crate::dom::bindings::codegen::Bindings::FontFaceBinding::{
     FontFaceDescriptors as FontFaceInputDescriptors, FontFaceLoadStatus, FontFaceMethods,
@@ -30,22 +33,29 @@ use crate::dom::bindings::codegen::Bindings::WindowBinding::WindowMethods;
 use crate::dom::bindings::codegen::UnionTypes;
 use crate::dom::bindings::codegen::UnionTypes::StringOrArrayBufferViewOrArrayBuffer;
 use crate::dom::bindings::error::{Error, ErrorResult, Fallible};
+use crate::dom::bindings::inheritance::Castable;
 use crate::dom::bindings::refcounted::Trusted;
 use crate::dom::bindings::reflector::DomGlobal;
-use crate::dom::bindings::root::{DomRoot, MutNullableDom};
+use crate::dom::bindings::root::{Dom, DomRoot, MutNullableDom};
 use crate::dom::bindings::str::DOMString;
+use crate::dom::css::fontfacefeatures::FontFaceFeatures;
+use crate::dom::css::fontfacepalettes::FontFacePalettes;
 use crate::dom::css::fontfaceset::FontFaceSet;
+use crate::dom::css::fontfacevariations::FontFaceVariations;
 use crate::dom::globalscope::GlobalScope;
-use crate::dom::node::NodeTraits;
 use crate::dom::promise::{Promise, RootedPromise, TracedPromise};
 use crate::dom::window::Window;
+
+static NEXT_SCRIPT_FONT_FACE_ID: AtomicU64 = AtomicU64::new(1);
 
 /// <https://drafts.csswg.org/css-font-loading/#fontface-interface>
 #[dom_struct]
 pub struct FontFace {
     reflector: Reflector,
+    script_id: u64,
     status: Cell<FontFaceLoadStatus>,
     family_name: DomRefCell<TracedDOMString>,
+    raw_family_name: DomRefCell<TracedDOMString>,
 
     #[no_trace = "Does not contain managed objects"]
     descriptors: DomRefCell<FontFaceDescriptors>,
@@ -77,6 +87,10 @@ pub struct FontFace {
     #[no_trace]
     #[conditional_malloc_size_of]
     css_font_face_rule: DomRefCell<Option<ServoArc<FontFaceRuleInfo>>>,
+
+    features: Dom<FontFaceFeatures>,
+    variations: Dom<FontFaceVariations>,
+    palettes: Dom<FontFacePalettes>,
 }
 
 /// Given the various font face descriptors, construct the equivalent `@font-face` css rule as a
@@ -86,23 +100,33 @@ pub struct FontFace {
 /// to implement than parsing each declaration on its own.
 fn parse_font_face_descriptors(
     global: &GlobalScope,
-    family_name: &TracedDOMString,
+    raw_family_name: &str,
     sources: Option<&DOMString>,
     input_descriptors: &FontFaceDescriptors,
 ) -> Fallible<FontFaceRule> {
-    let window = global.as_window(); // TODO: Support calling FontFace APIs from Worker
-    let document = window.Document();
-    let url_data = UrlExtraData(document.owner_global().api_base_url().get_arc());
+    let url_data = UrlExtraData(global.api_base_url().get_arc());
+    let quirks_mode = global
+        .downcast::<Window>()
+        .map_or(QuirksMode::NoQuirks, |window| {
+            window.Document().quirks_mode()
+        });
     let error_reporter = FontFaceErrorReporter {
         not_encountered_error: Cell::new(true),
     };
-    let parser_context = parser_context_for_document_with_reporter(
-        &document,
-        CssRuleType::FontFace,
-        ParsingMode::DEFAULT,
+    let parser_context = ParserContext::new(
+        Origin::Author,
         &url_data,
-        &error_reporter,
+        Some(CssRuleType::FontFace),
+        ParsingMode::DEFAULT,
+        quirks_mode,
+        Default::default(),
+        Some(&error_reporter),
+        None,
+        Default::default(),
     );
+
+    let mut quoted_family_name = String::new();
+    let _ = cssparser::serialize_string(raw_family_name, &mut quoted_family_name);
 
     let FontFaceDescriptors {
         ascent_override,
@@ -110,6 +134,7 @@ fn parse_font_face_descriptors(
         display,
         feature_settings,
         line_gap_override,
+        size_adjust,
         width,
         style,
         unicode_range,
@@ -123,13 +148,14 @@ fn parse_font_face_descriptors(
         ascent-override: {ascent_override};
         descent-override: {descent_override};
         font-display: {display};
-        font-family: {family_name};
+        font-family: {quoted_family_name};
         font-feature-settings: {feature_settings};
         font-style: {style};
         font-variation-settings: {variation_settings};
         font-weight: {weight};
         font-width: {width};
         line-gap-override: {line_gap_override};
+        size-adjust: {size_adjust};
         unicode-range: {unicode_range};
         {maybe_sources}
     "
@@ -156,7 +182,9 @@ fn parse_font_face_descriptors(
         }
     }
 
-    if error_reporter.not_encountered_error.get() {
+    if error_reporter.not_encountered_error.get() &&
+        parsed_font_face_rule.descriptors.font_family.is_some()
+    {
         Ok(parsed_font_face_rule)
     } else {
         Err(Error::Syntax(Some(
@@ -172,6 +200,7 @@ pub(crate) struct FontFaceDescriptors {
     display: DOMString,
     feature_settings: DOMString,
     line_gap_override: DOMString,
+    size_adjust: DOMString,
     style: DOMString,
     unicode_range: DOMString,
     variation_settings: DOMString,
@@ -187,6 +216,7 @@ impl From<&FontFaceInputDescriptors> for FontFaceDescriptors {
             display: descriptors.display.clone(),
             feature_settings: descriptors.featureSettings.clone(),
             line_gap_override: descriptors.lineGapOverride.clone(),
+            size_adjust: descriptors.sizeAdjust.clone(),
             style: descriptors.style.clone(),
             unicode_range: descriptors.unicodeRange.clone(),
             variation_settings: descriptors.variationSettings.clone(),
@@ -194,7 +224,7 @@ impl From<&FontFaceInputDescriptors> for FontFaceDescriptors {
             width: descriptors
                 .width
                 .clone()
-                .unwrap_or(descriptors.stretch.clone()),
+                .unwrap_or_else(|| descriptors.stretch.clone()),
         }
     }
 }
@@ -208,6 +238,10 @@ fn serialize_parsed_descriptors(descriptors: &Descriptors) -> FontFaceDescriptor
         display: descriptors.font_display.to_css_string().into(),
         feature_settings: descriptors.font_feature_settings.to_css_string().into(),
         line_gap_override: descriptors.line_gap_override.to_css_string().into(),
+        size_adjust: descriptors.size_adjust.as_ref().map_or_else(
+            || DOMString::from_static("100%"),
+            |v| v.to_css_string().into(),
+        ),
         style: descriptors.font_style.to_css_string().into(),
         unicode_range: descriptors.unicode_range.to_css_string().into(),
         variation_settings: descriptors.font_variation_settings.to_css_string().into(),
@@ -244,6 +278,10 @@ impl FontFace {
         // DOMException named "SyntaxError"
         font_status_promise
             .reject_error(cx, Error::Syntax(Some("Failed to parse font face".into())));
+        font_status_promise.set_promise_is_handled(cx);
+        let features = FontFaceFeatures::new(cx, global);
+        let variations = FontFaceVariations::new(cx, global);
+        let palettes = FontFacePalettes::new(cx, global);
 
         // set font face’s corresponding attributes to the empty string, and set font face’s status
         // attribute to "error"
@@ -251,9 +289,11 @@ impl FontFace {
             cx,
             Box::new(Self {
                 reflector: Reflector::new(),
+                script_id: NEXT_SCRIPT_FONT_FACE_ID.fetch_add(1, Ordering::Relaxed),
                 font_face_set: MutNullableDom::default(),
                 font_status_promise: font_status_promise.to_traced(),
                 family_name: DomRefCell::default(),
+                raw_family_name: DomRefCell::default(),
                 urls: Default::default(),
                 descriptors: DomRefCell::new(FontFaceDescriptors {
                     ascent_override: DOMString::new(),
@@ -261,6 +301,7 @@ impl FontFace {
                     display: DOMString::new(),
                     feature_settings: DOMString::new(),
                     line_gap_override: DOMString::new(),
+                    size_adjust: DOMString::new(),
                     style: DOMString::new(),
                     unicode_range: DOMString::new(),
                     variation_settings: DOMString::new(),
@@ -270,6 +311,9 @@ impl FontFace {
                 status: Cell::new(FontFaceLoadStatus::Error),
                 template: RefCell::default(),
                 css_font_face_rule: Default::default(),
+                features: Dom::from_ref(&features),
+                variations: Dom::from_ref(&variations),
+                palettes: Dom::from_ref(&palettes),
             }),
             global,
             proto,
@@ -279,12 +323,17 @@ impl FontFace {
     /// <https://drafts.csswg.org/css-font-loading/#font-face-constructor>
     fn new_inherited(
         family_name: DOMString,
+        raw_family_name: DOMString,
         urls: Option<SourceList>,
         descriptors: &Descriptors,
         font_status_promise: &RootedPromise,
+        features: &FontFaceFeatures,
+        variations: &FontFaceVariations,
+        palettes: &FontFacePalettes,
     ) -> Self {
         Self {
             reflector: Reflector::new(),
+            script_id: NEXT_SCRIPT_FONT_FACE_ID.fetch_add(1, Ordering::Relaxed),
 
             // Set font face’s status attribute to "unloaded".
             status: Cell::new(FontFaceLoadStatus::Unloaded),
@@ -294,10 +343,14 @@ impl FontFace {
 
             font_face_set: MutNullableDom::default(),
             family_name: DomRefCell::new(family_name.traced()),
+            raw_family_name: DomRefCell::new(raw_family_name.traced()),
             urls: DomRefCell::new(urls),
             template: RefCell::default(),
             font_status_promise: font_status_promise.to_traced(),
             css_font_face_rule: Default::default(),
+            features: Dom::from_ref(features),
+            variations: Dom::from_ref(variations),
+            palettes: Dom::from_ref(palettes),
         }
     }
 
@@ -306,18 +359,30 @@ impl FontFace {
         cx: &mut JSContext,
         global: &GlobalScope,
         proto: Option<HandleObject>,
-        font_family: DOMString,
         urls: Option<SourceList>,
         descriptors: &Descriptors,
         font_status_promise: &RootedPromise,
     ) -> DomRoot<Self> {
+        let parsed_family = descriptors
+            .font_family
+            .as_ref()
+            .expect("Expected validated font face descriptors to contain font-family.");
+        let family_name = DOMString::from(parsed_family.to_css_string());
+        let raw_family_name = DOMString::from(&*parsed_family.name);
+        let features = FontFaceFeatures::new(cx, global);
+        let variations = FontFaceVariations::new(cx, global);
+        let palettes = FontFacePalettes::new(cx, global);
         reflect_dom_object_with_proto(
             cx,
             Box::new(Self::new_inherited(
-                font_family,
+                family_name,
+                raw_family_name,
                 urls,
                 descriptors,
                 font_status_promise,
+                &features,
+                &variations,
+                &palettes,
             )),
             global,
             proto,
@@ -327,21 +392,30 @@ impl FontFace {
     /// Constructs a unrooted `FontFace` object for a font that is backed by a `@font-face` rule.
     pub(crate) fn new_inherited_for_web_font(
         family_name: DOMString,
+        raw_family_name: DOMString,
         descriptors: FontFaceDescriptors,
         src: Option<SourceList>,
         font_status_promise: &RootedPromise,
         font_face_rule: ServoArc<FontFaceRuleInfo>,
+        features: &FontFaceFeatures,
+        variations: &FontFaceVariations,
+        palettes: &FontFacePalettes,
     ) -> Self {
         Self {
             reflector: Reflector::new(),
+            script_id: NEXT_SCRIPT_FONT_FACE_ID.fetch_add(1, Ordering::Relaxed),
             status: Cell::new(FontFaceLoadStatus::Loading),
             descriptors: DomRefCell::new(descriptors),
             font_face_set: MutNullableDom::default(),
             family_name: DomRefCell::new(family_name.traced()),
+            raw_family_name: DomRefCell::new(raw_family_name.traced()),
             urls: DomRefCell::new(src),
             template: RefCell::default(),
             font_status_promise: font_status_promise.to_traced(),
             css_font_face_rule: DomRefCell::new(Some(font_face_rule)),
+            features: Dom::from_ref(features),
+            variations: Dom::from_ref(variations),
+            palettes: Dom::from_ref(palettes),
         }
     }
 
@@ -351,15 +425,12 @@ impl FontFace {
         global: &GlobalScope,
         font_face_rule: ServoArc<FontFaceRuleInfo>,
     ) -> Option<DomRoot<Self>> {
-        let Some(family_name) = font_face_rule
-            .descriptors
-            .font_family
-            .as_ref()
-            .map(|name| TracedDOMString::from(name.name.clone()).root())
-        else {
+        let Some(parsed_family) = font_face_rule.descriptors.font_family.as_ref() else {
             // Web fonts without a family name are not loaded, and they should not appear in document.fonts either.
             return None;
         };
+        let family_name = DOMString::from(parsed_family.to_css_string());
+        let raw_family_name = DOMString::from(&*parsed_family.name);
 
         // https://drafts.csswg.org/css-font-loading/#font-face-css-connection
         // > The FontFace object corresponding to a @font-face rule has its family, style, weight, stretch,
@@ -368,14 +439,21 @@ impl FontFace {
         let descriptors = serialize_parsed_descriptors(&font_face_rule.descriptors);
 
         let font_status_promise = Promise::new(cx, global);
+        let features = FontFaceFeatures::new(cx, global);
+        let variations = FontFaceVariations::new(cx, global);
+        let palettes = FontFacePalettes::new(cx, global);
         Some(reflect_dom_object_with_proto(
             cx,
             Box::new(Self::new_inherited_for_web_font(
                 family_name,
+                raw_family_name,
                 descriptors,
                 font_face_rule.descriptors.src.clone(),
                 &font_status_promise,
                 font_face_rule,
+                &features,
+                &variations,
+                &palettes,
             )),
             global,
             None,
@@ -428,10 +506,16 @@ impl FontFace {
         let result = parsed_font_face_rule
             .ok()
             .and_then(|parsed_font_face_rule| {
+                let css_descriptors = CSSFontFaceDescriptors::from(&parsed_font_face_rule);
                 global
-                    .as_window()
                     .font_context()
-                    .construct_web_font_from_data(&data, (&parsed_font_face_rule).into())
+                    .construct_web_font_from_data(&data, css_descriptors)
+            })
+            .map(|(family_name, template)| {
+                (
+                    family_name,
+                    template.with_script_font_face_id(Some(self.script_id)),
+                )
             });
 
         if let Some(template) = result {
@@ -467,12 +551,101 @@ impl FontFace {
         }
     }
 
-    pub(super) fn set_associated_font_face_set(&self, font_face_set: &FontFaceSet) {
-        self.font_face_set.set(Some(font_face_set));
+    pub(super) fn script_id(&self) -> u64 {
+        self.script_id
+    }
+
+    pub(super) fn raw_family_name_lowercase(&self) -> LowercaseFontFamilyName {
+        LowercaseFontFamilyName::from(&*self.raw_family_name.borrow().str())
+    }
+
+    pub(super) fn css_descriptors(&self) -> Option<CSSFontFaceDescriptors> {
+        if let Some(rule) = self.css_font_face_rule().as_ref() {
+            return Some(CSSFontFaceDescriptors::from(&rule.descriptors));
+        }
+        if self.status.get() == FontFaceLoadStatus::Error {
+            return None;
+        }
+        self.font_face_rule(&self.global())
+            .ok()
+            .map(|rule| CSSFontFaceDescriptors::from(&rule.descriptors))
+    }
+
+    pub(super) fn matches_family_name(&self, target_family: &FamilyName) -> bool {
+        if let Some(rule) = self.css_font_face_rule().as_ref() {
+            return rule
+                .descriptors
+                .font_family
+                .as_ref()
+                .is_some_and(|family| family == target_family);
+        }
+        if self.status.get() == FontFaceLoadStatus::Error {
+            return false;
+        }
+        LowercaseFontFamilyName::from(&*self.raw_family_name.borrow().str()) ==
+            LowercaseFontFamilyName::from(&*target_family.name)
+    }
+
+    pub(super) fn matches_unicode_range(&self, text: &str) -> bool {
+        let matches_ranges = |ranges: &[UnicodeRange]| {
+            text.chars().any(|character| {
+                ranges
+                    .iter()
+                    .any(|range| (range.start..=range.end).contains(&(character as u32)))
+            })
+        };
+        if let Some(rule) = self.css_font_face_rule().as_ref() {
+            return rule
+                .descriptors
+                .unicode_range
+                .as_ref()
+                .is_none_or(|ranges| matches_ranges(ranges));
+        }
+        self.font_face_rule(&self.global())
+            .ok()
+            .and_then(|rule| rule.descriptors.unicode_range)
+            .is_none_or(|ranges| matches_ranges(&ranges))
+    }
+
+    pub(super) fn set_associated_font_face_set(&self, font_face_set: Option<&FontFaceSet>) {
+        self.font_face_set.set(font_face_set);
     }
 
     pub(super) fn template(&self) -> Option<(LowercaseFontFamilyName, FontTemplate)> {
         self.template.borrow().clone()
+    }
+
+    fn apply_parsed_font_face_update(&self, no_gc: &NoGC, parsed_font_face_rule: &FontFaceRule) {
+        let old_family = self.raw_family_name_lowercase();
+        let parsed_family = parsed_font_face_rule
+            .descriptors
+            .font_family
+            .as_ref()
+            .expect("Validated font face rule must contain font-family.");
+        *self.family_name.borrow_mut() = DOMString::from(parsed_family.to_css_string()).traced();
+        *self.raw_family_name.borrow_mut() = DOMString::from(&*parsed_family.name).traced();
+        *self.descriptors.borrow_mut() =
+            serialize_parsed_descriptors(&parsed_font_face_rule.descriptors);
+
+        let css_descriptors = CSSFontFaceDescriptors::from(&parsed_font_face_rule.descriptors);
+        let mut updated_template_for_set = None;
+        if let Some((ref mut template_family, ref mut template)) = *self.template.borrow_mut() {
+            *template_family = css_descriptors.family_name.clone();
+            template
+                .descriptor
+                .override_values_with_css_font_template_descriptors(&css_descriptors);
+            updated_template_for_set = Some((template_family.clone(), template.clone()));
+        }
+
+        if let Some(font_face_set) = self.font_face_set.get() {
+            font_face_set.handle_font_face_descriptors_changed(
+                no_gc,
+                self,
+                &old_family,
+                &css_descriptors,
+                updated_template_for_set,
+            );
+        }
     }
 
     /// Implements the body of the setter for the descriptor attributes of the [`FontFace`] interface.
@@ -481,17 +654,19 @@ impl FontFace {
     /// On setting, parse the string according to the grammar for the corresponding @font-face
     /// descriptor. If it does not match the grammar, throw a SyntaxError; otherwise, set the attribute
     /// to the serialization of the parsed value.
-    fn validate_and_set_descriptors(&self, new_descriptors: FontFaceDescriptors) -> ErrorResult {
+    fn validate_and_set_descriptors(
+        &self,
+        no_gc: &NoGC,
+        new_descriptors: FontFaceDescriptors,
+    ) -> ErrorResult {
         let global = self.global();
         let parsed_font_face_rule = parse_font_face_descriptors(
             &global,
-            &self.family_name.borrow(),
+            &self.raw_family_name.borrow().str(),
             None,
             &new_descriptors,
         )?;
-
-        *self.descriptors.borrow_mut() =
-            serialize_parsed_descriptors(&parsed_font_face_rule.descriptors);
+        self.apply_parsed_font_face_update(no_gc, &parsed_font_face_rule);
         Ok(())
     }
 
@@ -500,7 +675,7 @@ impl FontFace {
         // We can probably store them on the `FontFace` instead.
         parse_font_face_descriptors(
             global,
-            &self.family_name.borrow(),
+            &self.raw_family_name.borrow().str(),
             None,
             &self.descriptors.borrow(),
         )
@@ -514,11 +689,12 @@ impl FontFaceMethods<crate::DomTypeHolder> for FontFace {
     }
 
     /// <https://drafts.csswg.org/css-font-loading/#dom-fontface-family>
-    fn SetFamily(&self, family_name: DOMString) -> ErrorResult {
-        let descriptors = self.descriptors.borrow();
+    fn SetFamily(&self, no_gc: &NoGC, family_name: DOMString) -> ErrorResult {
+        let descriptors = self.descriptors.borrow().clone();
         let global = self.global();
-        let _ = parse_font_face_descriptors(&global, &family_name, None, &descriptors)?;
-        *self.family_name.borrow_mut() = family_name.traced();
+        let parsed_font_face_rule =
+            parse_font_face_descriptors(&global, &family_name.str(), None, &descriptors)?;
+        self.apply_parsed_font_face_update(no_gc, &parsed_font_face_rule);
         Ok(())
     }
 
@@ -528,10 +704,10 @@ impl FontFaceMethods<crate::DomTypeHolder> for FontFace {
     }
 
     /// <https://drafts.csswg.org/css-font-loading/#dom-fontface-style>
-    fn SetStyle(&self, value: DOMString) -> ErrorResult {
+    fn SetStyle(&self, no_gc: &NoGC, value: DOMString) -> ErrorResult {
         let mut new_descriptors = self.descriptors.borrow().clone();
         new_descriptors.style = value;
-        self.validate_and_set_descriptors(new_descriptors)
+        self.validate_and_set_descriptors(no_gc, new_descriptors)
     }
 
     /// <https://drafts.csswg.org/css-font-loading/#dom-fontface-weight>
@@ -540,10 +716,10 @@ impl FontFaceMethods<crate::DomTypeHolder> for FontFace {
     }
 
     /// <https://drafts.csswg.org/css-font-loading/#dom-fontface-weight>
-    fn SetWeight(&self, value: DOMString) -> ErrorResult {
+    fn SetWeight(&self, no_gc: &NoGC, value: DOMString) -> ErrorResult {
         let mut new_descriptors = self.descriptors.borrow().clone();
         new_descriptors.weight = value;
-        self.validate_and_set_descriptors(new_descriptors)
+        self.validate_and_set_descriptors(no_gc, new_descriptors)
     }
 
     /// <https://drafts.csswg.org/css-font-loading/#dom-fontface-width>
@@ -552,10 +728,10 @@ impl FontFaceMethods<crate::DomTypeHolder> for FontFace {
     }
 
     /// <https://drafts.csswg.org/css-font-loading/#dom-fontface-width>
-    fn SetWidth(&self, value: DOMString) -> ErrorResult {
+    fn SetWidth(&self, no_gc: &NoGC, value: DOMString) -> ErrorResult {
         let mut new_descriptors = self.descriptors.borrow().clone();
         new_descriptors.width = value;
-        self.validate_and_set_descriptors(new_descriptors)
+        self.validate_and_set_descriptors(no_gc, new_descriptors)
     }
 
     /// <https://drafts.csswg.org/css-font-loading/#dom-fontface-unicoderange>
@@ -564,10 +740,10 @@ impl FontFaceMethods<crate::DomTypeHolder> for FontFace {
     }
 
     /// <https://drafts.csswg.org/css-font-loading/#dom-fontface-unicoderange>
-    fn SetUnicodeRange(&self, value: DOMString) -> ErrorResult {
+    fn SetUnicodeRange(&self, no_gc: &NoGC, value: DOMString) -> ErrorResult {
         let mut new_descriptors = self.descriptors.borrow().clone();
         new_descriptors.unicode_range = value;
-        self.validate_and_set_descriptors(new_descriptors)
+        self.validate_and_set_descriptors(no_gc, new_descriptors)
     }
 
     /// <https://drafts.csswg.org/css-font-loading/#dom-fontface-featuresettings>
@@ -576,10 +752,10 @@ impl FontFaceMethods<crate::DomTypeHolder> for FontFace {
     }
 
     /// <https://drafts.csswg.org/css-font-loading/#dom-fontface-featuresettings>
-    fn SetFeatureSettings(&self, value: DOMString) -> ErrorResult {
+    fn SetFeatureSettings(&self, no_gc: &NoGC, value: DOMString) -> ErrorResult {
         let mut new_descriptors = self.descriptors.borrow().clone();
         new_descriptors.feature_settings = value;
-        self.validate_and_set_descriptors(new_descriptors)
+        self.validate_and_set_descriptors(no_gc, new_descriptors)
     }
 
     /// <https://drafts.csswg.org/css-font-loading/#dom-fontface-variationsettings>
@@ -588,10 +764,10 @@ impl FontFaceMethods<crate::DomTypeHolder> for FontFace {
     }
 
     /// <https://drafts.csswg.org/css-font-loading/#dom-fontface-variationsettings>
-    fn SetVariationSettings(&self, value: DOMString) -> ErrorResult {
+    fn SetVariationSettings(&self, no_gc: &NoGC, value: DOMString) -> ErrorResult {
         let mut new_descriptors = self.descriptors.borrow().clone();
         new_descriptors.variation_settings = value;
-        self.validate_and_set_descriptors(new_descriptors)
+        self.validate_and_set_descriptors(no_gc, new_descriptors)
     }
 
     /// <https://drafts.csswg.org/css-font-loading/#dom-fontface-display>
@@ -600,10 +776,10 @@ impl FontFaceMethods<crate::DomTypeHolder> for FontFace {
     }
 
     /// <https://drafts.csswg.org/css-font-loading/#dom-fontface-display>
-    fn SetDisplay(&self, value: DOMString) -> ErrorResult {
+    fn SetDisplay(&self, no_gc: &NoGC, value: DOMString) -> ErrorResult {
         let mut new_descriptors = self.descriptors.borrow().clone();
         new_descriptors.display = value;
-        self.validate_and_set_descriptors(new_descriptors)
+        self.validate_and_set_descriptors(no_gc, new_descriptors)
     }
 
     /// <https://drafts.csswg.org/css-font-loading/#dom-fontface-ascentoverride>
@@ -612,10 +788,10 @@ impl FontFaceMethods<crate::DomTypeHolder> for FontFace {
     }
 
     /// <https://drafts.csswg.org/css-font-loading/#dom-fontface-ascentoverride>
-    fn SetAscentOverride(&self, value: DOMString) -> ErrorResult {
+    fn SetAscentOverride(&self, no_gc: &NoGC, value: DOMString) -> ErrorResult {
         let mut new_descriptors = self.descriptors.borrow().clone();
         new_descriptors.ascent_override = value;
-        self.validate_and_set_descriptors(new_descriptors)
+        self.validate_and_set_descriptors(no_gc, new_descriptors)
     }
 
     /// <https://drafts.csswg.org/css-font-loading/#dom-fontface-descentoverride>
@@ -624,10 +800,10 @@ impl FontFaceMethods<crate::DomTypeHolder> for FontFace {
     }
 
     /// <https://drafts.csswg.org/css-font-loading/#dom-fontface-descentoverride>
-    fn SetDescentOverride(&self, value: DOMString) -> ErrorResult {
+    fn SetDescentOverride(&self, no_gc: &NoGC, value: DOMString) -> ErrorResult {
         let mut new_descriptors = self.descriptors.borrow().clone();
         new_descriptors.descent_override = value;
-        self.validate_and_set_descriptors(new_descriptors)
+        self.validate_and_set_descriptors(no_gc, new_descriptors)
     }
 
     /// <https://drafts.csswg.org/css-font-loading/#dom-fontface-linegapoverride>
@@ -636,10 +812,22 @@ impl FontFaceMethods<crate::DomTypeHolder> for FontFace {
     }
 
     /// <https://drafts.csswg.org/css-font-loading/#dom-fontface-linegapoverride>
-    fn SetLineGapOverride(&self, value: DOMString) -> ErrorResult {
+    fn SetLineGapOverride(&self, no_gc: &NoGC, value: DOMString) -> ErrorResult {
         let mut new_descriptors = self.descriptors.borrow().clone();
         new_descriptors.line_gap_override = value;
-        self.validate_and_set_descriptors(new_descriptors)
+        self.validate_and_set_descriptors(no_gc, new_descriptors)
+    }
+
+    /// <https://drafts.csswg.org/css-fonts-5/#descdef-font-face-size-adjust>
+    fn SizeAdjust(&self) -> DOMString {
+        self.descriptors.borrow().size_adjust.clone()
+    }
+
+    /// <https://drafts.csswg.org/css-fonts-5/#descdef-font-face-size-adjust>
+    fn SetSizeAdjust(&self, no_gc: &NoGC, value: DOMString) -> ErrorResult {
+        let mut new_descriptors = self.descriptors.borrow().clone();
+        new_descriptors.size_adjust = value;
+        self.validate_and_set_descriptors(no_gc, new_descriptors)
     }
 
     /// <https://drafts.csswg.org/css-font-loading/#dom-fontface-status>
@@ -663,6 +851,10 @@ impl FontFaceMethods<crate::DomTypeHolder> for FontFace {
         }
 
         let global = self.global();
+        global
+            .font_context()
+            .unregister_unloaded_script_font(self.script_id);
+
         let trusted = Trusted::new(self);
         let task_source = global
             .task_manager()
@@ -670,7 +862,7 @@ impl FontFaceMethods<crate::DomTypeHolder> for FontFace {
             .to_sendable();
 
         let finished_callback = Box::new(
-            move |family_name: LowercaseFontFamilyName, load_result: Option<_>| {
+            move |mut family_name: LowercaseFontFamilyName, load_result: Option<FontTemplate>| {
                 let trusted = trusted.clone();
 
                 // Step 5. When the load operation completes, successfully or not, queue a task to
@@ -686,7 +878,16 @@ impl FontFaceMethods<crate::DomTypeHolder> for FontFace {
                             font_face.status.set(FontFaceLoadStatus::Error);
                             font_face.font_status_promise.reject_error(cx, Error::Network(Some("Failed to load font data".into())));
                         }
-                        Some(template) => {
+                        Some(mut template) => {
+                            if let Ok(latest_rule) = font_face.font_face_rule(&font_face.global()) {
+                                let latest_css = CSSFontFaceDescriptors::from(&latest_rule.descriptors);
+                                template
+                                    .descriptor
+                                    .override_values_with_css_font_template_descriptors(&latest_css);
+                                family_name = latest_css.family_name;
+                            }
+                            template.script_font_face_id = Some(font_face.script_id);
+
                             // Step 5.2. Otherwise, font face now represents the loaded font;
                             // fulfill font face’s [[FontStatusPromise]] with font face and set
                             // font face’s status attribute to "loaded".
@@ -696,6 +897,11 @@ impl FontFaceMethods<crate::DomTypeHolder> for FontFace {
                             font_face.font_status_promise.resolve_native(cx, &font_face);
                         }
                     }
+
+                    font_face
+                        .global()
+                        .font_context()
+                        .decrement_count_of_loading_fonts_by_one();
 
                     if let Some(font_face_set) = font_face.font_face_set.get() {
                         // For each FontFaceSet font face is in: ...
@@ -715,14 +921,12 @@ impl FontFaceMethods<crate::DomTypeHolder> for FontFace {
             .font_face_rule(&global)
             .expect("Parsing shouldn't fail as descriptors are valid by construction");
 
-        // Construct a WebFontDocumentContext object for the current document.
-        let document_context = global.as_window().web_font_context(cx.no_gc());
+        // Construct a WebFontDocumentContext object for the current global scope.
+        let document_context = global.web_font_context(cx.no_gc());
 
         // Step 4. Using the value of font face’s [[Urls]] slot, attempt to load a font as defined
         // in [CSS-FONTS-3], as if it was the value of a @font-face rule’s src descriptor.
-        // TODO: FontFaceSet is not supported on Workers yet. The `as_window` call below should be
-        // replaced when we do support it.
-        global.as_window().font_context().load_web_font_for_script(
+        global.font_context().load_web_font_for_script(
             global.webview_id(),
             sources,
             (&parsed_font_face_rule).into(),
@@ -749,10 +953,25 @@ impl FontFaceMethods<crate::DomTypeHolder> for FontFace {
         self.font_status_promise.root(cx)
     }
 
+    /// <https://drafts.csswg.org/css-font-loading/#dom-fontface-features>
+    fn Features(&self) -> DomRoot<FontFaceFeatures> {
+        DomRoot::from_ref(&self.features)
+    }
+
+    /// <https://drafts.csswg.org/css-font-loading/#dom-fontface-variations>
+    fn Variations(&self) -> DomRoot<FontFaceVariations> {
+        DomRoot::from_ref(&self.variations)
+    }
+
+    /// <https://drafts.csswg.org/css-font-loading/#dom-fontface-palettes>
+    fn Palettes(&self) -> DomRoot<FontFacePalettes> {
+        DomRoot::from_ref(&self.palettes)
+    }
+
     /// <https://drafts.csswg.org/css-font-loading/#font-face-constructor>
     fn Constructor(
         cx: &mut JSContext,
-        window: &Window,
+        global: &GlobalScope,
         proto: Option<HandleObject>,
         family: DOMString,
         source: UnionTypes::StringOrArrayBufferViewOrArrayBuffer,
@@ -770,9 +989,8 @@ impl FontFaceMethods<crate::DomTypeHolder> for FontFace {
         // according to the grammars of the corresponding descriptors of the CSS @font-face rule If
         // the source argument is a CSSOMString, parse it according to the grammar of the CSS src
         // descriptor of the @font-face rule.
-        let global = window.as_global_scope();
         let parse_result =
-            parse_font_face_descriptors(global, &family, url_source, &descriptors.into());
+            parse_font_face_descriptors(global, &family.str(), url_source, &descriptors.into());
 
         let Ok(ref parsed_font_face_rule) = parse_result else {
             // If any of them fail to parse correctly, reject font face’s
@@ -791,7 +1009,6 @@ impl FontFaceMethods<crate::DomTypeHolder> for FontFace {
             cx,
             global,
             proto,
-            family,
             sources,
             &parsed_font_face_rule.descriptors,
             &font_status_promise,

@@ -49,7 +49,7 @@ pub enum EmbedderToConstellationMessage {
     /// Exit the constellation.
     Exit,
     /// Whether to allow script to navigate.
-    AllowNavigationResponse(PipelineId, bool),
+    AllowNavigationResponse(PipelineId, u64, bool),
     /// Request to load a page, with optionally additional data in [`URLRequest`].
     LoadUrl(WebViewId, UrlRequest),
     /// Request to traverse the joint session history of the provided browsing context.
@@ -272,4 +272,6 @@ pub struct ScrollStateUpdate {
     /// A map containing the scroll offsets of the entire scroll tree. This is necessary,
     /// because scroll events can cause other nodes to scroll due to sticky positioning.
     pub offsets: FxHashMap<ExternalScrollId, LayoutVector2D>,
+    /// Whether `Paint` still has an active programmatic smooth scroll for [`Self::scrolled_node`].
+    pub smooth_scroll_active: bool,
 }

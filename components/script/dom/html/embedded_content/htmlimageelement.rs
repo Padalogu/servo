@@ -12,6 +12,7 @@ use euclid::default::Point2D;
 use html5ever::{LocalName, Prefix, QualName, local_name, ns};
 use js::context::{JSContext, NoGC};
 use js::rust::HandleObject;
+use layout_api::BoxAreaType;
 use mime::{self, Mime};
 use net_traits::image_cache::{
     Image, ImageCache, ImageCacheResult, ImageLoadListener, ImageOrMetadataAvailable,
@@ -61,6 +62,7 @@ use crate::dom::html::htmlelement::HTMLElement;
 use crate::dom::html::htmlformelement::{FormControl, HTMLFormElement};
 use crate::dom::html::htmlmapelement::HTMLMapElement;
 use crate::dom::html::htmlpictureelement::HTMLPictureElement;
+use crate::dom::intersectionobserver::is_element_near_viewport;
 use crate::dom::iterators::ShadowIncluding;
 use crate::dom::mouseevent::MouseEvent;
 use crate::dom::node::virtualmethods::VirtualMethods;
@@ -132,6 +134,9 @@ pub(crate) struct HTMLImageElement {
     line_number: u64,
     image_request: Cell<ImageRequestPhase>,
     generation: Cell<u32>,
+    /// Deferred image request when `loading="lazy"` postpones network fetch until near viewport.
+    #[no_trace]
+    deferred_lazy_request: DomRefCell<Option<(ServoUrl, USVString, f64)>>,
 }
 
 impl HTMLImageElement {
@@ -167,6 +172,32 @@ impl HTMLImageElement {
             return None;
         };
         Some(raster_image.as_snapshot())
+    }
+
+    pub(crate) fn is_lazy_loading(&self) -> bool {
+        self.upcast::<Element>()
+            .get_string_attribute(&local_name!("loading"))
+            .eq_ignore_ascii_case("lazy")
+    }
+
+    pub(crate) fn has_deferred_lazy_url(&self) -> bool {
+        self.deferred_lazy_request.borrow().is_some()
+    }
+
+    /// Initiates a deferred `loading="lazy"` fetch once the element is eager or near the viewport.
+    /// Returns `true` when the element no longer needs to stay in the pending lazy queue.
+    pub(crate) fn try_load_deferred_lazy_image(&self, cx: &mut JSContext) -> bool {
+        if !self.has_deferred_lazy_url() || !self.upcast::<Node>().is_in_a_document_tree() {
+            return true;
+        }
+        if self.is_lazy_loading() && !is_element_near_viewport(cx, self.upcast(), 1250.0) {
+            return false;
+        }
+        let Some((url, src, density)) = self.deferred_lazy_request.borrow_mut().take() else {
+            return true;
+        };
+        self.start_image_request(cx, &src, density, &url);
+        true
     }
 }
 
@@ -669,6 +700,42 @@ impl HTMLImageElement {
         selected_pixel_density: f64,
         image_url: &ServoUrl,
     ) {
+        if self.is_lazy_loading() {
+            let window = self.owner_window();
+            let cached_available = window
+                .image_cache()
+                .get_image(
+                    image_url.clone(),
+                    window.origin().immutable().clone(),
+                    cors_setting_for_element(self.upcast()),
+                )
+                .is_some();
+            let near_viewport = self.upcast::<Node>().is_in_a_document_tree() &&
+                is_element_near_viewport(cx, self.upcast(), 1250.0);
+            if !cached_available && !near_viewport {
+                *self.deferred_lazy_request.borrow_mut() = Some((
+                    image_url.clone(),
+                    selected_source.clone(),
+                    selected_pixel_density,
+                ));
+                if self.upcast::<Node>().is_in_a_document_tree() {
+                    self.owner_document().register_lazy_image(self);
+                }
+                return;
+            }
+            *self.deferred_lazy_request.borrow_mut() = None;
+        }
+
+        self.start_image_request(cx, selected_source, selected_pixel_density, image_url);
+    }
+
+    fn start_image_request(
+        &self,
+        cx: &mut JSContext,
+        selected_source: &USVString,
+        selected_pixel_density: f64,
+        image_url: &ServoUrl,
+    ) {
         match self.image_request.get() {
             ImageRequestPhase::Pending => {
                 // Step 14. If the pending request is not null and urlString is the same as the
@@ -857,6 +924,7 @@ impl HTMLImageElement {
     pub(crate) fn update_the_image_data(&self, cx: &mut JSContext) {
         // Cancel any outstanding tasks that were queued before.
         self.generation.set(self.generation.get() + 1);
+        *self.deferred_lazy_request.borrow_mut() = None;
 
         // Step 1. If the element's node document is not fully active, then:
         if !self.owner_document().is_fully_active() {
@@ -1314,6 +1382,7 @@ impl HTMLImageElement {
             last_selected_source: DomRefCell::new(None),
             image_decode_promises: DomRefCell::new(vec![]),
             line_number: creator.return_line_number(),
+            deferred_lazy_request: DomRefCell::new(None),
         }
     }
 
@@ -1801,6 +1870,18 @@ impl HTMLImageElementMethods<crate::DomTypeHolder> for HTMLImageElement {
     // <https://html.spec.whatwg.org/multipage/#dom-img-referrerpolicy>
     make_setter!(SetReferrerPolicy, "referrerpolicy");
 
+    // <https://html.spec.whatwg.org/multipage/#dom-img-loading>
+    make_enumerated_getter!(
+        Loading,
+        "loading",
+        "lazy" | "eager",
+        missing => "eager",
+        invalid => "eager"
+    );
+
+    // <https://html.spec.whatwg.org/multipage/#dom-img-loading>
+    make_setter!(SetLoading, "loading");
+
     /// <https://html.spec.whatwg.org/multipage/#dom-img-decode>
     fn Decode(&self, cx: &mut JSContext) -> RootedPromise {
         // Step 1. Let promise be a new promise.
@@ -1853,6 +1934,22 @@ impl HTMLImageElementMethods<crate::DomTypeHolder> for HTMLImageElement {
 
     // https://html.spec.whatwg.org/multipage/#dom-img-border
     make_setter!(SetBorder, "border");
+
+    /// <https://drafts.csswg.org/cssom-view/#dom-htmlimageelement-x>
+    fn X(&self) -> i32 {
+        let node = self.upcast::<Node>();
+        self.owner_window()
+            .box_area_query_deprecated(node, BoxAreaType::Border, true)
+            .map_or(0, |rect| rect.origin.x.to_nearest_px())
+    }
+
+    /// <https://drafts.csswg.org/cssom-view/#dom-htmlimageelement-y>
+    fn Y(&self) -> i32 {
+        let node = self.upcast::<Node>();
+        self.owner_window()
+            .box_area_query_deprecated(node, BoxAreaType::Border, true)
+            .map_or(0, |rect| rect.origin.y.to_nearest_px())
+    }
 }
 
 impl VirtualMethods for HTMLImageElement {
@@ -1923,6 +2020,15 @@ impl VirtualMethods for HTMLImageElement {
 
                 if referrer_policy_state_changed {
                     self.update_the_image_data(cx);
+                }
+            },
+            &local_name!("loading") => {
+                if !self.is_lazy_loading() {
+                    if let Some((url, src, density)) = self.deferred_lazy_request.borrow_mut().take()
+                    {
+                        self.owner_document().unregister_lazy_image(self);
+                        self.start_image_request(cx, &src, density, &url);
+                    }
                 }
             },
             _ => {},
@@ -2001,6 +2107,9 @@ impl VirtualMethods for HTMLImageElement {
         let document = self.owner_document();
         if context.tree_connected {
             document.register_responsive_image(self);
+            if self.deferred_lazy_request.borrow().is_some() {
+                document.register_lazy_image(self);
+            }
         }
 
         let parent = self.upcast::<Node>().GetParentNode().unwrap();
@@ -2017,6 +2126,7 @@ impl VirtualMethods for HTMLImageElement {
         self.super_type().unwrap().unbind_from_tree(cx, context);
         let document = self.owner_document();
         document.unregister_responsive_image(self);
+        document.unregister_lazy_image(self);
 
         // Step 1. If oldParent is a picture element, then, count this as a relevant mutation for
         // removedNode.

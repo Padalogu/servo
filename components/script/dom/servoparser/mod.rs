@@ -63,7 +63,7 @@ use crate::dom::bindings::codegen::Bindings::ShadowRootBinding::{
 use crate::dom::bindings::inheritance::Castable;
 use crate::dom::bindings::refcounted::Trusted;
 use crate::dom::bindings::reflector::DomGlobal;
-use crate::dom::bindings::root::{Dom, DomRoot, MutNullableDom};
+use crate::dom::bindings::root::{Dom, DomRoot};
 use crate::dom::bindings::settings_stack::is_execution_stack_empty;
 use crate::dom::bindings::str::{DOMString, USVString};
 use crate::dom::characterdata::CharacterData;
@@ -84,7 +84,7 @@ use crate::dom::html::document_metadata::processingoptions::{
 };
 use crate::dom::html::htmlformelement::{FormControlElementHelpers, HTMLFormElement};
 use crate::dom::html::htmlimageelement::HTMLImageElement;
-use crate::dom::html::htmlscriptelement::{HTMLScriptElement, ScriptResult};
+use crate::dom::html::htmlscriptelement::{DomScriptElement, RootedScriptElement, ScriptResult};
 use crate::dom::html::htmltemplateelement::HTMLTemplateElement;
 use crate::dom::iterators::ShadowIncluding;
 use crate::dom::node::Node;
@@ -406,7 +406,7 @@ impl ServoParser {
     pub(crate) fn resume_with_pending_parsing_blocking_script(
         &self,
         cx: &mut JSContext,
-        script: &HTMLScriptElement,
+        script: &RootedScriptElement,
         result: ScriptResult,
     ) {
         assert!(self.suspended.get());
@@ -421,7 +421,7 @@ impl ServoParser {
         assert_eq!(script_nesting_level, 0);
 
         self.script_nesting_level.set(script_nesting_level + 1);
-        script.execute(cx, result);
+        script.as_script_element().execute(cx, result);
         self.script_nesting_level.set(script_nesting_level);
 
         if !self.suspended.get() && !self.aborted.get() {
@@ -738,7 +738,7 @@ impl ServoParser {
 
     fn tokenize<F>(&self, cx: &mut JSContext, feed: F)
     where
-        F: Fn(&mut JSContext, &Tokenizer) -> TokenizerResult<DomRoot<HTMLScriptElement>>,
+        F: Fn(&mut JSContext, &Tokenizer) -> TokenizerResult<RootedScriptElement>,
     {
         loop {
             assert!(!self.suspended.get());
@@ -764,10 +764,11 @@ impl ServoParser {
             let script_nesting_level = self.script_nesting_level.get();
 
             self.script_nesting_level.set(script_nesting_level + 1);
-            script.set_initial_script_text();
+            let script_el = script.as_script_element();
+            script_el.set_initial_script_text();
             let introduction_type_override =
                 (script_nesting_level > 0).then_some(IntroductionType::INJECTED_SCRIPT);
-            script.prepare(cx, introduction_type_override);
+            script_el.prepare(cx, introduction_type_override);
             self.script_nesting_level.set(script_nesting_level);
 
             if self.document.has_pending_parsing_blocking_script() {
@@ -883,7 +884,7 @@ impl Tokenizer {
         input: &BufferQueue,
         profiler_chan: ProfilerChan,
         profiler_metadata: TimerMetadata,
-    ) -> TokenizerResult<DomRoot<HTMLScriptElement>> {
+    ) -> TokenizerResult<RootedScriptElement> {
         match *self {
             Tokenizer::Html(ref tokenizer) => time_profile!(
                 ProfilerCategory::ScriptParseHTML,
@@ -1165,13 +1166,17 @@ impl ParserContext {
             },
             // Return the result of loading a media document given navigationParams and type.
             MediaType::Image | MediaType::AudioVideo => {
-                self.load_media_document(
-                    cx,
-                    parser.expect("Must have a parser for media"),
-                    media_type,
-                    &mime_type,
-                );
-                return;
+                if mime_type.type_() == mime::IMAGE && mime_type.suffix() == Some(mime::XML) {
+                    self.load_xml_document(cx, document);
+                } else {
+                    self.load_media_document(
+                        cx,
+                        parser.expect("Must have a parser for media"),
+                        media_type,
+                        &mime_type,
+                    );
+                    return;
+                }
             },
             MediaType::Font => {
                 let page = format!(
@@ -1838,7 +1843,7 @@ pub(crate) struct Sink {
     base_url: ServoUrl,
     document: Dom<Document>,
     current_line: Cell<u64>,
-    script: MutNullableDom<HTMLScriptElement>,
+    script: DomRefCell<Option<DomScriptElement>>,
     parsing_algorithm: ParsingAlgorithm,
     #[conditional_malloc_size_of]
     custom_element_reaction_stack: Rc<CustomElementReactionStack>,
@@ -2114,9 +2119,8 @@ impl TreeSink for Sink {
     }
 
     fn mark_script_already_started(&self, node: &Dom<Node>) {
-        let script = node.downcast::<HTMLScriptElement>();
-        if let Some(script) = script {
-            script.set_already_started(true)
+        if let Some(script) = RootedScriptElement::from_node(node) {
+            script.as_script_element().set_already_started(true);
         }
     }
 

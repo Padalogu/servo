@@ -19,9 +19,9 @@ interface SVGTransform {
   readonly attribute unrestricted float angle;
 
   [Throws] undefined setMatrix(optional DOMMatrix2DInit matrix = {});
-  undefined setTranslate(float tx, float ty);
-  undefined setScale(float sx, float sy);
-  undefined setRotate(float angle, float cx, float cy);
-  undefined setSkewX(float angle);
-  undefined setSkewY(float angle);
+  [Throws] undefined setTranslate(float tx, float ty);
+  [Throws] undefined setScale(float sx, float sy);
+  [Throws] undefined setRotate(float angle, float cx, float cy);
+  [Throws] undefined setSkewX(float angle);
+  [Throws] undefined setSkewY(float angle);
 };

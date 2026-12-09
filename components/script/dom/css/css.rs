@@ -4,7 +4,7 @@
 
 use cssparser::{Parser, serialize_identifier};
 use dom_struct::dom_struct;
-use js::context::JSContext;
+use js::context::{JSContext, NoGC};
 use script_bindings::codegen::GenericBindings::CSSBinding::PropertyDefinition;
 use script_bindings::reflector::Reflector;
 use style::stylesheets::supports_rule::{Declaration, parse_condition_or_declaration};
@@ -75,7 +75,11 @@ impl CSSMethods<crate::DomTypeHolder> for CSS {
     }
 
     /// <https://drafts.css-houdini.org/css-properties-values-api/#the-registerproperty-function>
-    fn RegisterProperty(window: &Window, property_definition: &PropertyDefinition) -> Fallible<()> {
+    fn RegisterProperty(
+        no_gc: &NoGC,
+        window: &Window,
+        property_definition: &PropertyDefinition,
+    ) -> Fallible<()> {
         use RegisterCustomPropertyResult::*;
         let result = window.layout_mut().stylist_mut().register_custom_property(
             &UrlExtraData(window.get_url().get_arc()),
@@ -89,7 +93,12 @@ impl CSSMethods<crate::DomTypeHolder> for CSS {
                 .as_deref(),
         );
         Err(match result {
-            SuccessfullyRegistered => return Ok(()),
+            SuccessfullyRegistered => {
+                let document = window.Document();
+                document.invalidate_stylesheets(no_gc);
+                document.invalidate_shadow_roots_stylesheets();
+                return Ok(());
+            },
             InvalidName |
             InvalidSyntax |
             InvalidInitialValue |

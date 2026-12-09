@@ -1181,9 +1181,13 @@ impl TexFormat {
                 TexFormat::DepthStencil |
                 TexFormat::Alpha |
                 TexFormat::Red |
+                TexFormat::RedInteger |
                 TexFormat::RG |
+                TexFormat::RGInteger |
                 TexFormat::RGB |
+                TexFormat::RGBInteger |
                 TexFormat::RGBA |
+                TexFormat::RGBAInteger |
                 TexFormat::Luminance |
                 TexFormat::LuminanceAlpha
         )

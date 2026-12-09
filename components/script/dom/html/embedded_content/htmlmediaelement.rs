@@ -535,7 +535,34 @@ impl HTMLMediaElement {
     }
 
     pub(crate) fn on_mse_buffers_updated(&self, cx: &mut JSContext) {
+        if let Some(ms) = self.attached_media_source.get() &&
+            ms.all_source_buffers_have_init_segment()
+        {
+            let (audio_count, video_count) = ms.track_counts();
+            self.populate_audio_tracks(cx, audio_count);
+            self.populate_video_tracks(cx, video_count);
+            if self.ready_state.get() == ReadyState::HaveNothing {
+                self.change_ready_state(cx, ReadyState::HaveMetadata);
+            }
+        }
         self.update_mse_ready_state(cx);
+    }
+
+    pub(crate) fn on_mse_empty_end_of_stream(&self, cx: &mut JSContext) -> bool {
+        if self.ready_state.get() < ReadyState::HaveMetadata || self.Paused() || self.seeking.get()
+        {
+            return false;
+        }
+        let dur = self.Duration();
+        if dur.is_finite() && dur >= 0.0 {
+            self.current_playback_position.set(dur);
+            self.official_playback_position.set(dur);
+        }
+        if let Some(ref player) = *self.player.borrow() {
+            let _ = player.lock().unwrap().pause();
+        }
+        self.end_of_playback_in_forwards_direction(cx);
+        true
     }
 
     pub(crate) fn on_mse_end_of_stream_error(&self, cx: &mut JSContext, error: MseEndOfStreamError) {
@@ -654,6 +681,13 @@ impl HTMLMediaElement {
         }
         if self.is_muted() {
             return true;
+        }
+        if self
+            .attached_media_source
+            .get()
+            .is_some_and(|ms| ms.has_audio_track())
+        {
+            return false;
         }
         self.ready_state.get() >= ReadyState::HaveMetadata &&
             self.audio_tracks_list
@@ -855,14 +889,10 @@ impl HTMLMediaElement {
         // Step 2. Let other cues be a list of cues, initialized to contain
         // all the cues of hidden and showing text tracks of the media element
         // that are not present in current cues.
-        let Some(text_tracks_list) = self.text_tracks_list.get() else {
-            return;
-        };
-        let Some((current_cues, other_cues)) =
-            self.current_and_other_cues(cx.no_gc(), &text_tracks_list)
-        else {
-            return;
-        };
+        let text_tracks_list = self.text_tracks_list.get();
+        let maybe_cues = text_tracks_list
+            .as_ref()
+            .and_then(|text_tracks_list| self.current_and_other_cues(cx.no_gc(), text_tracks_list));
         // Step 3. Let last time be the current playback position at the time
         // this algorithm was last run for this media element,
         // if this is not the first time it has run.
@@ -881,30 +911,32 @@ impl HTMLMediaElement {
         // Step 5. Remove all the cues in missed cues that are also in
         // the media element's list of newly introduced cues,
         // and then empty the element's list of newly introduced cues.
-        let missed_cues =
-            if playback_was_moved_monotonic_increase && let Some(last_time) = last_time {
-                let newly_introduced_cues: Vec<DomRoot<TextTrackCue>> =
-                    std::mem::take(&mut *self.newly_introduced_cues.safe_borrow_mut(cx.no_gc()))
-                        .iter()
-                        .map(|cue| cue.as_rooted())
-                        .collect();
-                other_cues
+        let missed_cues = if playback_was_moved_monotonic_increase &&
+            let Some(last_time) = last_time &&
+            let Some((_, ref other_cues)) = maybe_cues
+        {
+            let newly_introduced_cues: Vec<DomRoot<TextTrackCue>> =
+                std::mem::take(&mut *self.newly_introduced_cues.safe_borrow_mut(cx.no_gc()))
                     .iter()
-                    .filter(|cue| {
-                        cue.start_time() >= last_time &&
-                            cue.end_time() <= current_playback_position &&
-                            !newly_introduced_cues
-                                .iter()
-                                .any(|newly_cue| **newly_cue == ****cue)
-                    })
                     .map(|cue| cue.as_rooted())
-                    .collect()
-            } else {
-                self.newly_introduced_cues
-                    .safe_borrow_mut(cx.no_gc())
-                    .clear();
-                vec![]
-            };
+                    .collect();
+            other_cues
+                .iter()
+                .filter(|cue| {
+                    cue.start_time() >= last_time &&
+                        cue.end_time() <= current_playback_position &&
+                        !newly_introduced_cues
+                            .iter()
+                            .any(|newly_cue| **newly_cue == ****cue)
+                })
+                .map(|cue| cue.as_rooted())
+                .collect()
+        } else {
+            self.newly_introduced_cues
+                .safe_borrow_mut(cx.no_gc())
+                .clear();
+            vec![]
+        };
 
         // Step 6. If the time was reached through the usual monotonic increase of the current
         // playback position during normal playback, and if the user agent has not fired a
@@ -922,6 +954,11 @@ impl HTMLMediaElement {
         // Step 7. If all of the cues in current cues have their text track cue active flag set,
         // none of the cues in other cues have their text track cue active flag set,
         // and missed cues is empty, then return.
+        let (Some(text_tracks_list), Some((current_cues, other_cues))) =
+            (text_tracks_list, maybe_cues)
+        else {
+            return;
+        };
         if current_cues.iter().all(|cue| cue.is_active()) &&
             !other_cues.iter().any(|cue| cue.is_active()) &&
             missed_cues.is_empty()
@@ -1351,7 +1388,7 @@ impl HTMLMediaElement {
                 // > to fire an event named waiting at the element.
                 if was_potentially_playing &&
                     !self.ended_playback(LoopCondition::Included) &&
-                    !self.error.get().is_none() &&
+                    self.error.get().is_none() &&
                     !self.is_paused_for_user_interaction() &&
                     !self.is_paused_for_in_band_content()
                 {
@@ -1461,10 +1498,36 @@ impl HTMLMediaElement {
         // media element's node document when the src attribute was last
         // changed, which is why we need to pass the base URL in the task
         // right here.
+        let base_url = self.owner_document().base_url();
+        let (pre_resolved_ms_url, pre_resolved_ms) = if self.src_object.borrow().is_none() {
+            self.upcast::<Element>()
+                .get_attribute_string_value(&local_name!("src"))
+                .and_then(|src| {
+                    self.owner_document()
+                        .encoding_parse_a_url_with_base(&src, &base_url)
+                        .ok()
+                })
+                .and_then(|url| {
+                    if url.scheme() != "blob" {
+                        return None;
+                    }
+                    let mut lookup_url = url.clone();
+                    lookup_url.as_mut_url().set_fragment(None);
+                    self.global()
+                        .lookup_media_source_url(lookup_url.as_str())
+                        .map(|ms| (Some(url), Some(Dom::from_ref(&*ms))))
+                })
+                .unwrap_or((None, None))
+        } else {
+            (None, None)
+        };
+
         let task = MediaElementMicrotask::ResourceSelection {
             elem: Dom::from_ref(self),
             generation_id: self.generation_id.get(),
-            base_url: self.owner_document().base_url(),
+            base_url,
+            pre_resolved_ms_url,
+            pre_resolved_ms,
         };
 
         // FIXME(nox): This will later call the resource_selection_algorithm_sync
@@ -1475,7 +1538,12 @@ impl HTMLMediaElement {
     }
 
     /// <https://html.spec.whatwg.org/multipage/#concept-media-load-algorithm>
-    fn resource_selection_algorithm_sync(&self, cx: &mut JSContext, base_url: ServoUrl) {
+    fn resource_selection_algorithm_sync(
+        &self,
+        cx: &mut JSContext,
+        base_url: ServoUrl,
+        pre_resolved_ms: Option<(ServoUrl, DomRoot<MediaSource>)>,
+    ) {
         // TODO Step 5. If the media element's blocked-on-parser flag is false, then populate the
         // list of pending text tracks.
         // FIXME(ferjm): Implement blocked_on_parser logic
@@ -1539,7 +1607,7 @@ impl HTMLMediaElement {
             },
             Mode::Attribute(src) => {
                 // => "If mode is attribute"
-                self.load_from_src_attribute(cx, base_url, &src);
+                self.load_from_src_attribute(cx, base_url, &src, pre_resolved_ms);
             },
             Mode::Children(source) => {
                 // => "Otherwise (mode is children)""
@@ -1549,7 +1617,7 @@ impl HTMLMediaElement {
     }
 
     /// <https://html.spec.whatwg.org/multipage/#concept-media-load-algorithm>
-    fn load_from_src_object(&self, cx: &JSContext) {
+    fn load_from_src_object(&self, cx: &mut JSContext) {
         self.load_state.set(LoadState::LoadingFromSrcObject);
 
         // Step 9.object.1. Set the currentSrc attribute to the empty string.
@@ -1560,11 +1628,17 @@ impl HTMLMediaElement {
         // load failed.
         // Note that the resource fetch algorithm itself takes care of the cleanup in case
         // of failure itself.
-        self.resource_fetch_algorithm(cx, Resource::Object);
+        self.resource_fetch_algorithm(cx, Resource::Object, None);
     }
 
     /// <https://html.spec.whatwg.org/multipage/#concept-media-load-algorithm>
-    fn load_from_src_attribute(&self, cx: &JSContext, base_url: ServoUrl, src: &str) {
+    fn load_from_src_attribute(
+        &self,
+        cx: &mut JSContext,
+        base_url: ServoUrl,
+        src: &str,
+        pre_resolved_ms: Option<(ServoUrl, DomRoot<MediaSource>)>,
+    ) {
         self.load_state.set(LoadState::LoadingFromSrcAttribute);
 
         // Step 9.attribute.1. If the src attribute's value is the empty string, then end
@@ -1594,11 +1668,11 @@ impl HTMLMediaElement {
         // then the load failed.
         // Note that the resource fetch algorithm itself takes care
         // of the cleanup in case of failure itself.
-        self.resource_fetch_algorithm(cx, Resource::Url(url_record));
+        self.resource_fetch_algorithm(cx, Resource::Url(url_record), pre_resolved_ms);
     }
 
     /// <https://html.spec.whatwg.org/multipage/#concept-media-load-algorithm>
-    fn load_from_source_child(&self, cx: &JSContext, source: &HTMLSourceElement) {
+    fn load_from_source_child(&self, cx: &mut JSContext, source: &HTMLSourceElement) {
         self.load_state.set(LoadState::LoadingFromSourceChild);
 
         // Step 9.children.1. Let pointer be a position defined by two adjacent nodes in the media
@@ -1667,7 +1741,7 @@ impl HTMLMediaElement {
         // algorithm returns without aborting this one, then the load failed.
         // Note that the resource fetch algorithm itself takes care
         // of the cleanup in case of failure itself.
-        self.resource_fetch_algorithm(cx, Resource::Url(url_record));
+        self.resource_fetch_algorithm(cx, Resource::Url(url_record), None);
     }
 
     /// <https://html.spec.whatwg.org/multipage/#concept-media-load-algorithm>
@@ -1942,9 +2016,9 @@ impl HTMLMediaElement {
         let has_src_object = self.src_object.borrow().is_some();
         let deferred_url = self.resource_url.borrow().clone();
         if has_src_object {
-            self.resource_fetch_algorithm(cx, Resource::Object);
+            self.resource_fetch_algorithm(cx, Resource::Object, None);
         } else if let Some(url) = deferred_url {
-            self.resource_fetch_algorithm(cx, Resource::Url(url));
+            self.resource_fetch_algorithm(cx, Resource::Url(url), None);
         } else {
             self.network_state.set(NetworkState::Empty);
             self.delay_load_event(cx, false);
@@ -1952,7 +2026,12 @@ impl HTMLMediaElement {
     }
 
     /// <https://html.spec.whatwg.org/multipage/#concept-media-load-resource>
-    fn resource_fetch_algorithm(&self, cx: &JSContext, resource: Resource) {
+    fn resource_fetch_algorithm(
+        &self,
+        cx: &mut JSContext,
+        resource: Resource,
+        pre_resolved_ms: Option<(ServoUrl, DomRoot<MediaSource>)>,
+    ) {
         let document = self.owner_document();
         document.track_media_element(self);
         self.touch_media_activity();
@@ -1970,7 +2049,11 @@ impl HTMLMediaElement {
             Resource::Url(url) if url.scheme() == "blob" => {
                 let mut lookup_url = url.clone();
                 lookup_url.as_mut_url().set_fragment(None);
-                self.global().lookup_media_source_url(lookup_url.as_str())
+                self.global()
+                    .lookup_media_source_url(lookup_url.as_str())
+                    .or_else(|| {
+                        pre_resolved_ms.and_then(|(pre_url, ms)| (pre_url == *url).then_some(ms))
+                    })
             },
             _ => None,
         };
@@ -2037,6 +2120,7 @@ impl HTMLMediaElement {
             if let Some(ref player) = *self.player.borrow() {
                 ms.sync_to_player(player);
             }
+            self.delay_load_event(cx, false);
             return;
         }
 
@@ -2139,6 +2223,8 @@ impl HTMLMediaElement {
                 // Step 7. Set the element's delaying-the-load-event flag to false. This stops
                 // delaying the load event.
                 this.delay_load_event(cx, false);
+
+                this.detach_media_source();
 
                 this.update_keep_alive();
             }));
@@ -2999,20 +3085,18 @@ impl HTMLMediaElement {
         }
     }
 
-    fn playback_metadata_updated(
-        &self,
-        cx: &mut JSContext,
-        metadata: &servo_media::player::metadata::Metadata,
-    ) {
-        // The following steps should be run once on the initial `metadata` signal from the media
-        // engine.
-        if self.ready_state.get() != ReadyState::HaveNothing {
+    fn populate_audio_tracks(&self, cx: &mut JSContext, track_count: usize) {
+        if track_count == 0 ||
+            self.audio_tracks_list
+                .get()
+                .is_some_and(|tracks| tracks.len() > 0)
+        {
             return;
         }
 
         // https://html.spec.whatwg.org/multipage/#media-data-processing-steps-list
         // => "If the media resource is found to have an audio track"
-        for (i, _track) in metadata.audio_tracks.iter().enumerate() {
+        for i in 0..track_count {
             let audio_track_list = self.AudioTracks(cx);
 
             // Step 1. Create an AudioTrack object to represent the audio track.
@@ -3077,9 +3161,19 @@ impl HTMLMediaElement {
                 .upcast::<Event>()
                 .fire(cx, audio_track_list.upcast::<EventTarget>());
         }
+    }
+
+    fn populate_video_tracks(&self, cx: &mut JSContext, track_count: usize) {
+        if track_count == 0 ||
+            self.video_tracks_list
+                .get()
+                .is_some_and(|tracks| tracks.len() > 0)
+        {
+            return;
+        }
 
         // => "If the media resource is found to have a video track"
-        for (i, _track) in metadata.video_tracks.iter().enumerate() {
+        for i in 0..track_count {
             let video_track_list = self.VideoTracks(cx);
 
             // Step 1. Create a VideoTrack object to represent the video track.
@@ -3145,6 +3239,52 @@ impl HTMLMediaElement {
                 .upcast::<Event>()
                 .fire(cx, video_track_list.upcast::<EventTarget>());
         }
+    }
+
+    fn playback_metadata_updated(
+        &self,
+        cx: &mut JSContext,
+        metadata: &servo_media::player::metadata::Metadata,
+    ) {
+        // The following steps should be run once on the initial `metadata` signal from the media
+        // engine; MSE elements can receive player metadata after `on_mse_buffers_updated` already
+        // advanced `ready_state`.
+        if self.ready_state.get() != ReadyState::HaveNothing {
+            if self.attached_media_source.get().is_some() {
+                self.populate_audio_tracks(cx, metadata.audio_tracks.len());
+                self.populate_video_tracks(cx, metadata.video_tracks.len());
+                if metadata.width > 0 &&
+                    metadata.height > 0 &&
+                    let Some(video_element) = self.downcast::<HTMLVideoElement>()
+                {
+                    if video_element.set_natural_dimensions(
+                        cx.no_gc(),
+                        Some(metadata.width),
+                        Some(metadata.height),
+                    ) {
+                        self.queue_media_element_task_to_fire_event(atom!("resize"));
+                    }
+                }
+                let global = self.global();
+                let window = global.as_window();
+                window.Navigator(cx).MediaSession(cx).update_title(
+                    metadata
+                        .title
+                        .clone()
+                        .unwrap_or(window.get_url().into_string()),
+                );
+                if self.paused_by_throttle.get() && !self.should_pause_when_throttled() {
+                    self.paused_by_throttle.set(false);
+                    if self.Paused() {
+                        self.internal_play_steps(cx);
+                    }
+                }
+            }
+            return;
+        }
+
+        self.populate_audio_tracks(cx, metadata.audio_tracks.len());
+        self.populate_video_tracks(cx, metadata.video_tracks.len());
 
         // => "Once enough of the media data has been fetched to determine the duration..."
 
@@ -3169,7 +3309,7 @@ impl HTMLMediaElement {
         // in principle infinite), update the duration attribute to the value positive Infinity.
         // Note: The user agent will queue a media element task given the media element to fire an
         // event named durationchange at the element at this point.
-        if let Some(ms) = self.attached_media_source.get() {
+        let should_fire_durationchange = if let Some(ms) = self.attached_media_source.get() {
             if mse_debug_enabled() {
                 eprintln!(
                     "[mse-debug] HTMLMediaElement::playback_metadata_updated duration={:?}, {}x{}, audio={}, video={}",
@@ -3187,15 +3327,21 @@ impl HTMLMediaElement {
                     ms.set_duration_from_media(normalized);
                 }
             }
-            self.duration.set(ms.current_duration());
+            let next_dur = ms.current_duration();
+            let changed = self.duration.get().to_bits() != next_dur.to_bits();
+            self.duration.set(next_dur);
+            changed
         } else {
             self.duration.set(
                 metadata
                     .duration
                     .map_or(f64::INFINITY, |duration| duration.as_secs_f64()),
             );
+            true
+        };
+        if should_fire_durationchange {
+            self.queue_media_element_task_to_fire_event(atom!("durationchange"));
         }
-        self.queue_media_element_task_to_fire_event(atom!("durationchange"));
 
         // Step 5. For video elements, set the videoWidth and videoHeight attributes, and queue a
         // media element task given the media element to fire an event named resize at the media
@@ -3210,7 +3356,9 @@ impl HTMLMediaElement {
         }
 
         // Step 6. Set the readyState attribute to HAVE_METADATA.
-        self.change_ready_state(cx, ReadyState::HaveMetadata);
+        if self.ready_state.get() < ReadyState::HaveMetadata {
+            self.change_ready_state(cx, ReadyState::HaveMetadata);
+        }
         self.update_mse_ready_state(cx);
 
         // Step 7. Let jumped be false.
@@ -3431,14 +3579,26 @@ impl HTMLMediaElement {
     fn playback_seek_done(&self, cx: &JSContext, position: f64) {
         // If the seek was initiated by script or by the user agent itself continue with the
         // following steps, otherwise abort.
+        const MSE_SEEK_DONE_TOLERANCE: f64 = 2.0;
         let target = self.current_seek_position.get();
         let delta = (position - target).abs();
         let mse_keyframe_match = self.attached_media_source.get().is_some_and(|ms| {
-            target.is_finite() &&
-                position.is_finite() &&
-                position <= target + SEEK_POSITION_THRESHOLD &&
+            if !target.is_finite() ||
+                !position.is_finite() ||
+                position > target + SEEK_POSITION_THRESHOLD
+            {
+                return false;
+            }
+            if position <= target + MSE_SEEK_DONE_TOLERANCE &&
                 ms.seek_keyframe_floor(target)
-                    .is_some_and(|kf_start| position + SEEK_POSITION_THRESHOLD >= kf_start)
+                    .is_some_and(|kf_start| position + MSE_SEEK_DONE_TOLERANCE >= kf_start)
+            {
+                return true;
+            }
+            let dur = self.Duration();
+            dur.is_finite() &&
+                dur - target <= SEEK_POSITION_THRESHOLD &&
+                (dur - position).abs() <= MSE_SEEK_DONE_TOLERANCE
         });
         if !self.seeking.get() || (delta > SEEK_POSITION_THRESHOLD && !mse_keyframe_match) {
             return;
@@ -4111,11 +4271,14 @@ impl HTMLMediaElementMethods<crate::DomTypeHolder> for HTMLMediaElement {
     }
 
     /// <https://html.spec.whatwg.org/multipage/#dom-media-currenttime>
-    fn SetCurrentTime(&self, _cx: &mut JSContext, time: Finite<f64>) {
+    fn SetCurrentTime(&self, cx: &mut JSContext, time: Finite<f64>) {
         if self.ready_state.get() == ReadyState::HaveNothing {
             self.default_playback_start_position.set(*time);
         } else {
             self.seek(*time, /* approximate_for_speed */ false);
+            if self.seeking.get() {
+                self.update_mse_ready_state(cx);
+            }
         }
     }
 
@@ -4447,6 +4610,9 @@ pub(crate) enum MediaElementMicrotask {
         generation_id: u32,
         #[no_trace]
         base_url: ServoUrl,
+        #[no_trace]
+        pre_resolved_ms_url: Option<ServoUrl>,
+        pre_resolved_ms: Option<Dom<MediaSource>>,
     },
     PauseIfNotInDocument {
         elem: Dom<HTMLMediaElement>,
@@ -4482,9 +4648,15 @@ impl MicrotaskRunnable for MediaElementMicrotask {
                 ref elem,
                 generation_id,
                 ref base_url,
+                ref pre_resolved_ms_url,
+                ref pre_resolved_ms,
             } => {
                 if generation_id == elem.generation_id.get() {
-                    elem.resource_selection_algorithm_sync(cx, base_url.clone());
+                    let pre_resolved = pre_resolved_ms_url
+                        .as_ref()
+                        .zip(pre_resolved_ms.as_ref())
+                        .map(|(url, ms)| (url.clone(), DomRoot::from_ref(&**ms)));
+                    elem.resource_selection_algorithm_sync(cx, base_url.clone(), pre_resolved);
                 }
             },
             // https://html.spec.whatwg.org/multipage/#playing-the-media-resource:remove-an-element-from-a-document

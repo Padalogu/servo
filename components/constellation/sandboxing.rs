@@ -277,6 +277,10 @@ fn setup_common<C: CommandMethods>(command: &mut C, token: String) {
     if let Ok(value) = env::var("RUST_LOG") {
         C::env(command, "RUST_LOG", value);
     }
+
+    if let Ok(value) = env::var("ROVELO_LOG_FILE") {
+        C::env(command, "ROVELO_LOG_FILE", value);
+    }
 }
 
 /// A trait to unify commands launched as multiprocess with or without a sandbox.

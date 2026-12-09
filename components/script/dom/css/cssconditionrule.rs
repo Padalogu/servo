@@ -9,6 +9,7 @@ use servo_arc::Arc;
 use style::shared_lock::{Locked, SharedRwLock, SharedRwLockReadGuard};
 use style::stylesheets::CssRules as StyleCssRules;
 
+use super::csscontainerrule::CSSContainerRule;
 use super::cssgroupingrule::CSSGroupingRule;
 use super::cssmediarule::CSSMediaRule;
 use super::cssstylesheet::CSSStyleSheet;
@@ -57,6 +58,10 @@ impl CSSConditionRule {
         self.css_grouping_rule.update_rules(&rules, guard);
         *self.rules.borrow_mut() = rules;
     }
+
+    pub(crate) fn deparent_children(&self) {
+        self.css_grouping_rule.deparent_children();
+    }
 }
 
 impl CSSConditionRuleMethods<crate::DomTypeHolder> for CSSConditionRule {
@@ -65,6 +70,8 @@ impl CSSConditionRuleMethods<crate::DomTypeHolder> for CSSConditionRule {
         if let Some(rule) = self.downcast::<CSSMediaRule>() {
             rule.get_condition_text()
         } else if let Some(rule) = self.downcast::<CSSSupportsRule>() {
+            rule.get_condition_text()
+        } else if let Some(rule) = self.downcast::<CSSContainerRule>() {
             rule.get_condition_text()
         } else {
             unreachable!()

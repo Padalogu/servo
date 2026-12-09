@@ -15,7 +15,7 @@ pub(crate) mod base {
     pub(crate) use js::gc::RootedVec;
     pub(crate) use js::jsapi::{
         CheckedUnwrapStatic, GetNonCCWObjectGlobal, HandleValue as RawHandleValue,
-        HandleValueArray, Heap, IsCallable, JSObject, Value,
+        HandleValueArray, Heap, IsArrayBufferViewShared, IsCallable, JSObject, Value,
     };
     pub(crate) use js::jsval::{JSVal, NullValue, ObjectOrNullValue, ObjectValue, UndefinedValue};
     pub(crate) use js::panic::maybe_resume_unwind;

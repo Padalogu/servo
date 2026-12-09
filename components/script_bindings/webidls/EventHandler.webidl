@@ -160,6 +160,8 @@ partial interface mixin GlobalEventHandlers {
            attribute EventHandler onpointercancel;
            attribute EventHandler onpointerout;
            attribute EventHandler onpointerleave;
+           attribute EventHandler ongotpointercapture;
+           attribute EventHandler onlostpointercapture;
 };
 
 // https://w3c.github.io/touch-events/#extensions-to-the-globaleventhandlers-mixin

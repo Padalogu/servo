@@ -354,11 +354,12 @@ impl Font {
         data: Option<FontData>,
         synthesized_small_caps: Option<FontRef>,
     ) -> Result<Font, &'static str> {
+        let template_already_bold = template.descriptor().weight.1 >= FontWeight::BOLD_THRESHOLD;
         let synthetic_bold = {
             let is_bold = descriptor.weight >= FontWeight::BOLD_THRESHOLD;
             let allows_synthetic_bold = matches!(descriptor.synthesis_weight, FontSynthesis::Auto);
 
-            is_bold && allows_synthetic_bold
+            is_bold && allows_synthetic_bold && !template_already_bold
         };
 
         let handle = PlatformFont::new_from_template(
@@ -403,7 +404,28 @@ impl Font {
     }
 
     pub fn metrics(&self) -> &Arc<FontMetrics> {
-        self.metrics.get_or_init(|| Arc::new(self.handle.metrics()))
+        self.metrics.get_or_init(|| {
+            let mut metrics = self.handle.metrics();
+            let template_descriptor = self.template.descriptor();
+            let em_size = self.descriptor.pt_size;
+            let mut has_override = false;
+            if let Some(ascent_override) = template_descriptor.ascent_override() {
+                metrics.ascent = em_size.scale_by(ascent_override);
+                has_override = true;
+            }
+            if let Some(descent_override) = template_descriptor.descent_override() {
+                metrics.descent = em_size.scale_by(descent_override);
+                has_override = true;
+            }
+            if let Some(line_gap_override) = template_descriptor.line_gap_override() {
+                metrics.leading = em_size.scale_by(line_gap_override);
+                has_override = true;
+            }
+            if has_override {
+                metrics.line_gap = metrics.ascent + metrics.descent + metrics.leading;
+            }
+            Arc::new(metrics)
+        })
     }
 
     pub(crate) fn webrender_font_instance_flags(&self) -> FontInstanceFlags {
@@ -522,9 +544,15 @@ struct ShapeCacheEntry {
 impl Font {
     #[servo_tracing::instrument(name = "Font::shape_text", skip_all)]
     pub fn shape_text(&self, text: &str, options: &ShapingOptions) -> Arc<ShapedText> {
-        let font_features =
-            compute_used_font_features(options, self.template.borrow().font_face_rule.as_deref())
-                .collect();
+        let font_features = {
+            let template = self.template.borrow();
+            compute_used_font_features(
+                options,
+                &template.descriptor,
+                template.font_face_rule.as_deref(),
+            )
+            .collect()
+        };
         let lookup_key = ShapeCacheEntry {
             text: text.to_owned(),
             letter_spacing: options.letter_spacing,
@@ -1188,7 +1216,18 @@ fn compute_variations(
     // We choose to set "opsz" to the font size if it's not already set elsewhere. This is the easiest
     // at the end of this function, so we move this step down.
 
-    if let Some(font_face_rule) = &font_face_rule {
+    let template_descriptor = template.descriptor();
+    if let Some(extras) = template_descriptor
+        .extras
+        .as_ref()
+        .filter(|extras| !extras.variation_settings.is_empty())
+    {
+        extras
+            .variation_settings
+            .iter()
+            .copied()
+            .for_each(&mut add_variation);
+    } else if let Some(font_face_rule) = &font_face_rule {
         // Step 6. If the font is defined via an @font-face rule, the font variations implied by the font-variation-settings
         // descriptor in the @font-face rule are applied.
         if let Some(variation_settings) =
@@ -1217,25 +1256,49 @@ fn compute_variations(
     //
     // If the selected font is defined in an @font-face rule, then the values applied at this step should be clamped
     // to the value of the font-weight, font-width, and font-style descriptors in that @font-face rule.
-    // TODO: Clamp weight/width to the descriptors from the @font-face rule, if any
+    let clamped_weight = template_descriptor
+        .extras
+        .as_ref()
+        .and_then(|extras| extras.clamped_weight.as_ref())
+        .map(|range| descriptor.weight.value().clamp(range.0.value(), range.1.value()))
+        .unwrap_or_else(|| descriptor.weight.value());
     add_variation(FontVariation {
         tag: Tag::new(b"wght").to_u32(),
-        value: descriptor.weight.value(),
+        value: clamped_weight,
     });
 
+    let clamped_width = template_descriptor
+        .extras
+        .as_ref()
+        .and_then(|extras| extras.clamped_width.as_ref())
+        .map(|range| {
+            descriptor
+                .width
+                .0
+                .to_float()
+                .clamp(range.0.0.to_float(), range.1.0.to_float())
+        })
+        .unwrap_or_else(|| descriptor.width.0.to_float());
     add_variation(FontVariation {
         tag: Tag::new(b"wdth").to_u32(),
-        value: descriptor.width.0.to_float(),
+        value: clamped_width,
     });
 
     if variation_axes.intersects(VariationAxes::ITAL | VariationAxes::SLNT) {
-        let clamped_font_style = font_face_rule
+        let computed_style_range = template_descriptor
+            .extras
             .as_ref()
-            .and_then(|font_face_rule| font_face_rule.descriptors.font_style.as_ref())
-            .map(|font_style_range| {
-                let computed_font_style_range =
-                    font_style_range.compute().expect("never returns None");
-
+            .and_then(|extras| extras.clamped_style.clone())
+            .or_else(|| {
+                font_face_rule
+                    .as_ref()
+                    .and_then(|font_face_rule| font_face_rule.descriptors.font_style.as_ref())
+                    .map(|font_style_range| {
+                        font_style_range.compute().expect("never returns None")
+                    })
+            });
+        let clamped_font_style = computed_style_range
+            .map(|computed_font_style_range| {
                 if computed_font_style_range.0 == FontStyle::ITALIC {
                     debug_assert_eq!(computed_font_style_range.1, FontStyle::ITALIC);
                     return FontStyle::ITALIC;

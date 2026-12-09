@@ -4,13 +4,14 @@
 
 use std::cell::Cell;
 
-use euclid::Size2D;
+use euclid::{SideOffsets2D, Size2D};
 use paint_api::display_list::{
-    AxesScrollSensitivity, ScrollTree, ScrollType, ScrollableNodeInfo, SpatialTreeNodeInfo,
-    TouchAction,
+    AxesScrollSensitivity, ScrollSnapArea, ScrollSnapAxisAlignment, ScrollSnapContainerInfo,
+    ScrollSnapStop, ScrollSnapStrictness, ScrollTree, ScrollType, ScrollableNodeInfo,
+    SnapScrollIntent, SpatialTreeNodeInfo, TouchAction,
 };
 use servo_base::id::ScrollTreeNodeId;
-use webrender_api::units::LayoutVector2D;
+use webrender_api::units::{LayoutPoint, LayoutRect, LayoutVector2D};
 use webrender_api::{ExternalScrollId, PipelineId, ScrollLocation};
 
 fn add_mock_scroll_node(tree: &mut ScrollTree) -> (ScrollTreeNodeId, ExternalScrollId) {
@@ -38,6 +39,7 @@ fn add_mock_scroll_node(tree: &mut ScrollTree) -> (ScrollTreeNodeId, ExternalScr
             touch_action: TouchAction::Auto,
             offset: LayoutVector2D::zero(),
             offset_changed: Cell::new(false),
+            scroll_snap_info: None,
         }),
     );
     (scroll_node_id, external_id)
@@ -106,6 +108,7 @@ fn test_scroll_tree_simple_scroll_chaining() {
             touch_action: TouchAction::Auto,
             offset: LayoutVector2D::zero(),
             offset_changed: Cell::new(false),
+            scroll_snap_info: None,
         }),
     );
 
@@ -215,5 +218,196 @@ fn test_scroll_tree_chain_through_overflow_hidden() {
     assert_eq!(
         scroll_tree.get_node(overflow_hidden_id).offset(),
         Some(LayoutVector2D::new(0.0, 0.0))
+    );
+}
+
+#[test]
+fn test_scroll_snap_mandatory_directional_and_stop_always() {
+    let mut scroll_tree = ScrollTree::default();
+    let pipeline_id = PipelineId(0, 0);
+    let external_id = ExternalScrollId(1, pipeline_id);
+    let snap_areas = vec![
+        ScrollSnapArea {
+            rect: LayoutRect::from_origin_and_size(
+                LayoutPoint::new(0.0, 0.0),
+                Size2D::new(400.0, 50.0),
+            ),
+            align_x: ScrollSnapAxisAlignment::None,
+            align_y: ScrollSnapAxisAlignment::Start,
+            stop: ScrollSnapStop::Normal,
+        },
+        ScrollSnapArea {
+            rect: LayoutRect::from_origin_and_size(
+                LayoutPoint::new(0.0, 100.0),
+                Size2D::new(400.0, 50.0),
+            ),
+            align_x: ScrollSnapAxisAlignment::None,
+            align_y: ScrollSnapAxisAlignment::Start,
+            stop: ScrollSnapStop::Always,
+        },
+        ScrollSnapArea {
+            rect: LayoutRect::from_origin_and_size(
+                LayoutPoint::new(0.0, 200.0),
+                Size2D::new(400.0, 50.0),
+            ),
+            align_x: ScrollSnapAxisAlignment::None,
+            align_y: ScrollSnapAxisAlignment::Start,
+            stop: ScrollSnapStop::Normal,
+        },
+    ];
+    let node_id = scroll_tree.add_scroll_tree_node(
+        None,
+        SpatialTreeNodeInfo::Scroll(ScrollableNodeInfo {
+            external_id,
+            content_rect: Size2D::new(400.0, 2000.0).into(),
+            clip_rect: Size2D::new(400.0, 400.0).into(),
+            scroll_sensitivity: AxesScrollSensitivity {
+                x: ScrollType::Script | ScrollType::InputEvents,
+                y: ScrollType::Script | ScrollType::InputEvents,
+            },
+            touch_action: TouchAction::Auto,
+            offset: LayoutVector2D::zero(),
+            offset_changed: Cell::new(false),
+            scroll_snap_info: Some(ScrollSnapContainerInfo {
+                x_strictness: ScrollSnapStrictness::None,
+                y_strictness: ScrollSnapStrictness::Mandatory,
+                scroll_padding: SideOffsets2D::zero(),
+                snap_areas,
+            }),
+        }),
+    );
+
+    // Small directional scroll must advance to next snap point ahead (100.0).
+    let (scrolled_id, offset) = scroll_tree
+        .scroll_node_or_ancestor(
+            external_id,
+            ScrollLocation::Delta(LayoutVector2D::new(0.0, 10.0)),
+            ScrollType::InputEvents,
+        )
+        .unwrap();
+    assert_eq!(scrolled_id, external_id);
+    assert_eq!(offset, LayoutVector2D::new(0.0, 100.0));
+
+    // Reset to 0, then large directional scroll must stop at `scroll-snap-stop: always` (100.0).
+    scroll_tree.reset_all_scroll_offsets();
+    let (_, offset) = scroll_tree
+        .scroll_node_or_ancestor(
+            external_id,
+            ScrollLocation::Delta(LayoutVector2D::new(0.0, 300.0)),
+            ScrollType::InputEvents,
+        )
+        .unwrap();
+    assert_eq!(offset, LayoutVector2D::new(0.0, 100.0));
+
+    // TargetOnly scroll ignores `scroll-snap-stop: always` and picks closest (200.0).
+    let target_snapped = scroll_tree.compute_snapped_offset_for_node(
+        external_id,
+        LayoutVector2D::new(0.0, 260.0),
+        SnapScrollIntent::TargetOnly,
+    );
+    assert_eq!(target_snapped, LayoutVector2D::new(0.0, 200.0));
+    assert_eq!(scroll_tree.get_node(node_id).offset(), Some(offset));
+}
+
+#[test]
+fn test_scroll_snap_mandatory_initial_snap_and_proximity() {
+    let mut scroll_tree = ScrollTree::default();
+    let pipeline_id = PipelineId(0, 0);
+    let mandatory_id = ExternalScrollId(1, pipeline_id);
+    scroll_tree.add_scroll_tree_node(
+        None,
+        SpatialTreeNodeInfo::Scroll(ScrollableNodeInfo {
+            external_id: mandatory_id,
+            content_rect: Size2D::new(500.0, 2000.0).into(),
+            clip_rect: Size2D::new(500.0, 500.0).into(),
+            scroll_sensitivity: AxesScrollSensitivity {
+                x: ScrollType::Script,
+                y: ScrollType::Script,
+            },
+            touch_action: TouchAction::Auto,
+            offset: LayoutVector2D::zero(),
+            offset_changed: Cell::new(false),
+            scroll_snap_info: Some(ScrollSnapContainerInfo {
+                x_strictness: ScrollSnapStrictness::None,
+                y_strictness: ScrollSnapStrictness::Mandatory,
+                scroll_padding: SideOffsets2D::new(10.0, 0.0, 0.0, 0.0),
+                snap_areas: vec![ScrollSnapArea {
+                    rect: LayoutRect::from_origin_and_size(
+                        LayoutPoint::new(0.0, 410.0),
+                        Size2D::new(200.0, 100.0),
+                    ),
+                    align_x: ScrollSnapAxisAlignment::None,
+                    align_y: ScrollSnapAxisAlignment::Start,
+                    stop: ScrollSnapStop::Normal,
+                }],
+            }),
+        }),
+    );
+
+    let updated = scroll_tree.snap_mandatory_nodes();
+    assert_eq!(
+        updated,
+        vec![(mandatory_id, LayoutVector2D::new(0.0, 400.0))]
+    );
+
+    let proximity_id = ExternalScrollId(2, pipeline_id);
+    scroll_tree.add_scroll_tree_node(
+        None,
+        SpatialTreeNodeInfo::Scroll(ScrollableNodeInfo {
+            external_id: proximity_id,
+            content_rect: Size2D::new(600.0, 2000.0).into(),
+            clip_rect: Size2D::new(600.0, 600.0).into(),
+            scroll_sensitivity: AxesScrollSensitivity {
+                x: ScrollType::Script,
+                y: ScrollType::Script,
+            },
+            touch_action: TouchAction::Auto,
+            offset: LayoutVector2D::zero(),
+            offset_changed: Cell::new(false),
+            scroll_snap_info: Some(ScrollSnapContainerInfo {
+                x_strictness: ScrollSnapStrictness::None,
+                y_strictness: ScrollSnapStrictness::Proximity,
+                scroll_padding: SideOffsets2D::zero(),
+                snap_areas: vec![
+                    ScrollSnapArea {
+                        rect: LayoutRect::from_origin_and_size(
+                            LayoutPoint::new(0.0, 0.0),
+                            Size2D::new(300.0, 300.0),
+                        ),
+                        align_x: ScrollSnapAxisAlignment::None,
+                        align_y: ScrollSnapAxisAlignment::Start,
+                        stop: ScrollSnapStop::Normal,
+                    },
+                    ScrollSnapArea {
+                        rect: LayoutRect::from_origin_and_size(
+                            LayoutPoint::new(0.0, 500.0),
+                            Size2D::new(300.0, 300.0),
+                        ),
+                        align_x: ScrollSnapAxisAlignment::None,
+                        align_y: ScrollSnapAxisAlignment::Start,
+                        stop: ScrollSnapStop::Normal,
+                    },
+                ],
+            }),
+        }),
+    );
+
+    // 250px is outside proximity threshold -> does not snap.
+    assert_eq!(
+        scroll_tree.compute_snapped_offset_for_node(
+            proximity_id,
+            LayoutVector2D::new(0.0, 250.0),
+            SnapScrollIntent::TargetOnly,
+        ),
+        LayoutVector2D::new(0.0, 250.0)
+    );
+    // 450px is within threshold of 500px -> snaps to 500px.
+    assert_eq!(
+        scroll_tree.compute_snapped_offset_for_node(
+            proximity_id,
+            LayoutVector2D::new(0.0, 450.0),
+            SnapScrollIntent::TargetOnly,
+        ),
+        LayoutVector2D::new(0.0, 500.0)
     );
 }

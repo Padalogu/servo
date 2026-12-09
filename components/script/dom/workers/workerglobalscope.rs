@@ -73,6 +73,7 @@ use crate::dom::bindings::str::{DOMString, USVString};
 use crate::dom::bindings::trace::HashMapTracedValues;
 use crate::dom::bindings::utils::define_all_exposed_interfaces;
 use crate::dom::crypto::Crypto;
+use crate::dom::css::fontfaceset::FontFaceSet;
 use crate::dom::csp::{GlobalCspReporting, Violation, parse_csp_list_from_metadata};
 #[cfg(feature = "devtools")]
 use crate::dom::debugger::debuggerglobalscope::DebuggerGlobalScope;
@@ -381,6 +382,9 @@ pub(crate) struct WorkerGlobalScope {
     /// <https://w3c.github.io/ServiceWorker/#global-caches-attribute>
     caches: MutNullableDom<CacheStorage>,
 
+    /// <https://drafts.csswg.org/css-font-loading/#dom-fontfacesource-fonts>
+    fonts: MutNullableDom<FontFaceSet>,
+
     /// The [`TaskManager`] for this [`WorkerGlobalScope`].
     #[conditional_malloc_size_of]
     task_manager: Rc<TaskManager>,
@@ -441,6 +445,7 @@ impl WorkerGlobalScope {
                 init.unminify_js,
             ),
             caches: Default::default(),
+            fonts: Default::default(),
             worker_id: init.worker_id,
             worker_name: worker_name.traced(),
             worker_type,
@@ -1030,6 +1035,15 @@ impl WorkerGlobalScopeMethods<crate::DomTypeHolder> for WorkerGlobalScope {
     fn Caches(&self, cx: &mut JSContext) -> DomRoot<CacheStorage> {
         self.caches
             .or_init(|| CacheStorage::new(cx, self.upcast::<GlobalScope>()))
+    }
+
+    /// <https://drafts.csswg.org/css-font-loading/#dom-fontfacesource-fonts>
+    fn Fonts(&self, cx: &mut JSContext) -> DomRoot<FontFaceSet> {
+        self.fonts.or_init(|| {
+            let font_face_set = FontFaceSet::new(cx, self.upcast::<GlobalScope>(), None);
+            font_face_set.fulfill_ready_promise_if_needed(cx);
+            font_face_set
+        })
     }
 
     /// <https://html.spec.whatwg.org/multipage/#dom-windowtimers-clearinterval>

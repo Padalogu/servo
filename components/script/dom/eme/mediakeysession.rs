@@ -223,14 +223,14 @@ impl MediaKeySession {
             }));
     }
 
-    fn queue_key_statuses_change_event(&self) {
+    fn queue_key_statuses_change_event(&self, allow_when_closed: bool) {
         let this = Trusted::new(self);
         self.global()
             .task_manager()
             .dom_manipulation_task_source()
             .queue(task!(eme_keystatuseschange: move |cx| {
                 let this = this.root();
-                if this.closing_or_closed.get() {
+                if !allow_when_closed && this.closing_or_closed.get() {
                     return;
                 }
                 this.upcast::<EventTarget>()
@@ -238,14 +238,20 @@ impl MediaKeySession {
             }));
     }
 
-    fn release_session_keys(&self) {
+    fn release_session_keys(&self, clear_statuses: bool) -> bool {
         let _ = std::mem::take(&mut *self.owned_kids.borrow_mut());
         let session_id = self.session_id.borrow().clone();
         if !session_id.is_empty() {
             self.media_keys.clearkey_store().remove_session(&session_id);
         }
-        self.key_statuses.mark_all_released();
+        let had_keys = if clear_statuses {
+            self.key_statuses.clear()
+        } else {
+            self.key_statuses.mark_all_released();
+            false
+        };
         self.media_keys.notify_keys_updated();
+        had_keys
     }
 }
 
@@ -332,6 +338,13 @@ impl MediaKeySessionMethods<crate::DomTypeHolder> for MediaKeySession {
             );
             return promise;
         }
+        if self.session_type != MediaKeySessionType::Persistent_license {
+            promise.reject_error(
+                cx,
+                Error::Type(c"load() requires a persistent session type".to_owned()),
+            );
+            return promise;
+        }
         if session_id.is_empty() {
             promise.reject_error(cx, Error::Type(c"sessionId must not be empty".to_owned()));
             return promise;
@@ -359,6 +372,13 @@ impl MediaKeySessionMethods<crate::DomTypeHolder> for MediaKeySession {
         }
 
         let bytes = get_buffer_source_copy((&response).into());
+        if bytes.len() > 64 * 1024 {
+            promise.reject_error(
+                cx,
+                Error::Type(c"License response exceeds 64KiB limit".to_owned()),
+            );
+            return promise;
+        }
         let keys = match parse_clearkey_jwk_set(&bytes) {
             Ok(keys) => keys,
             Err(err) => {
@@ -387,23 +407,33 @@ impl MediaKeySessionMethods<crate::DomTypeHolder> for MediaKeySession {
         self.media_keys.notify_keys_updated();
 
         promise.resolve_native(cx, &());
-        self.queue_key_statuses_change_event();
+        self.queue_key_statuses_change_event(false);
         promise
     }
 
     /// <https://w3c.github.io/encrypted-media/#dom-mediakeysession-close>
     fn Close(&self, cx: &mut CurrentRealm) -> RootedPromise {
         let promise = Promise::new_in_realm(cx);
+        if !self.callable_init.get() {
+            promise.reject_error(
+                cx,
+                Error::InvalidState(Some("MediaKeySession is not initialized".into())),
+            );
+            return promise;
+        }
         if self.closing_or_closed.get() {
             promise.resolve_native(cx, &());
             return promise;
         }
         self.closing_or_closed.set(true);
-        self.release_session_keys();
+        let had_keys = self.release_session_keys(true);
         self.closed_promise
             .borrow()
             .resolve_native(cx, &MediaKeySessionClosedReason::Closed_by_application);
         promise.resolve_native(cx, &());
+        if had_keys {
+            self.queue_key_statuses_change_event(true);
+        }
         promise
     }
 
@@ -419,9 +449,9 @@ impl MediaKeySessionMethods<crate::DomTypeHolder> for MediaKeySession {
             );
             return promise;
         }
-        self.release_session_keys();
+        let _ = self.release_session_keys(false);
         promise.resolve_native(cx, &());
-        self.queue_key_statuses_change_event();
+        self.queue_key_statuses_change_event(false);
         promise
     }
 }

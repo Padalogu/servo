@@ -26,6 +26,12 @@ pub struct NewBrowsingContextInfo {
 
     /// Whether this browsing context inherits a secure context.
     pub inherited_secure_context: Option<bool>,
+
+    /// The target name of the browsing context.
+    pub name: String,
+
+    /// Whether the browsing context has disowned its opener.
+    pub opener_disowned: bool,
 }
 
 /// The constellation's view of a browsing context.
@@ -50,6 +56,12 @@ pub struct BrowsingContext {
     /// Whether this browsing context inherits a secure context.
     pub inherited_secure_context: Option<bool>,
 
+    /// The target name of the browsing context.
+    pub name: String,
+
+    /// Whether the browsing context has disowned its opener.
+    pub opener_disowned: bool,
+
     /// The pipeline for the current session history entry.
     pub pipeline_id: PipelineId,
 
@@ -65,6 +77,7 @@ pub struct BrowsingContext {
 impl BrowsingContext {
     /// Create a new browsing context.
     /// Note this just creates the browsing context, it doesn't add it to the constellation's set of browsing contexts.
+    #[expect(clippy::too_many_arguments)]
     pub fn new(
         id: BrowsingContextId,
         webview_id: WebViewId,
@@ -73,6 +86,8 @@ impl BrowsingContext {
         viewport_details: ViewportDetails,
         is_private: bool,
         inherited_secure_context: Option<bool>,
+        name: String,
+        opener_disowned: bool,
     ) -> BrowsingContext {
         let mut pipelines = FxHashSet::default();
         pipelines.insert(pipeline_id);
@@ -82,6 +97,8 @@ impl BrowsingContext {
             viewport_details,
             is_private,
             inherited_secure_context,
+            name,
+            opener_disowned,
             pipeline_id,
             parent_pipeline_id,
             pipelines,

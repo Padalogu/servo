@@ -51,7 +51,10 @@ use embedder_traits::{
 use encoding_rs::Encoding;
 use fonts::{FontContext, SystemFontServiceProxy, WebFontLoadEvent};
 use headers::{HeaderMapExt, LastModified, ReferrerPolicy as ReferrerPolicyHeader};
-use http::header::REFRESH;
+use http::header::{
+    AUTHORIZATION, CONTENT_ENCODING, CONTENT_LANGUAGE, CONTENT_LOCATION, CONTENT_TYPE, REFRESH,
+};
+use http::{Method, StatusCode};
 use hyper_serde::Serde;
 use js::context::{JSContext, NoGC};
 use js::glue::GetWindowProxyClass;
@@ -69,8 +72,8 @@ use net_traits::pub_domains::is_same_site;
 use net_traits::request::{Referrer, RequestId};
 use net_traits::response::ResponseInit;
 use net_traits::{
-    FetchMetadata, FetchResponseMsg, Metadata, NetworkError, ResourceFetchTiming, ResourceThreads,
-    ResourceTimingType,
+    FetchMetadata, FetchResponseMsg, Metadata, NetworkError, ReferrerPolicy, ResourceFetchTiming,
+    ResourceThreads, ResourceTimingType,
 };
 use paint_api::{CrossProcessPaintApi, PinchZoomInfos, PipelineExitSource};
 use percent_encoding::percent_decode;
@@ -172,7 +175,7 @@ use crate::runtime::script_runtime::{
 };
 use crate::scripting::fetching_options::ScriptFetchOptions;
 use crate::scripting::script_execution::{RethrowErrors, ScriptOptions};
-use crate::tasks::task_queue::TaskQueue;
+use crate::tasks::task_queue::{QueuedTask, TaskQueue};
 
 thread_local!(static SCRIPT_THREAD_ROOT: Cell<Option<*const ScriptThread>> = const { Cell::new(None) });
 
@@ -282,6 +285,10 @@ pub struct ScriptThread {
 
     /// <https://html.spec.whatwg.org/multipage/#last-render-opportunity-time>
     last_render_opportunity_time: Cell<Option<Instant>>,
+    /// Timestamp of the last [`ScriptThread::update_the_rendering`] execution.
+    last_rendering_update: Cell<Option<Instant>>,
+    /// Reentrancy guard while [`ScriptThread::update_the_rendering`] is active.
+    updating_rendering: Cell<bool>,
     /// State that is common to `WebView`s to be shared with all of their `Pipeline`s. Each
     /// is stored as a `Weak` and pruned lazily so that there does not need to be any
     /// management when `WebView`s are closed.
@@ -634,6 +641,10 @@ impl ScriptThread {
         self.needs_rendering_update.store(true, Ordering::Relaxed);
     }
 
+    pub(crate) fn is_updating_rendering(&self) -> bool {
+        self.updating_rendering.get()
+    }
+
     /// <https://html.spec.whatwg.org/multipage/#navigate-to-a-javascript:-url>
     pub(crate) fn can_navigate_to_javascript_url(
         cx: &mut JSContext,
@@ -967,6 +978,8 @@ impl ScriptThread {
                     webview_states: Default::default(),
                     documents: DomRefCell::new(DocumentCollection::default()),
                     last_render_opportunity_time: Default::default(),
+                    last_rendering_update: Default::default(),
+                    updating_rendering: Cell::new(false),
                     window_proxies: Default::default(),
                     incomplete_loads: DomRefCell::new(vec![]),
                     incomplete_parser_contexts: IncompleteParserContexts(RefCell::new(vec![])),
@@ -1098,12 +1111,24 @@ impl ScriptThread {
     /// Returns true if any reflows produced a new display list.
     pub(crate) fn update_the_rendering(&self, cx: &mut JSContext) -> bool {
         self.last_render_opportunity_time.set(Some(Instant::now()));
+        self.last_rendering_update.set(Some(Instant::now()));
         self.cancel_scheduled_update_the_rendering();
         self.needs_rendering_update.store(false, Ordering::Relaxed);
 
         if !self.can_continue_running_inner() {
             return false;
         }
+
+        struct UpdatingRenderingGuard<'a>(&'a Cell<bool>, bool);
+        impl Drop for UpdatingRenderingGuard<'_> {
+            fn drop(&mut self) {
+                self.0.set(self.1);
+            }
+        }
+        let _updating_guard = UpdatingRenderingGuard(
+            &self.updating_rendering,
+            self.updating_rendering.replace(true),
+        );
 
         // TODO(#31242): the filtering of docs is extended to not exclude the ones that
         // has pending initial observation targets
@@ -1201,7 +1226,7 @@ impl ScriptThread {
             let mut realm = enter_auto_realm(cx, &*document);
             let cx = &mut realm.current_realm();
 
-            // Do not update animations or run rAFs if a Document is throttled.
+            // Do not update animations, observers, or run rAFs if a Document is throttled.
             if !document.window().throttled() {
                 // > 11. For each doc of docs, update animations and send events for doc, passing
                 // > in relative high resolution time given frameTimestamp and doc's relevant
@@ -1218,22 +1243,22 @@ impl ScriptThread {
                 // > in the relative high resolution time given frameTimestamp and doc's
                 // > relevant global object as the timestamp.
                 document.run_the_animation_frame_callbacks(cx);
-            }
 
-            // Run the resize observer steps.
-            let mut depth = Default::default();
-            while document.gather_active_resize_observations_at_depth(cx, &depth) {
-                // Note: this will reflow the doc.
-                depth = document.broadcast_active_resize_observations(cx);
-            }
+                // Run the resize observer steps.
+                let mut depth = Default::default();
+                while document.gather_active_resize_observations_at_depth(cx, &depth) {
+                    // Note: this will reflow the doc.
+                    depth = document.broadcast_active_resize_observations(cx);
+                }
 
-            if document.has_skipped_resize_observations() {
-                document.deliver_resize_loop_error_notification(cx);
-                // Ensure that another turn of the event loop occurs to process
-                // the skipped observations.
-                document.add_rendering_update_reason(
-                    RenderingUpdateReason::ResizeObserverStartedObservingTarget,
-                );
+                if document.has_skipped_resize_observations() {
+                    document.deliver_resize_loop_error_notification(cx);
+                    // Ensure that another turn of the event loop occurs to process
+                    // the skipped observations.
+                    document.add_rendering_update_reason(
+                        RenderingUpdateReason::ResizeObserverStartedObservingTarget,
+                    );
+                }
             }
 
             // <https://html.spec.whatwg.org/multipage/#focus-fixup-rule>
@@ -1245,11 +1270,14 @@ impl ScriptThread {
             // TODO: Perform pending transition operations from
             // https://drafts.csswg.org/css-view-transitions/#perform-pending-transition-operations.
 
-            // > 19. For each doc of docs, run the update intersection observations steps for doc,
-            // > passing in the relative high resolution time given now and
-            // > doc's relevant global object as the timestamp. [INTERSECTIONOBSERVER]
-            // TODO(stevennovaryo): The time attribute should be relative to the time origin of the global object
-            document.update_intersection_observer_steps(cx, CrossProcessInstant::now());
+            if !document.window().throttled() {
+                // > 19. For each doc of docs, run the update intersection observations steps for doc,
+                // > passing in the relative high resolution time given now and
+                // > doc's relevant global object as the timestamp. [INTERSECTIONOBSERVER]
+                // TODO(stevennovaryo): The time attribute should be relative to the time origin of the global object
+                document.update_intersection_observer_steps(cx, CrossProcessInstant::now());
+                document.update_lazy_images_steps(cx);
+            }
 
             // See <https://github.com/whatwg/html/issues/12704>.
             // Unspecified, but necessary: Any of the previous callbacks may have put the
@@ -1300,12 +1328,18 @@ impl ScriptThread {
             .borrow()
             .iter()
             .any(|(_, document)| document.needs_rendering_update(no_gc));
-        let running_animations = self.documents.borrow().iter().any(|(_, document)| {
+        let has_renderer_tracked_animations = self.documents.borrow().iter().any(|(_, document)| {
             document.is_fully_active() &&
                 !document.window().throttled() &&
                 (document.animation_manager().running_animation_count() != 0 ||
                     document.has_active_request_animation_frame_callbacks())
         });
+        let has_active_web_animations = self.documents.borrow().iter().any(|(_, document)| {
+            document.is_fully_active() &&
+                !document.window().throttled() &&
+                document.has_active_web_animations()
+        });
+        let running_animations = has_renderer_tracked_animations || has_active_web_animations;
 
         // If we are not running animations and no rendering update is
         // necessary, just exit early and schedule the next rendering update
@@ -1314,10 +1348,11 @@ impl ScriptThread {
             return;
         }
 
-        // If animations are running and a reflow in this event loop iteration
-        // produced a display list, rely on the renderer to inform us of the
-        // next animation tick / rendering opportunity.
-        if running_animations && built_any_display_lists {
+        // If renderer-tracked animations (CSS/SVG/rAF) are running and a reflow in this
+        // event loop iteration produced a display list, rely on the renderer to inform us
+        // of the next animation tick / rendering opportunity. Web Animations are not tracked
+        // via ChangeRunningAnimationsState, so keep scheduling fallback ticks while active.
+        if !has_active_web_animations && has_renderer_tracked_animations && built_any_display_lists {
             return;
         }
 
@@ -1417,6 +1452,11 @@ impl ScriptThread {
                     .profile_event(ScriptThreadEventCategory::ExitFullscreen, Some(id), || {
                         self.handle_exit_fullscreen(cx, id);
                     }),
+                MixedMessage::FromConstellation(ScriptThreadMessage::TickAllAnimations(
+                    _webviews,
+                )) => self.profile_event(ScriptThreadEventCategory::ConstellationMsg, None, || {
+                    self.set_needs_rendering_update();
+                }),
                 _ => {
                     sequential.push(event);
                 },
@@ -1432,7 +1472,48 @@ impl ScriptThread {
         }
 
         debug!("Processing {} messages", sequential.len());
+        let mut built_any_display_lists = false;
         for message in sequential.drain(..) {
+            if matches!(
+                message,
+                MixedMessage::FromScript(MainThreadScriptMsg::Common(CommonScriptMsg::Task(
+                    ScriptThreadEventCategory::TimerEvent,
+                    ..
+                )))
+            ) {
+                let any_blocked_or_loading_fonts = self.documents.borrow().iter().any(|(_, doc)| {
+                    doc.is_fully_active() &&
+                        (doc.window().layout_blocked() ||
+                            doc.is_render_blocked() ||
+                            doc.window().font_context().web_fonts_still_loading() != 0)
+                });
+                let should_render = if any_blocked_or_loading_fonts {
+                    false
+                } else if self.needs_rendering_update.load(Ordering::Relaxed) {
+                    true
+                } else if self
+                    .last_rendering_update
+                    .get()
+                    .is_none_or(|t| t.elapsed() >= Duration::from_millis(16))
+                {
+                    let no_gc = cx.no_gc();
+                    let due = self.documents.borrow().iter().any(|(_, doc)| {
+                        doc.is_fully_active() &&
+                            !doc.window().throttled() &&
+                            (doc.has_active_request_animation_frame_callbacks() ||
+                                doc.needs_rendering_update(no_gc))
+                    });
+                    if due {
+                        self.set_needs_rendering_update();
+                    }
+                    due
+                } else {
+                    false
+                };
+                if should_render {
+                    built_any_display_lists |= self.update_the_rendering(cx);
+                }
+            }
             let result = match message
                 .pipeline_id()
                 .and_then(|id| self.documents.borrow().find_global(id))
@@ -1458,8 +1539,9 @@ impl ScriptThread {
                 .perform_a_dom_garbage_collection_checkpoint();
         }
 
-        let built_any_display_lists =
-            self.needs_rendering_update.load(Ordering::Relaxed) && self.update_the_rendering(cx);
+        if self.needs_rendering_update.load(Ordering::Relaxed) {
+            built_any_display_lists |= self.update_the_rendering(cx);
+        }
 
         self.maybe_fulfill_font_ready_promises(cx);
         self.maybe_resolve_pending_screenshot_readiness_requests(cx);
@@ -1930,14 +2012,12 @@ impl ScriptThread {
             ScriptThreadMessage::SetWebGPUPort(port) => {
                 *self.receivers.webgpu_receiver.borrow_mut() = port.route_preserving_errors();
             },
-            ScriptThreadMessage::TickAllAnimations(_webviews) => {
-                self.set_needs_rendering_update();
-            },
             ScriptThreadMessage::NoLongerWaitingOnAsychronousImageUpdates(pipeline_id) => {
                 if let Some(document) = self.documents.borrow().find_document(pipeline_id) {
                     document.handle_no_longer_waiting_on_asynchronous_image_updates();
                 }
             },
+            msg @ ScriptThreadMessage::TickAllAnimations(..) |
             msg @ ScriptThreadMessage::SpawnPipeline(..) |
             msg @ ScriptThreadMessage::ExitFullScreen(..) |
             msg @ ScriptThreadMessage::ExitScriptThread => {
@@ -1981,8 +2061,8 @@ impl ScriptThread {
                     document.event_handler().do_keyboard_scroll(cx, scroll);
                 }
             },
-            ScriptThreadMessage::RequestScreenshotReadiness(webview_id, pipeline_id) => {
-                self.handle_request_screenshot_readiness(cx, webview_id, pipeline_id);
+            ScriptThreadMessage::RequestScreenshotReadiness(webview_id, pipeline_id, generation) => {
+                self.handle_request_screenshot_readiness(cx, webview_id, pipeline_id, generation);
             },
             ScriptThreadMessage::EmbedderControlResponse(id, response) => {
                 self.handle_embedder_control_response(cx, id, response);
@@ -2022,20 +2102,39 @@ impl ScriptThread {
             return;
         };
 
-        self.profile_event(
-            ScriptThreadEventCategory::SetScrollState,
-            Some(pipeline_id),
-            || {
-                window
-                    .layout_mut()
-                    .set_scroll_offsets_from_renderer(&scroll_states.offsets);
-            },
-        );
+        if !scroll_states.offsets.is_empty() {
+            self.profile_event(
+                ScriptThreadEventCategory::SetScrollState,
+                Some(pipeline_id),
+                || {
+                    window
+                        .layout_mut()
+                        .set_scroll_offsets_from_renderer(&scroll_states.offsets);
+                },
+            );
+        }
 
-        window
-            .Document()
-            .event_handler()
-            .handle_embedder_scroll_event(scroll_states.scrolled_node);
+        let doc = window.Document();
+        let scrolled_node = scroll_states.scrolled_node;
+        let new_offset = scroll_states.offsets.get(&scrolled_node).copied();
+        if doc.is_smooth_scroll_active(scrolled_node) {
+            if doc.advance_or_finish_smooth_scroll_from_renderer(
+                scrolled_node,
+                new_offset,
+                scroll_states.smooth_scroll_active,
+            ) {
+                doc.event_handler()
+                    .handle_embedder_scroll_event(scrolled_node);
+            }
+        } else if !scroll_states.offsets.is_empty() {
+            doc.event_handler()
+                .handle_embedder_scroll_event(scrolled_node);
+        }
+        if doc.has_lazy_images() {
+            doc.add_rendering_update_reason(
+                RenderingUpdateReason::IntersectionObserverStartedObservingTarget,
+            );
+        }
     }
 
     #[cfg(feature = "webgpu")]
@@ -2093,11 +2192,36 @@ impl ScriptThread {
 
     fn handle_msg_from_script(&self, cx: &mut JSContext, msg: MainThreadScriptMsg) {
         match msg {
-            MainThreadScriptMsg::Common(CommonScriptMsg::Task(_, task, pipeline_id, _)) => {
-                let global_scope =
-                    pipeline_id.and_then(|id| self.documents.borrow().find_global(id));
-                self.task_queue
-                    .run_task(cx, pipeline_id, global_scope, task);
+            MainThreadScriptMsg::Common(CommonScriptMsg::Task(
+                category,
+                task,
+                pipeline_id,
+                task_source,
+            )) => {
+                if let Some(id) = pipeline_id {
+                    let Some(document) = self.documents.borrow().find_document(id) else {
+                        return;
+                    };
+                    if !document.is_fully_active() {
+                        self.task_queue.defer_task_for_inactive_pipeline(
+                            QueuedTask {
+                                worker: None,
+                                event_category: category,
+                                task,
+                                pipeline_id: Some(id),
+                                task_source,
+                            },
+                            &id,
+                        );
+                        return;
+                    }
+                    let global_scope =
+                        Some(DomRoot::upcast::<GlobalScope>(DomRoot::from_ref(document.window())));
+                    self.task_queue
+                        .run_task(cx, pipeline_id, global_scope, task);
+                } else {
+                    self.task_queue.run_task(cx, None, None, task);
+                }
             },
             MainThreadScriptMsg::Common(CommonScriptMsg::CollectReports(chan)) => {
                 self.collect_reports(cx, chan)
@@ -3385,6 +3509,7 @@ impl ScriptThread {
 
         // TODO: This should only dirty nodes that are waiting for a web font to finish loading!
         document.dirty_all_nodes(no_gc);
+        document.invalidate_svgs_for_font_change(no_gc);
 
         document
             .window()
@@ -3541,6 +3666,22 @@ impl ScriptThread {
         // <https://html.spec.whatwg.org/multipage/#set-up-a-window-environment-settings-object>
         // <https://html.spec.whatwg.org/multipage/#initialise-the-document-object>
         // Step 3. Let creationURL be navigationParams's response's URL.
+        if incomplete.activity == DocumentActivity::FullyActive {
+            let prev_active_doc = self
+                .window_proxies
+                .find_window_proxy(incomplete.browsing_context_id)
+                .and_then(|wp| wp.currently_active())
+                .filter(|&active_id| active_id != incomplete.pipeline_id)
+                .and_then(|active_id| self.documents.borrow().find_document(active_id));
+            if let Some(old_doc) = prev_active_doc &&
+                !old_doc.is_initial_about_blank()
+            {
+                let mut realm = enter_auto_realm(cx, old_doc.window().as_global_scope());
+                let cx = &mut realm.current_realm();
+                old_doc.unload(cx, false);
+                old_doc.deactivate_for_same_thread_navigation();
+            }
+        }
         let creation_url = final_url.clone();
         let window = match window_for_replacement(
             &self.window_proxies,
@@ -3649,7 +3790,10 @@ impl ScriptThread {
             .and_then(|charset| Encoding::for_label(charset.as_bytes()));
 
         let is_html_document = match content_type {
-            Some(ref mime) if mime.type_ == APPLICATION && mime.has_suffix("xml") => {
+            Some(ref mime)
+                if (mime.type_ == APPLICATION || mime.type_ == "image") &&
+                    mime.has_suffix("xml") =>
+            {
                 IsHTMLDocument::NonHTMLDocument
             },
 
@@ -3757,7 +3901,10 @@ impl ScriptThread {
             incomplete.opener,
         );
         if let Some(name) = incomplete.frame_name {
-            window_proxy.set_name(DOMString::from(name));
+            let name = DOMString::from(name);
+            if window_proxy.get_name() != name {
+                window_proxy.set_name(name);
+            }
         }
         if window_proxy.parent().is_some() {
             // https://html.spec.whatwg.org/multipage/#navigating-across-documents:delaying-load-events-mode-2
@@ -4324,14 +4471,6 @@ impl ScriptThread {
             return;
         };
 
-        // Update the `url_list` of the incomplete load to track all redirects. This will be reflected
-        // in the new `RequestBuilder` as well.
-        incomplete_load
-            .url_list
-            .push(UrlWithBlobClaim::from_url_without_having_claimed_blob(
-                metadata.final_url.clone(),
-            ));
-
         let mut request_builder = incomplete_load.request_builder();
         request_builder.referrer = metadata
             .referrer
@@ -4345,6 +4484,37 @@ impl ScriptThread {
             .expect("Must have a client during redirect")
             .origin
             .clone();
+
+        if let Some(Ok(ref location_url)) = metadata.location_url {
+            let should_rewrite_to_get = metadata.status.try_code().is_some_and(|code| {
+                ((code == StatusCode::MOVED_PERMANENTLY || code == StatusCode::FOUND) &&
+                    incomplete_load.load_data.method == Method::POST) ||
+                    (code == StatusCode::SEE_OTHER &&
+                        incomplete_load.load_data.method != Method::GET &&
+                        incomplete_load.load_data.method != Method::HEAD)
+            });
+            if should_rewrite_to_get {
+                incomplete_load.load_data.method = Method::GET;
+                incomplete_load.load_data.data = None;
+                for name in [
+                    CONTENT_ENCODING,
+                    CONTENT_LANGUAGE,
+                    CONTENT_LOCATION,
+                    CONTENT_TYPE,
+                ] {
+                    incomplete_load.load_data.headers.remove(name);
+                }
+            }
+            if location_url.origin() != metadata.final_url.origin() {
+                incomplete_load.load_data.headers.remove(AUTHORIZATION);
+            }
+            incomplete_load
+                .url_list
+                .push(UrlWithBlobClaim::from_url_without_having_claimed_blob(
+                    location_url.clone(),
+                ));
+            incomplete_load.load_data.url = location_url.clone();
+        }
 
         let headers = metadata
             .headers
@@ -4373,6 +4543,33 @@ impl ScriptThread {
             .initiate_fetch(&self.resource_threads.core_thread, response_init);
     }
 
+    /// Compute the effective referrer URL for synchronous loads (`about:blank`, `about:srcdoc`,
+    /// `javascript:`) according to the load's referrer and referrer policy.
+    fn synchronous_load_referrer(load_data: &LoadData) -> Option<ServoUrl> {
+        if load_data.referrer_policy == ReferrerPolicy::NoReferrer {
+            return None;
+        }
+        let mut url = load_data.referrer.to_url()?.clone();
+        if url.is_local_scheme() {
+            return None;
+        }
+        let origin_only = matches!(
+            load_data.referrer_policy,
+            ReferrerPolicy::Origin | ReferrerPolicy::StrictOrigin
+        );
+        {
+            let url_mut = url.as_mut_url();
+            let _ = url_mut.set_username("");
+            let _ = url_mut.set_password(None);
+            url_mut.set_fragment(None);
+            if origin_only || url_mut.as_str().len() > 4096 {
+                url_mut.set_path("");
+                url_mut.set_query(None);
+            }
+        }
+        Some(url)
+    }
+
     /// Synchronously fetch a page with fixed content. Stores the `InProgressLoad`
     /// argument until a notification is received that the fetch is complete.
     fn start_synchronous_page_load(
@@ -4394,6 +4591,7 @@ impl ScriptThread {
         let mut meta = Metadata::default(incomplete.load_data.url.clone());
         meta.set_content_type(Some(&mime::TEXT_HTML));
         meta.set_referrer_policy(incomplete.load_data.referrer_policy);
+        meta.referrer = Self::synchronous_load_referrer(&incomplete.load_data);
 
         // If this page load is the result of a javascript scheme url, map
         // the evaluation result into a response.
@@ -4428,6 +4626,7 @@ impl ScriptThread {
         let mut meta = Metadata::default(url.clone());
         meta.set_content_type(Some(&mime::TEXT_HTML));
         meta.set_referrer_policy(incomplete.load_data.referrer_policy);
+        meta.referrer = Self::synchronous_load_referrer(&incomplete.load_data);
 
         let srcdoc = std::mem::take(&mut incomplete.load_data.srcdoc);
         let chunk = srcdoc.into_bytes();
@@ -4660,6 +4859,7 @@ impl ScriptThread {
         cx: &mut JSContext,
         webview_id: WebViewId,
         pipeline_id: PipelineId,
+        generation: u64,
     ) {
         let Some(window) = self.documents.borrow().find_window(pipeline_id) else {
             let _ = self.senders.pipeline_to_constellation_sender.send((
@@ -4671,7 +4871,7 @@ impl ScriptThread {
             ));
             return;
         };
-        window.request_screenshot_readiness(cx);
+        window.request_screenshot_readiness(cx, generation);
     }
 
     fn handle_embedder_control_response(
@@ -4755,7 +4955,7 @@ fn obtain_a_browsing_context(
     // Step 1. Let browsingContext be navigationParams's navigable's active browsing context.
     let browsing_context = script_window_proxies.find_window_proxy(id)?;
     // Step 2. If browsingContext is not a top-level browsing context, then return browsingContext.
-    if browsing_context.parent().is_none() {
+    if browsing_context.parent().is_some() {
         return Some(browsing_context);
     }
     // Step 3. Let coopEnforcementResult be navigationParams's COOP enforcement result.

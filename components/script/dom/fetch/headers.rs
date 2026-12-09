@@ -10,8 +10,7 @@ use http::header::{HeaderMap as HyperHeaders, HeaderName, HeaderValue};
 use js::context::JSContext;
 use js::rust::HandleObject;
 use net_traits::fetch::headers::{
-    extract_mime_type, get_decode_and_split_header_value, get_value_from_header_list,
-    is_forbidden_method,
+    extract_mime_type, get_decode_and_split_header_value, is_forbidden_method,
 };
 use net_traits::request::is_cors_safelisted_request_header;
 use net_traits::trim_http_whitespace;
@@ -31,8 +30,7 @@ use crate::dom::globalscope::GlobalScope;
 pub(crate) struct Headers {
     reflector_: Reflector,
     guard: Cell<Guard>,
-    #[no_trace]
-    header_list: DomRefCell<HyperHeaders>,
+    header_list: DomRefCell<Vec<(String, Vec<u8>)>>,
 }
 
 /// <https://fetch.spec.whatwg.org/#concept-headers-guard>
@@ -45,12 +43,22 @@ pub(crate) enum Guard {
     None,
 }
 
+fn get_value_from_list(name: &str, list: &[(String, Vec<u8>)]) -> Option<Vec<u8>> {
+    let mut values = list
+        .iter()
+        .filter(|(header_name, _)| header_name == name)
+        .map(|(_, value)| value.as_slice())
+        .peekable();
+    values.peek()?;
+    Some(values.collect::<Vec<&[u8]>>().join(&[0x2C, 0x20][..]))
+}
+
 impl Headers {
     pub(crate) fn new_inherited() -> Headers {
         Headers {
             reflector_: Reflector::new(),
             guard: Cell::new(Guard::None),
-            header_list: DomRefCell::new(HyperHeaders::new()),
+            header_list: DomRefCell::new(Vec::new()),
         }
     }
 
@@ -105,7 +113,9 @@ impl HeadersMethods<crate::DomTypeHolder> for Headers {
 
         // 3. If this’s header list does not contain name, then return.
         // 4. Delete name from this’s header list.
-        self.header_list.borrow_mut().remove(valid_name);
+        self.header_list
+            .borrow_mut()
+            .retain(|(header_name, _)| header_name != &valid_name);
 
         // 5. If this’s guard is "request-no-cors", then remove privileged no-CORS request-headers from this.
         if self.guard.get() == Guard::RequestNoCors {
@@ -118,13 +128,11 @@ impl HeadersMethods<crate::DomTypeHolder> for Headers {
     /// <https://fetch.spec.whatwg.org/#dom-headers-get>
     fn Get(&self, name: ByteString) -> Fallible<Option<ByteString>> {
         // 1. If name is not a header name, then throw a TypeError.
-        let valid_name = validate_name(name)?;
+        let mut valid_name = validate_name(name)?;
+        valid_name.make_ascii_lowercase();
 
         // 2. Return the result of getting name from this’s header list.
-        Ok(
-            get_value_from_header_list(&valid_name, &self.header_list.borrow())
-                .map(ByteString::new),
-        )
+        Ok(get_value_from_list(&valid_name, &self.header_list.borrow()).map(ByteString::new))
     }
 
     /// <https://fetch.spec.whatwg.org/#dom-headers-getsetcookie>
@@ -134,18 +142,23 @@ impl HeadersMethods<crate::DomTypeHolder> for Headers {
         // byte-case-insensitive match for `Set-Cookie`, in order.
         self.header_list
             .borrow()
-            .get_all("set-cookie")
             .iter()
-            .map(|v| ByteString::new(v.as_bytes().to_vec()))
+            .filter(|(name, _)| name == "set-cookie")
+            .map(|(_, value)| ByteString::new(value.clone()))
             .collect()
     }
 
     /// <https://fetch.spec.whatwg.org/#dom-headers-has>
     fn Has(&self, name: ByteString) -> Fallible<bool> {
         // 1. If name is not a header name, then throw a TypeError.
-        let valid_name = validate_name(name)?;
+        let mut valid_name = validate_name(name)?;
+        valid_name.make_ascii_lowercase();
         // 2. Return true if this’s header list contains name; otherwise false.
-        Ok(self.header_list.borrow_mut().get(&valid_name).is_some())
+        Ok(self
+            .header_list
+            .borrow()
+            .iter()
+            .any(|(header_name, _)| header_name == &valid_name))
     }
 
     /// <https://fetch.spec.whatwg.org/#dom-headers-set>
@@ -170,17 +183,25 @@ impl HeadersMethods<crate::DomTypeHolder> for Headers {
 
         // 4. Set (name, value) in this’s header list.
         // https://fetch.spec.whatwg.org/#concept-header-list-set
-        match (
-            HeaderName::from_str(&valid_name),
-            HeaderValue::from_bytes(value),
-        ) {
-            (Ok(name), Ok(value)) => {
-                self.header_list.borrow_mut().insert(name, value);
-            },
-            _ => {
-                warn!("Could not set header:  \"{valid_name:?}: {value:?}\"");
-            },
-        };
+        let mut list = self.header_list.borrow_mut();
+        let mut replaced = false;
+        list.retain_mut(|(header_name, header_value)| {
+            if header_name == &valid_name {
+                if !replaced {
+                    *header_value = value.to_vec();
+                    replaced = true;
+                    true
+                } else {
+                    false
+                }
+            } else {
+                true
+            }
+        });
+        if !replaced {
+            list.push((valid_name, value.to_vec()));
+        }
+        drop(list);
 
         // 5. If this’s guard is "request-no-cors", then remove privileged no-CORS request-headers from this.
         if self.guard.get() == Guard::RequestNoCors {
@@ -193,11 +214,9 @@ impl HeadersMethods<crate::DomTypeHolder> for Headers {
 
 impl Headers {
     pub(crate) fn copy_from_headers(&self, headers: &Headers) -> ErrorResult {
-        for (name, value) in headers.header_list.borrow().iter() {
-            self.Append(
-                ByteString::new(Vec::from(name.as_str())),
-                ByteString::new(Vec::from(value.as_bytes())),
-            )?;
+        let entries = headers.header_list.borrow().clone();
+        for (name, value) in entries {
+            self.Append(ByteString::new(name.into_bytes()), ByteString::new(value))?;
         }
         Ok(())
     }
@@ -218,7 +237,7 @@ impl Headers {
         if self.guard.get() == Guard::RequestNoCors {
             // 3.1. Let temporaryValue be the result of getting name from headers’s header list.
             let tmp_value = if let Some(mut tmp_value) =
-                get_value_from_header_list(&valid_name, &self.header_list.borrow())
+                get_value_from_list(&valid_name, &self.header_list.borrow())
             {
                 // 3.3. Otherwise, set temporaryValue to temporaryValue, followed by 0x2C 0x20, followed by value.
                 tmp_value.extend(b", ");
@@ -235,17 +254,9 @@ impl Headers {
         }
 
         // 4. Append (name, value) to headers’s header list.
-        match (
-            HeaderName::from_str(&valid_name),
-            HeaderValue::from_bytes(value),
-        ) {
-            (Ok(name), Ok(value)) => {
-                self.header_list.borrow_mut().append(name, value);
-            },
-            _ => {
-                warn!("Could not set header \"{valid_name:?}: {value:?}\"");
-            },
-        };
+        self.header_list
+            .borrow_mut()
+            .push((valid_name, value.to_vec()));
 
         // 5. If headers’s guard is "request-no-cors", then remove privileged no-CORS request-headers from headers.
         if self.guard.get() == Guard::RequestNoCors {
@@ -302,31 +313,50 @@ impl Headers {
     }
 
     pub(crate) fn set_headers(&self, hyper_headers: HyperHeaders) {
-        *self.header_list.borrow_mut() = hyper_headers;
+        let mut header_list = self.header_list.borrow_mut();
+        header_list.clear();
+        for (name, value) in hyper_headers.iter() {
+            header_list.push((
+                name.as_str().to_ascii_lowercase(),
+                value.as_bytes().to_vec(),
+            ));
+        }
     }
 
     pub(crate) fn get_headers_list(&self) -> HyperHeaders {
-        self.header_list.borrow_mut().clone()
+        let mut hyper_headers = HyperHeaders::new();
+        for (name, value) in self.header_list.borrow().iter() {
+            match (HeaderName::from_str(name), HeaderValue::from_bytes(value)) {
+                (Ok(header_name), Ok(header_value)) => {
+                    hyper_headers.append(header_name, header_value);
+                },
+                _ => {
+                    warn!("Could not set header \"{name:?}: {value:?}\"");
+                },
+            }
+        }
+        hyper_headers
     }
 
     /// <https://fetch.spec.whatwg.org/#concept-header-extract-mime-type>
     pub(crate) fn extract_mime_type(&self) -> Vec<u8> {
-        extract_mime_type(&self.header_list.borrow()).unwrap_or_default()
+        extract_mime_type(&self.get_headers_list()).unwrap_or_default()
     }
 
     /// <https://fetch.spec.whatwg.org/#concept-header-list-sort-and-combine>
     pub(crate) fn sort_and_combine(&self) -> Vec<(String, Vec<u8>)> {
         let borrowed_header_list = self.header_list.borrow();
+        let mut seen_names: Vec<&str> = Vec::new();
         let mut header_vec = vec![];
 
-        for name in borrowed_header_list.keys() {
-            let name = name.as_str();
+        for (name, value) in borrowed_header_list.iter() {
             if name == "set-cookie" {
-                for value in borrowed_header_list.get_all(name).iter() {
-                    header_vec.push((name.to_owned(), value.as_bytes().to_vec()));
+                header_vec.push((name.clone(), value.clone()));
+            } else if !seen_names.contains(&name.as_str()) {
+                seen_names.push(name.as_str());
+                if let Some(combined) = get_value_from_list(name, &borrowed_header_list) {
+                    header_vec.push((name.clone(), combined));
                 }
-            } else if let Some(value) = get_value_from_header_list(name, &borrowed_header_list) {
-                header_vec.push((name.to_owned(), value));
             }
         }
 
@@ -337,7 +367,9 @@ impl Headers {
     /// <https://fetch.spec.whatwg.org/#ref-for-privileged-no-cors-request-header-name>
     pub(crate) fn remove_privileged_no_cors_request_headers(&self) {
         // <https://fetch.spec.whatwg.org/#privileged-no-cors-request-header-name>
-        self.header_list.borrow_mut().remove("range");
+        self.header_list
+            .borrow_mut()
+            .retain(|(name, _)| name != "range");
     }
 
     /// <https://fetch.spec.whatwg.org/#headers-validate>

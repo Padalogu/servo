@@ -75,6 +75,7 @@ use crate::dom::html::htmlobjectelement::HTMLObjectElement;
 use crate::dom::html::htmloutputelement::HTMLOutputElement;
 use crate::dom::html::htmlselectelement::HTMLSelectElement;
 use crate::dom::html::htmltextareaelement::HTMLTextAreaElement;
+use crate::dom::html::interactive::htmldialogelement::HTMLDialogElement;
 use crate::dom::html::links::relations::{
     LinkRelations, get_element_target, valid_navigable_target_name_or_keyword,
 };
@@ -818,7 +819,38 @@ impl HTMLFormElement {
         // Step 10. Let method be the submitter element's method.
         let method = submitter.method();
         // Step 11. If method is dialog, then:
-        // TODO
+        // <https://html.spec.whatwg.org/multipage/#submit-dialog>
+        if method == FormMethod::Dialog {
+            if let Some(dialog) = self
+                .upcast::<Node>()
+                .ancestors()
+                .filter_map(DomRoot::downcast::<HTMLDialogElement>)
+                .next()
+            {
+                let (result, source) = match submitter {
+                    FormSubmitterElement::Input(input) if input.is_submit_button() => {
+                        let source = DomRoot::from_ref(input.upcast::<Element>());
+                        let is_image = input.input_type().as_str() == "image";
+                        let result = if is_image {
+                            None
+                        } else {
+                            input
+                                .upcast::<Element>()
+                                .get_attribute_string_value(&local_name!("value"))
+                                .map(DOMString::from)
+                        };
+                        (result, Some(source))
+                    },
+                    FormSubmitterElement::Button(button) if button.is_submit_button() => (
+                        button.optional_value(),
+                        Some(DomRoot::from_ref(button.upcast::<Element>())),
+                    ),
+                    _ => (None, None),
+                };
+                dialog.close_the_dialog(cx, result, source);
+            }
+            return;
+        }
 
         // Step 12. Let action be the submitter element's action.
         let mut action = submitter.action();
@@ -902,8 +934,7 @@ impl HTMLFormElement {
         // Then, jump to the steps named in that cell and defined below the table.
         match (&*scheme, method) {
             (_, FormMethod::Dialog) => {
-                // TODO: Submit dialog
-                // https://html.spec.whatwg.org/multipage/#submit-dialog
+                unreachable!("FormMethod::Dialog handled in Step 11");
             },
             // https://html.spec.whatwg.org/multipage/#submit-mutate-action
             ("http", FormMethod::Get) | ("https", FormMethod::Get) | ("data", FormMethod::Get) => {
@@ -1562,7 +1593,7 @@ pub(crate) enum FormEncType {
     MultipartFormData,
 }
 
-#[derive(Clone, Copy, MallocSizeOf)]
+#[derive(Clone, Copy, MallocSizeOf, PartialEq)]
 pub(crate) enum FormMethod {
     Get,
     Post,

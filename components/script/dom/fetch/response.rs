@@ -7,7 +7,7 @@ use std::str::FromStr;
 
 use bytes::Bytes;
 use dom_struct::dom_struct;
-use http::header::HeaderMap as HyperHeaders;
+use http::header::{HeaderMap as HyperHeaders, HeaderName, HeaderValue};
 use hyper_serde::Serde;
 use js::rust::{HandleObject, HandleValue};
 use net_traits::http_status::HttpStatus;
@@ -516,6 +516,18 @@ impl Response {
         self.redirected.set(is_redirected);
     }
 
+    pub(crate) fn has_null_body_status(&self) -> bool {
+        self.status
+            .borrow()
+            .try_code()
+            .is_some_and(|code| is_null_body_status(code.as_u16()))
+    }
+
+    pub(crate) fn clear_body(&self) {
+        self.body_stream.set(None);
+        self.fetch_body_stream.set(None);
+    }
+
     fn set_response_members_by_type(
         &self,
         cx: &mut js::context::JSContext,
@@ -566,5 +578,82 @@ impl Response {
         if let Some(stream_consumer) = stream_consumer {
             stream_consumer.stream_end();
         }
+    }
+
+    pub(crate) fn from_cached_entry(
+        cx: &mut js::context::JSContext,
+        global: &GlobalScope,
+        entry: storage_traits::cache_storage::CachedHttpEntry,
+    ) -> Fallible<DomRoot<Response>> {
+        use storage_traits::cache_storage::CachedResponseType;
+
+        let response = Response::new(cx, global);
+        let response_type = match entry.response_type {
+            CachedResponseType::Basic => DOMResponseType::Basic,
+            CachedResponseType::Cors => DOMResponseType::Cors,
+            CachedResponseType::Default => DOMResponseType::Default,
+            CachedResponseType::Error => DOMResponseType::Error,
+            CachedResponseType::Opaque => DOMResponseType::Opaque,
+            CachedResponseType::Opaqueredirect => DOMResponseType::Opaqueredirect,
+        };
+        *response.response_type.borrow_mut() = response_type;
+
+        if entry.response_status == 0 ||
+            matches!(
+                entry.response_type,
+                CachedResponseType::Error |
+                    CachedResponseType::Opaque |
+                    CachedResponseType::Opaqueredirect
+            )
+        {
+            *response.status.borrow_mut() = HttpStatus::new_error();
+            if entry.response_type == CachedResponseType::Opaqueredirect &&
+                !entry.response_url.is_empty()
+            {
+                if let Ok(url) = ServoUrl::parse(&entry.response_url) {
+                    response.set_final_url(url);
+                }
+            }
+            let headers = response.Headers(cx);
+            headers.set_headers(HyperHeaders::new());
+            headers.set_guard(Guard::Immutable);
+            response.body_stream.set(None);
+            response.fetch_body_stream.set(None);
+            return Ok(response);
+        }
+
+        *response.status.borrow_mut() =
+            HttpStatus::new_raw(entry.response_status, entry.response_status_text);
+        if !entry.response_url.is_empty() {
+            if let Ok(url) = ServoUrl::parse(&entry.response_url) {
+                response.set_final_url(url);
+            }
+        }
+        let mut hyper_headers = HyperHeaders::new();
+        for (name, value) in entry.response_headers {
+            if let (Ok(header_name), Ok(header_value)) = (
+                HeaderName::from_bytes(name.as_bytes()),
+                HeaderValue::from_bytes(&value),
+            ) {
+                hyper_headers.append(header_name, header_value);
+            }
+        }
+        let headers = response.Headers(cx);
+        headers.set_headers(hyper_headers);
+        headers.set_guard(Guard::Immutable);
+
+        if entry.response_has_body && !is_null_body_status(entry.response_status) {
+            let stream = crate::fetch::body::stream_from_body_init_bytes(
+                cx,
+                global,
+                entry.response_body,
+            )?;
+            response.body_stream.set(Some(&*stream));
+            response.fetch_body_stream.set(None);
+        } else {
+            response.body_stream.set(None);
+            response.fetch_body_stream.set(None);
+        }
+        Ok(response)
     }
 }

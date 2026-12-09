@@ -303,6 +303,10 @@ impl<'dom> LayoutNode<'dom> for ServoLayoutNode<'dom> {
         self.node.svg_data()
     }
 
+    fn take_svg_skip_layout_requeue(&self) -> bool {
+        self.node.take_svg_skip_layout_requeue()
+    }
+
     fn iframe_browsing_context_id(&self) -> Option<BrowsingContextId> {
         self.node.iframe_browsing_context_id()
     }

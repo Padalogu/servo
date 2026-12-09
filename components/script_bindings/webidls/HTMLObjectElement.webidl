@@ -13,8 +13,8 @@ interface HTMLObjectElement : HTMLElement {
            attribute DOMString type;
   // [CEReactions]
   //         attribute boolean typeMustMatch;
-  // [CEReactions]
-  //         attribute DOMString name;
+  [CEReactions]
+          attribute DOMString name;
   readonly attribute HTMLFormElement? form;
   [CEReactions]
           attribute DOMString width;

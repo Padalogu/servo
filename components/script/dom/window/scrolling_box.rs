@@ -5,19 +5,27 @@
 use std::cell::Cell;
 
 use app_units::Au;
-use euclid::{Rect, Vector2D};
+use euclid::{Rect, SideOffsets2D, Vector2D};
 use js::context::{JSContext, NoGC};
-use layout_api::{AxesOverflow, ScrollContainerQueryFlags};
+use layout_api::{
+    AxesOverflow, BoxAreaType, FragmentType, QueryMsg, ScrollContainerQueryFlags,
+    combine_id_with_fragment_type,
+};
+use paint_api::display_list::SnapScrollIntent;
 use script_bindings::codegen::GenericBindings::WindowBinding::ScrollBehavior;
 use script_bindings::inheritance::Castable;
 use script_bindings::root::DomRoot;
+use style::computed_values::position::T as Position;
 use style::values::computed::Overflow;
 use style_traits::CSSPixel;
-use webrender_api::units::{LayoutSize, LayoutVector2D};
+use webrender_api::ExternalScrollId;
+use webrender_api::units::{LayoutPixel, LayoutSize, LayoutVector2D};
 
 use crate::dom::bindings::codegen::Bindings::ElementBinding::ScrollLogicalPosition;
+use crate::dom::bindings::codegen::Bindings::WindowBinding::WindowMethods;
+use crate::dom::iterators::ShadowIncluding;
 use crate::dom::node::{Node, NodeTraits};
-use crate::dom::types::{Document, Element};
+use crate::dom::types::{Document, Element, HTMLElement};
 
 pub(crate) struct ScrollingBox {
     target: ScrollingBoxSource,
@@ -106,6 +114,26 @@ impl ScrollingBox {
         }
     }
 
+    pub(crate) fn is_smooth_scrolling(&self) -> bool {
+        match &self.target {
+            ScrollingBoxSource::Element(element) => {
+                let window = element.owner_window();
+                let scroll_id = ExternalScrollId(
+                    combine_id_with_fragment_type(
+                        element.upcast::<Node>().to_opaque().id(),
+                        FragmentType::FragmentBody,
+                    ),
+                    window.pipeline_id().into(),
+                );
+                window.Document().is_smooth_scroll_active(scroll_id)
+            },
+            ScrollingBoxSource::Viewport(document) => {
+                let scroll_id = document.window().pipeline_id().root_scroll_id();
+                document.is_smooth_scroll_active(scroll_id)
+            },
+        }
+    }
+
     pub(crate) fn content_size(&self) -> LayoutSize {
         if let Some(content_size) = self.cached_content_size.get() {
             return content_size;
@@ -167,16 +195,43 @@ impl ScrollingBox {
         position: LayoutVector2D,
         behavior: ScrollBehavior,
     ) {
+        self.scroll_to_with_intent(cx, position, behavior, SnapScrollIntent::TargetOnly);
+    }
+
+    pub(crate) fn scroll_to_with_intent(
+        &self,
+        cx: &mut JSContext,
+        position: LayoutVector2D,
+        behavior: ScrollBehavior,
+        intent: SnapScrollIntent,
+    ) {
         match &self.target {
             ScrollingBoxSource::Element(element) => {
-                element
-                    .owner_window()
-                    .scroll_an_element(cx, element, position.x, position.y, behavior);
+                element.owner_window().scroll_an_element_with_intent(
+                    cx, element, position.x, position.y, behavior, intent,
+                );
             },
             ScrollingBoxSource::Viewport(document) => {
                 document
                     .window()
-                    .scroll(cx, position.x, position.y, behavior);
+                    .scroll_with_intent(cx, position.x, position.y, behavior, intent);
+            },
+        }
+    }
+
+    pub(crate) fn snap_padding(&self, cx: &mut JSContext) -> SideOffsets2D<f32, LayoutPixel> {
+        match &self.target {
+            ScrollingBoxSource::Element(element) => {
+                let window = element.owner_window();
+                window.layout_reflow(cx, QueryMsg::ScrollingAreaOrOffsetQuery);
+                window
+                    .layout()
+                    .query_scroll_padding(Some(element.upcast::<Node>().to_trusted_node_address()))
+            },
+            ScrollingBoxSource::Viewport(document) => {
+                let window = document.window();
+                window.layout_reflow(cx, QueryMsg::ScrollingAreaOrOffsetQuery);
+                window.layout().query_scroll_padding(None)
             },
         }
     }
@@ -195,16 +250,86 @@ impl ScrollingBox {
         }
     }
 
+    fn target_stuck_axes(&self, cx: &mut JSContext, target: &Element) -> (bool, bool) {
+        let stop_node = match &self.target {
+            ScrollingBoxSource::Element(scrolling_element) => {
+                Some(scrolling_element.upcast::<Node>())
+            },
+            ScrollingBoxSource::Viewport(_) => None,
+        };
+        let (mut stuck_x, mut stuck_y) = (false, false);
+        for ancestor_node in target
+            .upcast::<Node>()
+            .inclusive_ancestors(ShadowIncluding::Yes)
+        {
+            if stop_node.is_some_and(|stop| std::ptr::eq(&*ancestor_node, stop)) {
+                break;
+            }
+            let Some(ancestor_elem) = ancestor_node.downcast::<Element>() else {
+                continue;
+            };
+            if !ancestor_elem
+                .style()
+                .is_some_and(|style| style.get_box().position == Position::Sticky)
+            {
+                continue;
+            }
+            let window = ancestor_elem.owner_window();
+            let Some(unstuck_rect) =
+                window.box_area_query(cx, ancestor_elem.upcast(), BoxAreaType::Border, true)
+            else {
+                continue;
+            };
+            let (offset_parent, offset_rect) = window.offset_parent_query(ancestor_elem.upcast());
+            let parent_origin = if let Some(op) = offset_parent {
+                let is_static_body =
+                    op.downcast::<HTMLElement>().is_some_and(|h| h.is_body_element()) &&
+                        op.style()
+                            .is_some_and(|s| s.get_box().position == Position::Static);
+                if is_static_body {
+                    let root = op.root_element();
+                    window
+                        .box_area_query(cx, root.upcast(), BoxAreaType::Border, true)
+                        .unwrap_or_default()
+                        .origin
+                } else {
+                    window
+                        .box_area_query(cx, op.upcast(), BoxAreaType::Padding, true)
+                        .unwrap_or_default()
+                        .origin
+                }
+            } else {
+                Default::default()
+            };
+            let diff_x = (offset_rect.origin.x - (unstuck_rect.origin.x - parent_origin.x))
+                .to_f32_px()
+                .abs();
+            let diff_y = (offset_rect.origin.y - (unstuck_rect.origin.y - parent_origin.y))
+                .to_f32_px()
+                .abs();
+            if diff_x > 0.5 {
+                stuck_x = true;
+            }
+            if diff_y > 0.5 {
+                stuck_y = true;
+            }
+            if stuck_x && stuck_y {
+                break;
+            }
+        }
+        (stuck_x, stuck_y)
+    }
+
     /// <https://drafts.csswg.org/cssom-view/#determine-the-scroll-into-view-position>
     pub(crate) fn determine_scroll_into_view_position(
         &self,
         cx: &mut JSContext,
+        target: Option<&Element>,
         block: ScrollAxisState,
         inline: ScrollAxisState,
         target_rect: Rect<Au, CSSPixel>,
     ) -> LayoutVector2D {
-        let device_pixel_ratio = self.node().owner_window().device_pixel_ratio().get();
-        let to_pixel = |value: Au| value.to_nearest_pixel(device_pixel_ratio);
+        let to_pixel = |value: Au| value.to_f32_px();
 
         // Step 1 should be handled by the caller, and provided as |target_rect|.
         // > Let target bounding border box be the box represented by the return value
@@ -235,19 +360,33 @@ impl ScrollingBox {
 
         let size = self.size(cx.no_gc());
         let current_scroll_position = self.scroll_position();
+        let mut scroll_padding = self.snap_padding(cx);
+        if let Some(target) = target {
+            let (stuck_x, stuck_y) = self.target_stuck_axes(cx, target);
+            if stuck_x {
+                scroll_padding.left = 0.0;
+                scroll_padding.right = 0.0;
+            }
+            if stuck_y {
+                scroll_padding.top = 0.0;
+                scroll_padding.bottom = 0.0;
+            }
+        }
+        let effective_width = (size.width - scroll_padding.left - scroll_padding.right).max(0.0);
+        let effective_height = (size.height - scroll_padding.top - scroll_padding.bottom).max(0.0);
         Vector2D::new(
             Self::calculate_scroll_position_one_axis(
                 inline,
-                adjusted_element_top_left.x,
-                adjusted_element_bottom_right.x,
-                size.width,
+                adjusted_element_top_left.x - scroll_padding.left,
+                adjusted_element_bottom_right.x - scroll_padding.left,
+                effective_width,
                 current_scroll_position.x,
             ),
             Self::calculate_scroll_position_one_axis(
                 block,
-                adjusted_element_top_left.y,
-                adjusted_element_bottom_right.y,
-                size.height,
+                adjusted_element_top_left.y - scroll_padding.top,
+                adjusted_element_bottom_right.y - scroll_padding.top,
+                effective_height,
                 current_scroll_position.y,
             ),
         )

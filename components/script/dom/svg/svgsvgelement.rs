@@ -3,33 +3,61 @@
  * file, You can obtain one at https://mozilla.org/MPL/2.0/. */
 
 use std::cell::Cell;
+use std::collections::VecDeque;
+use std::sync::atomic::{AtomicBool, Ordering};
 
+use app_units::Au;
 use atomic_refcell::AtomicRefCell;
 use base64::Engine as _;
+use bytes::Bytes;
 use cssparser::Parser;
 use dom_struct::dom_struct;
-use html5ever::{LocalName, Prefix, local_name, ns};
+use euclid::default::{Point2D, Rect, Size2D, Transform2D, Transform3D};
+use html5ever::{LocalName, Namespace, Prefix, QualName, local_name, ns};
 use js::context::{JSContext, NoGC};
 use js::rust::HandleObject;
-use layout_api::SVGElementData;
+use layout_api::{SVGElementData, TrustedNodeAddress};
+use net_traits::image_cache::ImageCacheResult;
+use net_traits::request::RequestId;
+use net_traits::{
+    FetchMetadata, FetchResponseMsg, Metadata, ResourceFetchTiming, ResourceTimingType,
+};
+use rustc_hash::{FxHashMap, FxHashSet};
 use servo_arc::Arc as ServoArc;
+use servo_canvas_traits::canvas::Path;
 use servo_url::ServoUrl;
 use style::attr::AttrValue;
 use style::color::AbsoluteColor;
 use style::custom_properties;
 use style::parser::ParserContext;
-use style::properties::ComputedValues;
-use style::stylesheets::Origin;
-use style::values::computed::SVGPaint;
-use style::values::generics::svg::SVGPaintKind;
+use style::properties::{
+    ComputedValues, LonghandId, PropertyDeclarationId, parse_style_attribute,
+};
+use style::rule_tree::CascadeOrigin;
+use style::shared_lock::StylesheetGuards;
+use style::stylesheets::{CssRuleType, Origin, UrlExtraData};
+use style::url::ComputedUrl;
+use style::values::computed::basic_shape::{BasicShape, ClipPath};
+use style::values::computed::transform::Matrix3D;
+use style::values::computed::url::UrlOrNone;
+use style::values::computed::{
+    CSSPixelLength, ColorInterpolation, DProperty, FillRule, Image as ComputedImage,
+    LengthPercentage as ComputedLengthPercentage, NonNegativeLengthPercentageOrAuto, SVGOpacity,
+    SVGPaint, SVGPaintKind, SVGPaintOrder, SVGStrokeDashArray, SVGWidth, ShapeRendering, Size,
+    StrokeLinecap, StrokeLinejoin, TextAnchor, TransformBox, VectorEffect,
+};
+use style::values::generics::basic_shape::FillRule as StyleFillRule;
+use style::values::generics::svg::GenericSVGLength;
+use style::values::generics::transform::{GenericRotate, GenericScale, GenericTranslate};
 use style::values::specified::{Color as SpecifiedColor, LengthPercentage};
-use style_traits::{ParsingMode, ToCss};
+use style_traits::{CssWriter, ParsingMode, ToCss};
 use stylo_atoms::Atom;
 use uuid::Uuid;
 use xml5ever::serialize::TraversalScope;
 
 use crate::dom::bindings::codegen::Bindings::DOMMatrixBinding::DOMMatrix2DInit;
 use crate::dom::bindings::codegen::Bindings::DocumentBinding::DocumentMethods;
+use crate::dom::bindings::codegen::Bindings::DocumentFragmentBinding::DocumentFragmentMethods;
 use crate::dom::bindings::codegen::Bindings::NodeBinding::NodeMethods;
 use crate::dom::bindings::codegen::Bindings::SVGSVGElementBinding::SVGSVGElementMethods;
 use crate::dom::bindings::error::Fallible;
@@ -38,16 +66,40 @@ use crate::dom::bindings::reflector::DomGlobal;
 use crate::dom::bindings::root::{DomRoot, LayoutDom};
 use crate::dom::bindings::str::DOMString;
 use crate::dom::document::Document;
+use crate::dom::documentfragment::DocumentFragment;
 use crate::dom::dommatrixreadonly::dommatrix2dinit_to_matrix;
-use crate::dom::svg::svgtransform::SVGTransform;
 use crate::dom::element::attributes::storage::AttrRef;
-use crate::dom::element::{AttributeMutation, Element};
+use crate::dom::element::{AttributeMutation, CustomElementCreationMode, Element, ElementCreator};
 use crate::dom::iterators::ShadowIncluding;
 use crate::dom::node::virtualmethods::VirtualMethods;
 use crate::dom::node::{
     ChildrenMutation, CloneChildrenFlag, Node, NodeDamage, NodeTraits, UnbindContext,
 };
-use crate::dom::svg::svggraphicselement::SVGGraphicsElement;
+use crate::dom::svg::svggeometryelement::{SVGGeometryElement, parse_svg_path_length_attr};
+use crate::dom::svg::svggraphicselement::{SVGGraphicsElement, parse_view_box};
+use crate::dom::svg::svgtransform::SVGTransform;
+use crate::dom::svg::svgtransformlist::parse_transform_attribute;
+use crate::event_loop::script_thread::SharedRwLocks;
+
+const RETAINED_SERIALIZED_URLS_CAP: usize = 2;
+const LARGE_SVG_DATA_URL_THRESHOLD_BYTES: usize = 64 * 1024;
+
+fn deterministic_128bit_hash(bytes: &[u8]) -> (u64, u64) {
+    let mut h1: u64 = 0xcbf29ce484222325;
+    let mut h2: u64 = 0x9e3779b97f4a7c15 ^ (bytes.len() as u64);
+    for (idx, &byte) in bytes.iter().enumerate() {
+        h1 ^= byte as u64;
+        h1 = h1.wrapping_mul(0x100000001b3);
+        h2 ^= (byte as u64).wrapping_add((idx as u64).rotate_left(13));
+        h2 = h2.wrapping_mul(0xff51afd7ed558ccd);
+    }
+    let mix = |mut x: u64| {
+        x = (x ^ (x >> 30)).wrapping_mul(0xbf58476d1ce4e5b9);
+        x = (x ^ (x >> 27)).wrapping_mul(0x94d049bb133111eb);
+        x ^ (x >> 31)
+    };
+    (mix(h1), mix(h2))
+}
 
 #[dom_struct]
 pub(crate) struct SVGSVGElement {
@@ -59,7 +111,10 @@ pub(crate) struct SVGSVGElement {
     // on each layout and must be invalidated when the subtree changes.
     #[no_trace]
     cached_serialized_data_url: AtomicRefCell<Option<Result<ServoUrl, ()>>>,
+    #[no_trace]
+    retained_serialized_urls: AtomicRefCell<VecDeque<ServoUrl>>,
     needs_reserialization: Cell<bool>,
+    skip_layout_requeue: AtomicBool,
 }
 
 impl SVGSVGElement {
@@ -72,7 +127,9 @@ impl SVGSVGElement {
             svggraphicselement: SVGGraphicsElement::new_inherited(local_name, prefix, document),
             uuid: Uuid::new_v4(),
             cached_serialized_data_url: Default::default(),
+            retained_serialized_urls: Default::default(),
             needs_reserialization: Cell::new(true),
+            skip_layout_requeue: AtomicBool::new(false),
         }
     }
 
@@ -92,22 +149,36 @@ impl SVGSVGElement {
         )
     }
 
+    pub(crate) fn set_skip_layout_requeue(&self, skip: bool) {
+        self.skip_layout_requeue.store(skip, Ordering::Release);
+    }
+
+    pub(crate) fn needs_reserialization(&self) -> bool {
+        self.needs_reserialization.get()
+    }
+
     pub(crate) fn mark_subtree_dirty(&self, no_gc: &NoGC) {
+        self.skip_layout_requeue.store(false, Ordering::Release);
         if !self.needs_reserialization.replace(true) {
             self.upcast::<Node>().dirty(no_gc, NodeDamage::Other);
         }
     }
 
+    pub(crate) fn force_dirty_for_reserialization(&self, no_gc: &NoGC) {
+        self.skip_layout_requeue.store(false, Ordering::Release);
+        self.needs_reserialization.set(true);
+        self.upcast::<Node>().dirty(no_gc, NodeDamage::Other);
+    }
+
     pub(crate) fn serialize_and_cache_subtree(&self, cx: &mut js::context::JSContext) -> bool {
+        let self_elem = self.upcast::<Element>();
+        if self_elem.is_display_none() {
+            self.needs_reserialization.set(true);
+            return false;
+        }
         self.needs_reserialization.set(false);
         let document_fragment = self.owner_document().CreateDocumentFragment(cx);
-        let cloned_node = Node::clone(
-            cx,
-            self.upcast(),
-            None,
-            CloneChildrenFlag::CloneChildren,
-            None,
-        );
+        let cloned_node = clone_subtree_for_svg_serialization(cx, self.upcast());
         if document_fragment
             .upcast::<Node>()
             .AppendChild(cx, &cloned_node)
@@ -119,7 +190,10 @@ impl SVGSVGElement {
         }
 
         let doc = self.owner_document();
-        let url = doc.url().into_url().into();
+        let owner_window = self.owner_window();
+        let doc_url = doc.url();
+        let style_locks = doc.shared_style_locks();
+        let url = doc_url.clone().into_url().into();
         let parser_context = ParserContext::new(
             Origin::Author,
             &url,
@@ -131,26 +205,68 @@ impl SVGSVGElement {
             None,
             /* attr_taint = */ Default::default(),
         );
+        let root_style = owner_window.resolve_style_without_reflow(self_elem);
+        let root_viewport = compute_svg_viewport(
+            self.upcast(),
+            root_style.as_deref(),
+            SvgViewport::default_root(),
+        );
+
+        let mut pre_resolved_styles = FxHashMap::default();
+        batch_resolve_unstyled_svg_styles(
+            &owner_window,
+            self.upcast(),
+            false,
+            &mut pre_resolved_styles,
+        );
+
         let mut use_element_styles = Vec::new();
+        let mut next_clip_id = 0usize;
+        let mut has_non_scaling_stroke = false;
+        let mut style_ctx = SubtreeStyleContext {
+            document: &doc,
+            root_cloned_node: &cloned_node,
+            pre_resolved_styles: &pre_resolved_styles,
+            doc_url: &doc_url,
+            parser_context: &parser_context,
+            style_locks,
+            fallback_style: None,
+            in_use_clone: false,
+            use_element_styles: &mut use_element_styles,
+            next_clip_id: &mut next_clip_id,
+            has_non_scaling_stroke: &mut has_non_scaling_stroke,
+        };
         resolve_subtree_styles(
             cx,
             self.upcast(),
             &cloned_node,
-            None,
+            &mut style_ctx,
             None,
             true,
-            &parser_context,
-            &mut use_element_styles,
+            root_viewport,
         );
 
-        let root_fallback_style = effective_computed_style(self.upcast(), None);
+        let root_fallback_style = root_style
+            .clone()
+            .or_else(|| effective_computed_style(self.upcast(), None));
         self.process_use_elements(
             cx,
             &cloned_node,
+            &doc,
+            &owner_window,
+            &doc_url,
             &parser_context,
+            style_locks,
+            &mut pre_resolved_styles,
             &use_element_styles,
             root_fallback_style.as_ref(),
+            &mut next_clip_id,
+            &mut has_non_scaling_stroke,
         );
+        normalize_xlink_href_in_subtree(cx, &cloned_node);
+        if has_non_scaling_stroke {
+            apply_non_scaling_strokes(cx, &doc, &cloned_node, root_style.as_deref());
+        }
 
         let Ok(xml_source) = cloned_node.xml_serialize(TraversalScope::IncludeNode) else {
             *self.cached_serialized_data_url.borrow_mut() = Some(Err(()));
@@ -158,8 +274,19 @@ impl SVGSVGElement {
         };
 
         let xml_source: String = xml_source.into();
-        let base64_encoded_source = base64::engine::general_purpose::STANDARD.encode(xml_source);
-        let data_url = format!("data:image/svg+xml;base64,{base64_encoded_source}");
+        let data_url = if xml_source.len() > LARGE_SVG_DATA_URL_THRESHOLD_BYTES {
+            let (h1, h2) = deterministic_128bit_hash(xml_source.as_bytes());
+            format!(
+                "data:image/svg+xml;charset=utf-8;svgid={};len={};h={:016x}{:016x},",
+                self.uuid,
+                xml_source.len(),
+                h1,
+                h2
+            )
+        } else {
+            let base64_encoded_source = base64::engine::general_purpose::STANDARD.encode(&xml_source);
+            format!("data:image/svg+xml;base64,{base64_encoded_source}")
+        };
         match ServoUrl::parse(&data_url) {
             Ok(new_url) => {
                 let prev_url = self.cached_serialized_data_url.borrow().clone();
@@ -167,15 +294,56 @@ impl SVGSVGElement {
                     if old_url == new_url {
                         return false;
                     }
-                    let owner_window = self.owner_window();
-                    owner_window.layout_mut().remove_cached_image(&old_url);
-                    owner_window.image_cache().evict_completed_image(
-                        &old_url,
-                        owner_window.origin().immutable(),
-                        &None,
+                    let mut retained = self.retained_serialized_urls.borrow_mut();
+                    if let Some(pos) = retained.iter().position(|u| *u == new_url) {
+                        retained.remove(pos);
+                    }
+                    retained.push_back(old_url);
+                    while retained.len() > RETAINED_SERIALIZED_URLS_CAP {
+                        if let Some(stale_url) = retained.pop_front() {
+                            owner_window.layout_mut().remove_cached_image(&stale_url);
+                            owner_window.image_cache().evict_completed_image(
+                                &stale_url,
+                                owner_window.origin().immutable(),
+                                &None,
+                            );
+                        }
+                    }
+                }
+                let image_cache = owner_window.image_cache();
+                let origin_ref = owner_window.origin();
+                let origin = origin_ref.immutable();
+                if let ImageCacheResult::ReadyForRequest(pending_id) =
+                    image_cache.get_cached_image_status(new_url.clone(), origin, None)
+                {
+                    let request_id = RequestId(Uuid::new_v4());
+                    let mut metadata = Metadata::default(new_url.clone());
+                    metadata.set_content_type(Some(&mime::IMAGE_SVG));
+                    image_cache.notify_pending_response(
+                        pending_id,
+                        FetchResponseMsg::ProcessResponse(
+                            request_id,
+                            Ok(FetchMetadata::Unfiltered(metadata)),
+                        ),
+                    );
+                    image_cache.notify_pending_response(
+                        pending_id,
+                        FetchResponseMsg::ProcessResponseChunk(
+                            request_id,
+                            Bytes::from(xml_source.into_bytes()),
+                        ),
+                    );
+                    image_cache.notify_pending_response(
+                        pending_id,
+                        FetchResponseMsg::ProcessResponseEOF(
+                            request_id,
+                            Ok(()),
+                            ResourceFetchTiming::new(ResourceTimingType::Resource),
+                        ),
                     );
                 }
                 *self.cached_serialized_data_url.borrow_mut() = Some(Ok(new_url));
+                doc.mark_svg_serialized_in_reflow();
                 true
             },
             Err(error) => {
@@ -186,49 +354,91 @@ impl SVGSVGElement {
         }
     }
 
+    #[expect(clippy::too_many_arguments)]
     fn process_use_elements(
         &self,
         cx: &mut JSContext,
         root_node: &Node,
+        document: &Document,
+        owner_window: &crate::dom::window::Window,
+        doc_url: &ServoUrl,
         parser_context: &ParserContext<'_>,
-        use_element_styles: &[(DomRoot<Element>, Option<ServoArc<ComputedValues>>)],
+        style_locks: &SharedRwLocks,
+        pre_resolved_styles: &mut FxHashMap<usize, ServoArc<ComputedValues>>,
+        use_element_styles: &[PendingUseElement],
         root_fallback_style: Option<&ServoArc<ComputedValues>>,
+        next_clip_id: &mut usize,
+        has_non_scaling_stroke: &mut bool,
     ) {
-        for node in root_node.traverse_preorder(ShadowIncluding::No) {
-            if let Some(element) = node.downcast::<Element>() &&
-                element.local_name() == &local_name!("use")
-            {
-                let fallback_style = use_element_styles
-                    .iter()
-                    .find(|(use_el, _)| **use_el == *element)
-                    .and_then(|(_, style)| style.as_ref())
-                    .or(root_fallback_style);
-                self.process_single_use_element(
-                    cx,
-                    element,
-                    root_node,
-                    parser_context,
-                    fallback_style,
-                );
-            }
+        let mut use_ctx = UseExpansionContext::new(root_node);
+        for entry in use_element_styles {
+            let orig_scope_node = entry.orig_use.upcast::<Node>();
+            let fallback_style = entry.fallback_style.as_ref().or(root_fallback_style);
+            self.process_single_use_element(
+                cx,
+                &entry.cloned_use,
+                orig_scope_node,
+                root_node,
+                document,
+                owner_window,
+                doc_url,
+                parser_context,
+                style_locks,
+                pre_resolved_styles,
+                fallback_style,
+                entry.viewport,
+                &mut use_ctx,
+                next_clip_id,
+                has_non_scaling_stroke,
+                0,
+            );
         }
     }
 
+    #[expect(clippy::too_many_arguments)]
     fn process_single_use_element(
         &self,
         cx: &mut JSContext,
         use_element: &Element,
+        orig_scope_node: &Node,
         root_node: &Node,
+        document: &Document,
+        owner_window: &crate::dom::window::Window,
+        doc_url: &ServoUrl,
         parser_context: &ParserContext<'_>,
+        style_locks: &SharedRwLocks,
+        pre_resolved_styles: &mut FxHashMap<usize, ServoArc<ComputedValues>>,
         fallback_style: Option<&ServoArc<ComputedValues>>,
+        viewport: SvgViewport,
+        use_ctx: &mut UseExpansionContext,
+        next_clip_id: &mut usize,
+        has_non_scaling_stroke: &mut bool,
+        depth: usize,
     ) {
-        let href = use_element.get_string_attribute(&local_name!("href"));
-        let Some(id_string) = href.str().strip_prefix("#").map(DOMString::from) else {
+        const MAX_USE_DEPTH: usize = 16;
+        let Some(href) = get_use_href(use_element) else {
             return;
         };
+        normalize_element_href_attr(cx, use_element, &href);
+        let Some(raw_id) = href.trim().strip_prefix('#') else {
+            return;
+        };
+        if raw_id.is_empty() ||
+            depth >= MAX_USE_DEPTH ||
+            use_ctx.visited_ids.iter().any(|visited| visited == raw_id)
+        {
+            return;
+        }
 
-        let document = self.upcast::<Node>().owner_doc();
-        let Some(referenced_element) = document.GetElementById(cx, id_string) else {
+        // If the target already exists inside the enclosing `root_node` during recursive `<use>`
+        // expansion, it was cloned together with the outer subtree and needs no second clone.
+        if depth > 0 && find_id_in_subtree(root_node, raw_id) {
+            return;
+        }
+
+        let Some(referenced_element) =
+            resolve_element_by_id_in_scope(cx, orig_scope_node, document, DOMString::from(raw_id))
+        else {
             return;
         };
         let referenced_node = referenced_element.upcast::<Node>();
@@ -239,38 +449,90 @@ impl SVGSVGElement {
             .any(|ancestor| ancestor.is::<SVGSVGElement>())
         {
             return;
-        };
+        }
 
-        // Don't use this node if it already exists within the same `<svg>` element.
+        // If the target already exists within the same `<svg>` element, `root_node` already
+        // contains it; do not clone it a second time.
         if referenced_node
             .inclusive_ancestors_unrooted(cx.no_gc(), ShadowIncluding::No)
             .any(|ancestor| *ancestor == self.upcast())
         {
             return;
-        };
+        }
 
-        let cloned_node = Node::clone(
-            cx,
+        batch_resolve_unstyled_svg_styles(
+            owner_window,
             referenced_node,
-            None,
-            CloneChildrenFlag::CloneChildren,
-            None,
+            true,
+            pre_resolved_styles,
         );
+        let cloned_target = clone_subtree_for_svg_serialization(cx, referenced_node);
         let mut nested_use_styles = Vec::new();
+        let mut nested_style_ctx = SubtreeStyleContext {
+            document,
+            root_cloned_node: root_node,
+            pre_resolved_styles: &*pre_resolved_styles,
+            doc_url,
+            parser_context,
+            style_locks,
+            fallback_style,
+            in_use_clone: true,
+            use_element_styles: &mut nested_use_styles,
+            next_clip_id,
+            has_non_scaling_stroke,
+        };
         resolve_subtree_styles(
             cx,
             referenced_node,
-            &cloned_node,
-            fallback_style,
+            &cloned_target,
+            &mut nested_style_ctx,
             None,
             false,
-            parser_context,
-            &mut nested_use_styles,
+            viewport,
         );
-        let _ = root_node.AppendChild(cx, &cloned_node);
+
+        let target_id = deduplicate_cloned_target_ids(
+            cx,
+            &cloned_target,
+            raw_id,
+            &mut use_ctx.next_id,
+            &mut use_ctx.existing_ids,
+        );
+        if target_id != raw_id {
+            set_element_href_attr(cx, use_element, &format!("#{target_id}"));
+        }
+
+        let defs_node = use_ctx.get_or_create_defs(cx, root_node, document);
+        let _ = defs_node.AppendChild(cx, &cloned_target);
+
+        use_ctx.visited_ids.push(raw_id.to_owned());
+        for nested in &nested_use_styles {
+            self.process_single_use_element(
+                cx,
+                &nested.cloned_use,
+                nested.orig_use.upcast::<Node>(),
+                root_node,
+                document,
+                owner_window,
+                doc_url,
+                parser_context,
+                style_locks,
+                pre_resolved_styles,
+                nested.fallback_style.as_ref().or(fallback_style),
+                nested.viewport,
+                use_ctx,
+                next_clip_id,
+                has_non_scaling_stroke,
+                depth + 1,
+            );
+        }
+        use_ctx.visited_ids.pop();
     }
 
-    fn invalidate_cached_serialized_subtree_and_rasterization_result(&self, no_gc: &NoGC) {
+    pub(crate) fn invalidate_cached_serialized_subtree_and_rasterization_result(
+        &self,
+        no_gc: &NoGC,
+    ) {
         let owner_window = self.owner_window();
         owner_window
             .image_cache()
@@ -283,20 +545,37 @@ impl SVGSVGElement {
                 &None,
             );
         }
+        for url in self.retained_serialized_urls.borrow_mut().drain(..) {
+            owner_window.layout_mut().remove_cached_image(&url);
+            owner_window.image_cache().evict_completed_image(
+                &url,
+                owner_window.origin().immutable(),
+                &None,
+            );
+        }
 
         *self.cached_serialized_data_url.borrow_mut() = None;
         self.needs_reserialization.set(true);
+        self.skip_layout_requeue.store(false, Ordering::Release);
         self.upcast::<Node>().dirty(no_gc, NodeDamage::Other);
     }
 }
 
 impl<'dom> LayoutDom<'dom, SVGSVGElement> {
+    pub(crate) fn take_skip_layout_requeue(self) -> bool {
+        self.unsafe_get()
+            .skip_layout_requeue
+            .swap(false, Ordering::AcqRel)
+    }
+
     pub(crate) fn data(self) -> SVGElementData<'dom> {
         let svg_id = self.unsafe_get().uuid;
         let element = self.upcast::<Element>();
         let width = element.get_attr_for_layout(&ns!(), &local_name!("width"));
         let height = element.get_attr_for_layout(&ns!(), &local_name!("height"));
         let view_box = element.get_attr_for_layout(&ns!(), &local_name!("viewBox"));
+        let preserve_aspect_ratio =
+            element.get_attr_for_layout(&ns!(), &local_name!("preserveAspectRatio"));
         SVGElementData {
             source: self
                 .unsafe_get()
@@ -307,6 +586,7 @@ impl<'dom> LayoutDom<'dom, SVGSVGElement> {
             width,
             height,
             view_box,
+            preserve_aspect_ratio,
             svg_id,
         }
     }
@@ -340,9 +620,22 @@ impl VirtualMethods for SVGSVGElement {
         attr: AttrRef<'_>,
         mutation: AttributeMutation,
     ) {
+        self.skip_layout_requeue.store(false, Ordering::Release);
         self.super_type()
             .unwrap()
             .attribute_mutated(cx, attr, mutation);
+        if *attr.namespace() == ns!() &&
+            (matches!(
+                attr.local_name(),
+                &local_name!("viewBox") |
+                    &local_name!("preserveAspectRatio") |
+                    &local_name!("width") |
+                    &local_name!("height")
+            ) || str::eq_ignore_ascii_case(attr.local_name(), "viewbox") ||
+                str::eq_ignore_ascii_case(attr.local_name(), "preserveaspectratio"))
+        {
+            self.upcast::<Node>().dirty(cx.no_gc(), NodeDamage::Other);
+        }
     }
 
     fn attribute_affects_presentational_hints(&self, attr: AttrRef<'_>) -> bool {
@@ -373,7 +666,7 @@ impl VirtualMethods for SVGSVGElement {
                     None,
                     /* attr_taint = */ Default::default(),
                 );
-                let val = LengthPercentage::parse_quirky(
+                let val = LengthPercentage::parse_non_negative_quirky(
                     &context,
                     parser,
                     style::values::specified::AllowQuirks::Always,
@@ -404,22 +697,435 @@ impl VirtualMethods for SVGSVGElement {
 
 const MAX_VAR_DEPTH: usize = 8;
 
-#[derive(Clone, Copy, PartialEq)]
+#[derive(Clone, PartialEq)]
 enum ResolvedSvgPaint {
     None,
     Color(AbsoluteColor),
+    Url(String),
 }
 
 #[derive(Clone, Copy)]
+pub(super) struct SvgViewport {
+    pub(super) vb_x: f64,
+    pub(super) vb_y: f64,
+    pub(super) vb_w: f64,
+    pub(super) vb_h: f64,
+    pub(super) vw: f64,
+    pub(super) vh: f64,
+}
+
+impl SvgViewport {
+    fn default_root() -> Self {
+        Self {
+            vb_x: 0.0,
+            vb_y: 0.0,
+            vb_w: 300.0,
+            vb_h: 150.0,
+            vw: 300.0,
+            vh: 150.0,
+        }
+    }
+
+    fn diagonal(&self) -> f64 {
+        ((self.vb_w * self.vb_w + self.vb_h * self.vb_h) * 0.5).sqrt()
+    }
+}
+
+#[derive(Clone)]
+struct PendingUseElement {
+    cloned_use: DomRoot<Element>,
+    orig_use: DomRoot<Element>,
+    fallback_style: Option<ServoArc<ComputedValues>>,
+    viewport: SvgViewport,
+}
+
+struct UseExpansionContext {
+    defs_node: Option<DomRoot<Node>>,
+    next_id: usize,
+    existing_ids: FxHashSet<String>,
+    visited_ids: Vec<String>,
+}
+
+impl UseExpansionContext {
+    fn new(root_node: &Node) -> Self {
+        let mut existing_ids = FxHashSet::default();
+        for node in root_node.traverse_preorder(ShadowIncluding::No) {
+            if let Some(el) = node.downcast::<Element>() &&
+                el.has_attribute(&local_name!("id"))
+            {
+                let id_val = el.get_string_attribute(&local_name!("id"));
+                let trimmed = id_val.str().trim().to_owned();
+                if !trimmed.is_empty() {
+                    existing_ids.insert(trimmed);
+                }
+            }
+        }
+        Self {
+            defs_node: find_direct_defs_child(root_node),
+            next_id: 0,
+            existing_ids,
+            visited_ids: Vec::new(),
+        }
+    }
+
+    fn get_or_create_defs(
+        &mut self,
+        cx: &mut JSContext,
+        root_node: &Node,
+        document: &Document,
+    ) -> DomRoot<Node> {
+        if let Some(ref defs) = self.defs_node {
+            return defs.clone();
+        }
+        let defs_node = ensure_defs_child(cx, root_node, document);
+        self.defs_node = Some(defs_node.clone());
+        defs_node
+    }
+}
+
+fn ensure_defs_child(cx: &mut JSContext, root_node: &Node, document: &Document) -> DomRoot<Node> {
+    if let Some(existing) = find_direct_defs_child(root_node) {
+        return existing;
+    }
+    let defs_elem = Element::create(
+        cx,
+        QualName::new(None, ns!(svg), local_name!("defs")),
+        None,
+        document,
+        ElementCreator::ScriptCreated,
+        CustomElementCreationMode::Asynchronous,
+        None,
+    );
+    let defs_node = DomRoot::upcast::<Node>(defs_elem);
+    let _ = root_node.InsertBefore(cx, &defs_node, root_node.GetFirstChild().as_deref());
+    defs_node
+}
+
+fn find_direct_defs_child(root_node: &Node) -> Option<DomRoot<Node>> {
+    root_node.children().find(|child| {
+        child
+            .downcast::<Element>()
+            .is_some_and(|el| el.local_name() == &local_name!("defs"))
+    })
+}
+
+fn alloc_unique_use_id(next_id: &mut usize, existing_ids: &mut FxHashSet<String>) -> String {
+    loop {
+        let candidate = format!("__rovelo_use_{}", *next_id);
+        *next_id += 1;
+        if existing_ids.insert(candidate.clone()) {
+            return candidate;
+        }
+    }
+}
+
+fn find_id_in_subtree(root: &Node, target_id: &str) -> bool {
+    root.traverse_preorder(ShadowIncluding::No).any(|node| {
+        node.downcast::<Element>().is_some_and(|el| {
+            el.has_attribute(&local_name!("id")) &&
+                el.get_string_attribute(&local_name!("id")).str().trim() == target_id
+        })
+    })
+}
+
+pub(super) fn get_use_href(element: &Element) -> Option<String> {
+    if element.has_attribute(&local_name!("href")) {
+        let href = element.get_string_attribute(&local_name!("href"));
+        let raw = href.str();
+        if !raw.trim().is_empty() {
+            return Some(raw.to_owned());
+        }
+    }
+    element
+        .get_attribute_string_value_with_namespace(&ns!(xlink), &local_name!("href"))
+        .filter(|s| !s.trim().is_empty())
+}
+
+fn set_element_href_attr(cx: &mut JSContext, element: &Element, value: &str) {
+    // `Element::set_attribute` matches by local name across all namespaces and would mutate an
+    // existing `xlink:href` in place before `remove_attribute(ns!(xlink), ...)` deletes it.
+    element.set_attribute_with_namespace(
+        cx,
+        local_name!("href"),
+        AttrValue::String(value.to_owned()),
+        local_name!("href"),
+        ns!(),
+        None,
+    );
+    element.remove_attribute(cx, &ns!(xlink), &local_name!("href"));
+}
+
+fn normalize_element_href_attr(cx: &mut JSContext, element: &Element, href: &str) {
+    let has_non_empty_href = element.has_attribute(&local_name!("href")) &&
+        !element
+            .get_string_attribute(&local_name!("href"))
+            .str()
+            .trim()
+            .is_empty();
+    if !has_non_empty_href {
+        set_element_href_attr(cx, element, href);
+    } else {
+        element.remove_attribute(cx, &ns!(xlink), &local_name!("href"));
+    }
+}
+
+fn normalize_xlink_href_in_subtree(cx: &mut JSContext, root_node: &Node) {
+    for node in root_node.traverse_preorder(ShadowIncluding::No) {
+        let Some(element) = node.downcast::<Element>() else {
+            continue;
+        };
+        if let Some(value) =
+            element.get_attribute_string_value_with_namespace(&ns!(xlink), &local_name!("href"))
+        {
+            normalize_element_href_attr(cx, element, &value);
+        }
+    }
+}
+
+pub(super) fn resolve_element_by_id_in_scope(
+    cx: &mut JSContext,
+    scope_node: &Node,
+    document: &Document,
+    id: DOMString,
+) -> Option<DomRoot<Element>> {
+    if let Some(shadow_root) = scope_node.containing_shadow_root() &&
+        let Some(element) = shadow_root
+            .upcast::<DocumentFragment>()
+            .GetElementById(cx, id.clone())
+    {
+        return Some(element);
+    }
+    document.GetElementById(cx, id)
+}
+
+fn rewrite_url_id_refs(value: &str, id_map: &FxHashMap<String, String>) -> String {
+    let mut result = value.to_owned();
+    for (old_id, new_id) in id_map {
+        let old_url = format!("url(#{old_id})");
+        let new_url = format!("url(#{new_id})");
+        if result.contains(&old_url) {
+            result = result.replace(&old_url, &new_url);
+        }
+        let old_quoted_dq = format!("url(\"#{old_id}\")");
+        if result.contains(&old_quoted_dq) {
+            result = result.replace(&old_quoted_dq, &new_url);
+        }
+        let old_quoted_sq = format!("url('#{old_id}')");
+        if result.contains(&old_quoted_sq) {
+            result = result.replace(&old_quoted_sq, &new_url);
+        }
+        if result.trim() == format!("#{old_id}") {
+            result = format!("#{new_id}");
+        }
+    }
+    result
+}
+
+fn set_cloned_style_attribute(cx: &mut JSContext, elem: &Element, value: String) {
+    let doc = elem.owner_document();
+    let shared_lock = doc.style_shared_author_lock();
+    let block = parse_style_attribute(
+        &value,
+        &UrlExtraData(doc.base_url().get_arc()),
+        None,
+        doc.quirks_mode(),
+        CssRuleType::Style,
+    );
+    elem.set_attribute(
+        cx,
+        &local_name!("style"),
+        AttrValue::Declaration {
+            block: ServoArc::new(shared_lock.wrap(block)),
+            lock: shared_lock.clone(),
+            serialization: value.into(),
+        },
+    );
+}
+
+fn deduplicate_cloned_target_ids(
+    cx: &mut JSContext,
+    cloned_target: &Node,
+    orig_id: &str,
+    next_id: &mut usize,
+    existing_ids: &mut FxHashSet<String>,
+) -> String {
+    let target_id = if existing_ids.insert(orig_id.to_owned()) {
+        orig_id.to_owned()
+    } else {
+        alloc_unique_use_id(next_id, existing_ids)
+    };
+    if let Some(target_elem) = cloned_target.downcast::<Element>() &&
+        target_id != orig_id
+    {
+        target_elem.set_attribute(
+            cx,
+            &local_name!("id"),
+            AttrValue::Atom(Atom::from(target_id.as_str())),
+        );
+    }
+
+    let mut id_map = FxHashMap::default();
+    for node in cloned_target.traverse_preorder(ShadowIncluding::No).skip(1) {
+        let Some(elem) = node.downcast::<Element>() else {
+            continue;
+        };
+        if elem.has_attribute(&local_name!("id")) {
+            let raw = elem.get_string_attribute(&local_name!("id"));
+            let old = raw.str().trim().to_owned();
+            if !old.is_empty() {
+                if !existing_ids.insert(old.clone()) {
+                    let new_id = alloc_unique_use_id(next_id, existing_ids);
+                    elem.set_attribute(
+                        cx,
+                        &local_name!("id"),
+                        AttrValue::Atom(Atom::from(new_id.as_str())),
+                    );
+                    id_map.insert(old, new_id);
+                }
+            }
+        }
+    }
+
+    if !id_map.is_empty() {
+        let ref_attrs = [
+            local_name!("fill"),
+            local_name!("stroke"),
+            local_name!("clip-path"),
+            local_name!("mask"),
+            local_name!("filter"),
+            local_name!("marker-start"),
+            local_name!("marker-mid"),
+            local_name!("marker-end"),
+            local_name!("href"),
+            local_name!("style"),
+        ];
+        for node in cloned_target.traverse_preorder(ShadowIncluding::No) {
+            let Some(elem) = node.downcast::<Element>() else {
+                continue;
+            };
+            for attr in &ref_attrs {
+                if elem.has_attribute(attr) {
+                    let raw = elem.get_string_attribute(attr);
+                    let updated = rewrite_url_id_refs(&raw.str(), &id_map);
+                    if updated != *raw.str() {
+                        if attr == &local_name!("style") {
+                            set_cloned_style_attribute(cx, elem, updated);
+                        } else {
+                            elem.set_attribute_with_namespace(
+                                cx,
+                                attr.clone(),
+                                AttrValue::String(updated),
+                                attr.clone(),
+                                ns!(),
+                                None,
+                            );
+                        }
+                    }
+                }
+            }
+            if let Some(raw) =
+                elem.get_attribute_string_value_with_namespace(&ns!(xlink), &local_name!("href"))
+            {
+                let updated = rewrite_url_id_refs(&raw, &id_map);
+                normalize_element_href_attr(cx, elem, &updated);
+            }
+        }
+    }
+
+    target_id
+}
+
+#[derive(Clone)]
 struct ParentResolvedState {
     color: AbsoluteColor,
     fill: Option<ResolvedSvgPaint>,
     stroke: Option<ResolvedSvgPaint>,
 }
 
+struct SubtreeStyleContext<'a> {
+    document: &'a Document,
+    root_cloned_node: &'a Node,
+    pre_resolved_styles: &'a FxHashMap<usize, ServoArc<ComputedValues>>,
+    doc_url: &'a ServoUrl,
+    parser_context: &'a ParserContext<'a>,
+    style_locks: &'a SharedRwLocks,
+    fallback_style: Option<&'a ServoArc<ComputedValues>>,
+    in_use_clone: bool,
+    use_element_styles: &'a mut Vec<PendingUseElement>,
+    next_clip_id: &'a mut usize,
+    has_non_scaling_stroke: &'a mut bool,
+}
+
+fn node_address_key(node: &Node) -> usize {
+    node.to_trusted_node_address().0 as usize
+}
+
+fn collect_unstyled_svg_element_addresses(
+    root: &Node,
+    include_root: bool,
+    skip_existing: &FxHashMap<usize, ServoArc<ComputedValues>>,
+    seen: &mut FxHashSet<usize>,
+    out: &mut Vec<TrustedNodeAddress>,
+) {
+    let mut stack = Vec::new();
+    if include_root {
+        stack.push(DomRoot::from_ref(root));
+    } else {
+        for child in root.rev_children() {
+            stack.push(child);
+        }
+    }
+    while let Some(node) = stack.pop() {
+        let Some(elem) = node.downcast::<Element>() else {
+            continue;
+        };
+        if elem.local_name() == &local_name!("foreignObject") ||
+            elem.local_name() == &local_name!("script")
+        {
+            continue;
+        }
+        if node.is_connected() && elem.style_without_reflow().is_none() {
+            let addr = node.to_trusted_node_address();
+            let key = addr.0 as usize;
+            if !skip_existing.contains_key(&key) && seen.insert(key) {
+                out.push(addr);
+            }
+        }
+        for child in node.rev_children() {
+            stack.push(child);
+        }
+    }
+}
+
+fn batch_resolve_unstyled_svg_styles(
+    owner_window: &crate::dom::window::Window,
+    root: &Node,
+    include_root: bool,
+    pre_resolved_styles: &mut FxHashMap<usize, ServoArc<ComputedValues>>,
+) {
+    let mut seen = FxHashSet::default();
+    let mut batch_addrs = Vec::new();
+    collect_unstyled_svg_element_addresses(
+        root,
+        include_root,
+        pre_resolved_styles,
+        &mut seen,
+        &mut batch_addrs,
+    );
+    if batch_addrs.is_empty() {
+        return;
+    }
+    let resolved = owner_window.resolve_styles_without_reflow(&batch_addrs);
+    for (addr, style_opt) in batch_addrs.into_iter().zip(resolved) {
+        if let Some(style) = style_opt {
+            pre_resolved_styles.insert(addr.0 as usize, style);
+        }
+    }
+}
+
 /// Returns the computed style of `node`, or its nearest styled ancestor (or `fallback`
 /// for unstyled `<use>` targets inside `display: none` sprites) without triggering reflow.
-fn effective_computed_style(
+pub(super) fn effective_computed_style(
     node: &Node,
     fallback: Option<&ServoArc<ComputedValues>>,
 ) -> Option<ServoArc<ComputedValues>> {
@@ -437,14 +1143,48 @@ fn format_srgb_legacy(color: AbsoluteColor) -> String {
     color.into_srgb_legacy().to_css_string()
 }
 
+fn format_svg_f64(v: f64) -> String {
+    let clean = if !v.is_finite() || v == 0.0 { 0.0 } else { v };
+    format!("{clean}")
+}
+
+fn format_svg_f32(v: f32) -> String {
+    let clean = if !v.is_finite() || v == 0.0 { 0.0 } else { v };
+    format!("{clean}")
+}
+
+fn format_svg_computed_url(url: &ComputedUrl, doc_url: &ServoUrl) -> String {
+    if let Some(resolved) = url.url() &&
+        let Some(fragment) = resolved.fragment() &&
+        (resolved.as_str().starts_with('#') ||
+            (resolved.origin() == doc_url.as_url().origin() &&
+                resolved.path() == doc_url.as_url().path() &&
+                resolved.query() == doc_url.as_url().query()))
+    {
+        return format!("url(#{fragment})");
+    }
+    url.to_css_string()
+}
+
+fn format_url_or_none(value: &UrlOrNone, doc_url: &ServoUrl) -> String {
+    match value {
+        UrlOrNone::None => String::from("none"),
+        UrlOrNone::Url(url) => format_svg_computed_url(url, doc_url),
+    }
+}
+
 fn resolve_svg_paint(
     paint: &SVGPaint,
     current_color: &AbsoluteColor,
+    doc_url: &ServoUrl,
 ) -> Option<ResolvedSvgPaint> {
     match &paint.kind {
         SVGPaintKind::None => Some(ResolvedSvgPaint::None),
-        SVGPaintKind::Color(color) => {
-            Some(ResolvedSvgPaint::Color(color.resolve_to_absolute(current_color)))
+        SVGPaintKind::Color(color) => Some(ResolvedSvgPaint::Color(
+            color.resolve_to_absolute(current_color),
+        )),
+        SVGPaintKind::PaintServer(url) => {
+            Some(ResolvedSvgPaint::Url(format_svg_computed_url(url, doc_url)))
         },
         _ => None,
     }
@@ -454,37 +1194,597 @@ fn paint_to_attr_string(paint: ResolvedSvgPaint) -> String {
     match paint {
         ResolvedSvgPaint::None => String::from("none"),
         ResolvedSvgPaint::Color(color) => format_srgb_legacy(color),
+        ResolvedSvgPaint::Url(url) => url,
     }
 }
 
-/// Resolves CSS `var(...)`, `currentColor`, and computed `color`/`fill`/`stroke` onto
-/// `cloned_node` by reading computed styles from the parallel live DOM `orig_node`.
-#[expect(clippy::too_many_arguments)]
+pub(super) fn resolve_lp(lp: &ComputedLengthPercentage, basis: f64, zoom: f32) -> f64 {
+    let zoom_f64 = if zoom > 0.0 { zoom as f64 } else { 1.0 };
+    lp.to_pixel_length(Au::from_f64_px(basis * zoom_f64)).px() as f64 / zoom_f64
+}
+
+fn parse_svg_length_with_sign(raw: &str, basis: f64, allow_negative: bool) -> Option<f64> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    if let Some(pct) = trimmed.strip_suffix('%') {
+        let val = pct.trim().parse::<f64>().ok()?;
+        return (val.is_finite() && (allow_negative || val >= 0.0))
+            .then_some(basis * (val / 100.0));
+    }
+    let numeric = trimmed.strip_suffix("px").unwrap_or(trimmed).trim();
+    let val = numeric.parse::<f64>().ok()?;
+    (val.is_finite() && (allow_negative || val >= 0.0)).then_some(val)
+}
+
+pub(super) fn parse_simple_svg_length(raw: &str, basis: f64) -> Option<f64> {
+    parse_svg_length_with_sign(raw, basis, false)
+}
+
+pub(super) fn parse_signed_svg_length(raw: &str, basis: f64) -> Option<f64> {
+    parse_svg_length_with_sign(raw, basis, true)
+}
+
+fn needs_svg_root_length_resolution(raw: &str) -> bool {
+    let trimmed = raw.trim().to_ascii_lowercase();
+    if trimmed.is_empty() || trimmed.ends_with('%') {
+        return false;
+    }
+    trimmed.contains("var(") ||
+        trimmed.contains("calc(") ||
+        trimmed.contains("min(") ||
+        trimmed.contains("max(") ||
+        trimmed.contains("clamp(") ||
+        trimmed.ends_with("rem") ||
+        trimmed.ends_with("em") ||
+        trimmed.ends_with("ch") ||
+        trimmed.ends_with("ex") ||
+        trimmed.ends_with("vw") ||
+        trimmed.ends_with("vh") ||
+        trimmed.ends_with("vmin") ||
+        trimmed.ends_with("vmax")
+}
+
+pub(super) fn get_attr_value_ci(element: &Element, name: &LocalName) -> Option<String> {
+    if let Some(value) = element.get_attribute_string_value_with_namespace(&ns!(), name) {
+        return Some(value);
+    }
+    let lower = name.to_ascii_lowercase();
+    if lower != *name {
+        return element.get_attribute_string_value_with_namespace(&ns!(), &lower);
+    }
+    None
+}
+
+fn compute_svg_viewport(
+    svg_elem: &Element,
+    style: Option<&ComputedValues>,
+    parent: SvgViewport,
+) -> SvgViewport {
+    compute_svg_viewport_with_zero(svg_elem, style, parent, false)
+}
+
+pub(super) fn compute_svg_viewport_with_zero(
+    svg_elem: &Element,
+    style: Option<&ComputedValues>,
+    parent: SvgViewport,
+    allow_zero_size: bool,
+) -> SvgViewport {
+    let zoom = style.map_or(1.0, |s| s.effective_zoom.value());
+    let resolve_dim = |size: Option<&Size>, attr_name: &LocalName, fallback: f64| -> f64 {
+        let valid = |v: f64| v.is_finite() && if allow_zero_size { v >= 0.0 } else { v > 0.0 };
+        if let Some(Size::LengthPercentage(lp)) = size {
+            let px = resolve_lp(&lp.0, fallback, zoom);
+            if valid(px) {
+                return px;
+            }
+        }
+        get_attr_value_ci(svg_elem, attr_name)
+            .and_then(|raw| parse_simple_svg_length(&raw, fallback))
+            .filter(|v| valid(*v))
+            .unwrap_or(fallback)
+    };
+    let vw = resolve_dim(
+        style.map(|s| &s.get_position().width),
+        &local_name!("width"),
+        parent.vw,
+    );
+    let vh = resolve_dim(
+        style.map(|s| &s.get_position().height),
+        &local_name!("height"),
+        parent.vh,
+    );
+    let (vb_x, vb_y, vb_w, vb_h) = get_attr_value_ci(svg_elem, &local_name!("viewBox"))
+        .and_then(|raw| parse_view_box(&raw))
+        .filter(|(_, _, w, h)| w.is_finite() && h.is_finite() && *w > 0.0 && *h > 0.0)
+        .unwrap_or((0.0, 0.0, vw, vh));
+    SvgViewport {
+        vb_x,
+        vb_y,
+        vb_w,
+        vb_h,
+        vw,
+        vh,
+    }
+}
+
+fn format_color_interpolation(val: ColorInterpolation) -> &'static str {
+    match val {
+        ColorInterpolation::Auto => "auto",
+        ColorInterpolation::Srgb => "sRGB",
+        ColorInterpolation::Linearrgb => "linearRGB",
+    }
+}
+
+fn format_shape_rendering(val: ShapeRendering) -> &'static str {
+    match val {
+        ShapeRendering::Auto => "auto",
+        ShapeRendering::Optimizespeed => "optimizeSpeed",
+        ShapeRendering::Crispedges => "crispEdges",
+        ShapeRendering::Geometricprecision => "geometricPrecision",
+    }
+}
+
+fn format_text_anchor(val: TextAnchor) -> &'static str {
+    match val {
+        TextAnchor::Start => "start",
+        TextAnchor::Middle => "middle",
+        TextAnchor::End => "end",
+    }
+}
+
+fn format_fill_rule(val: FillRule) -> &'static str {
+    match val {
+        FillRule::Nonzero => "nonzero",
+        FillRule::Evenodd => "evenodd",
+    }
+}
+
+fn format_stroke_linecap(val: StrokeLinecap) -> &'static str {
+    match val {
+        StrokeLinecap::Butt => "butt",
+        StrokeLinecap::Round => "round",
+        StrokeLinecap::Square => "square",
+    }
+}
+
+fn format_stroke_linejoin(val: StrokeLinejoin) -> &'static str {
+    match val {
+        StrokeLinejoin::Miter => "miter",
+        StrokeLinejoin::Round => "round",
+        StrokeLinejoin::Bevel => "bevel",
+    }
+}
+
+fn format_clip_path(clip_path: &ClipPath, doc_url: &ServoUrl) -> Option<String> {
+    match clip_path {
+        ClipPath::None => Some(String::from("none")),
+        ClipPath::Url(url) => Some(format_svg_computed_url(url, doc_url)),
+        _ => None,
+    }
+}
+
+fn format_mask_image(images: &[ComputedImage], doc_url: &ServoUrl) -> Option<String> {
+    match images.first()? {
+        ComputedImage::None => Some(String::from("none")),
+        ComputedImage::Url(url) => Some(format_svg_computed_url(url, doc_url)),
+        _ => None,
+    }
+}
+
+pub(super) fn svg_element_transform_ref_box(
+    elem: &Element,
+    transform_box: TransformBox,
+    viewbox: (f64, f64, f64, f64),
+) -> (f64, f64, f64, f64) {
+    thread_local! {
+        static ACTIVE_TRANSFORM_REF_BOXES: std::cell::RefCell<Vec<usize>> =
+            const { std::cell::RefCell::new(Vec::new()) };
+    }
+    struct ReentrancyGuard;
+    impl Drop for ReentrancyGuard {
+        fn drop(&mut self) {
+            ACTIVE_TRANSFORM_REF_BOXES.with(|active| {
+                active.borrow_mut().pop();
+            });
+        }
+    }
+
+    let elem_ptr = elem as *const Element as usize;
+    let is_reentrant = ACTIVE_TRANSFORM_REF_BOXES.with(|active| {
+        let mut stack = active.borrow_mut();
+        if stack.contains(&elem_ptr) {
+            true
+        } else {
+            stack.push(elem_ptr);
+            false
+        }
+    });
+    if is_reentrant {
+        return viewbox;
+    }
+    let _guard = ReentrancyGuard;
+
+    match transform_box {
+        TransformBox::FillBox |
+        TransformBox::ContentBox |
+        TransformBox::BorderBox |
+        TransformBox::StrokeBox => elem
+            .downcast::<SVGGraphicsElement>()
+            .and_then(|g| g.bounding_box())
+            .filter(|(x, y, w, h)| {
+                x.is_finite() && y.is_finite() && w.is_finite() && h.is_finite()
+            })
+            .unwrap_or(viewbox),
+        TransformBox::ViewBox => viewbox,
+    }
+}
+
+pub(super) fn compute_css_transform_affine(
+    style: &ComputedValues,
+    ref_box: (f64, f64, f64, f64),
+    attr_transform: Option<[f64; 6]>,
+    use_zero_origin: bool,
+) -> Option<[f64; 6]> {
+    let box_style = style.get_box();
+    let transform_list = &box_style.transform;
+    let translate = style.get_translate();
+    let scale = style.get_scale();
+    let rotate = style.get_rotate();
+
+    let has_transform_list = !transform_list.0.is_empty();
+    let has_individual = !matches!(translate, GenericTranslate::None) ||
+        !matches!(scale, GenericScale::None) ||
+        !matches!(rotate, GenericRotate::None);
+    if !has_transform_list && !has_individual {
+        return attr_transform;
+    }
+
+    let (ref_x, ref_y, ref_w, ref_h) = ref_box;
+    let zoom = style.effective_zoom.value();
+    let zoom_f64 = if zoom > 0.0 { zoom as f64 } else { 1.0 };
+
+    let base_transform = if has_transform_list {
+        let ref_rect = Rect::new(
+            Point2D::new(
+                CSSPixelLength::new((ref_x * zoom_f64) as f32),
+                CSSPixelLength::new((ref_y * zoom_f64) as f32),
+            ),
+            Size2D::new(
+                CSSPixelLength::new((ref_w * zoom_f64) as f32),
+                CSSPixelLength::new((ref_h * zoom_f64) as f32),
+            ),
+        );
+
+        let (transform, is_3d) = transform_list
+            .to_transform_3d_matrix(Some(&ref_rect))
+            .or_else(|_| {
+                let zero_rect = Rect::new(
+                    Point2D::new(CSSPixelLength::new(0.0), CSSPixelLength::new(0.0)),
+                    Size2D::new(CSSPixelLength::new(0.0), CSSPixelLength::new(0.0)),
+                );
+                transform_list.to_transform_3d_matrix(Some(&zero_rect))
+            })
+            .ok()?;
+
+        let matrix = Matrix3D::from(transform);
+        if !is_3d {
+            let m2d = matrix.into_2d().ok()?;
+            [
+                m2d.a as f64,
+                m2d.b as f64,
+                m2d.c as f64,
+                m2d.d as f64,
+                m2d.e as f64 / zoom_f64,
+                m2d.f as f64 / zoom_f64,
+            ]
+        } else {
+            [
+                matrix.m11 as f64,
+                matrix.m12 as f64,
+                matrix.m21 as f64,
+                matrix.m22 as f64,
+                matrix.m41 as f64 / zoom_f64,
+                matrix.m42 as f64 / zoom_f64,
+            ]
+        }
+    } else {
+        attr_transform.unwrap_or(IDENTITY_AFFINE)
+    };
+
+    let scale_m = match scale {
+        GenericScale::Scale(sx, sy, _) => [*sx as f64, 0.0, 0.0, *sy as f64, 0.0, 0.0],
+        GenericScale::None => IDENTITY_AFFINE,
+    };
+
+    let rotate_m = match rotate {
+        GenericRotate::None => IDENTITY_AFFINE,
+        GenericRotate::Rotate(angle) => {
+            let (sin, cos) = (angle.radians() as f64).sin_cos();
+            [cos, sin, -sin, cos, 0.0, 0.0]
+        },
+        GenericRotate::Rotate3D(x, y, z, angle) => {
+            let (x, y, z) = (*x as f64, *y as f64, *z as f64);
+            let len = (x * x + y * y + z * z).sqrt();
+            if len == 0.0 {
+                IDENTITY_AFFINE
+            } else {
+                let m = Transform3D::rotation(
+                    x / len,
+                    y / len,
+                    z / len,
+                    euclid::Angle::radians(angle.radians() as f64),
+                );
+                [m.m11, m.m12, m.m21, m.m22, 0.0, 0.0]
+            }
+        },
+    };
+
+    let translate_m = match translate {
+        GenericTranslate::None => IDENTITY_AFFINE,
+        GenericTranslate::Translate(x, y, _) => [
+            1.0,
+            0.0,
+            0.0,
+            1.0,
+            resolve_lp(x, ref_w, zoom),
+            resolve_lp(y, ref_h, zoom),
+        ],
+    };
+
+    let combined = mul_affine(
+        translate_m,
+        mul_affine(rotate_m, mul_affine(scale_m, base_transform)),
+    );
+
+    let (ox, oy) = if use_zero_origin {
+        (0.0, 0.0)
+    } else {
+        let origin = &box_style.transform_origin;
+        (
+            ref_x + resolve_lp(&origin.horizontal, ref_w, zoom),
+            ref_y + resolve_lp(&origin.vertical, ref_h, zoom),
+        )
+    };
+    let [a, b, c, d, tx, ty] = combined;
+    let e = tx + ox - a * ox - c * oy;
+    let f = ty + oy - b * ox - d * oy;
+
+    if !a.is_finite() ||
+        !b.is_finite() ||
+        !c.is_finite() ||
+        !d.is_finite() ||
+        !e.is_finite() ||
+        !f.is_finite()
+    {
+        return None;
+    }
+
+    Some([a, b, c, d, e, f])
+}
+
+fn compute_css_transform_attr(
+    cloned_elem: &Element,
+    style: &ComputedValues,
+    viewport: SvgViewport,
+    allow_attr_base: bool,
+    style_locks: &SharedRwLocks,
+) -> Option<String> {
+    let has_transform = !style.get_box().transform.0.is_empty();
+    let has_individual = !matches!(style.get_translate(), GenericTranslate::None) ||
+        !matches!(style.get_scale(), GenericScale::None) ||
+        !matches!(style.get_rotate(), GenericRotate::None);
+    if !has_transform && !has_individual {
+        return None;
+    }
+    let attr_opt = if !has_transform && allow_attr_base {
+        let attr_m = parse_elem_transform_affine(cloned_elem);
+        (attr_m != IDENTITY_AFFINE).then_some(attr_m)
+    } else {
+        None
+    };
+    let ref_box = svg_element_transform_ref_box(
+        cloned_elem,
+        style.get_box().transform_box,
+        (viewport.vb_x, viewport.vb_y, viewport.vb_w, viewport.vb_h),
+    );
+    let use_zero_origin = !has_matching_rule_declaration(
+        style,
+        style_locks,
+        LonghandId::TransformOrigin,
+        |origin| !matches!(origin, CascadeOrigin::UA),
+    );
+    let [a, b, c, d, e, f] =
+        compute_css_transform_affine(style, ref_box, attr_opt, use_zero_origin)?;
+    Some(format!(
+        "matrix({} {} {} {} {} {})",
+        format_svg_f64(a),
+        format_svg_f64(b),
+        format_svg_f64(c),
+        format_svg_f64(d),
+        format_svg_f64(e),
+        format_svg_f64(f),
+    ))
+}
+
+fn strip_css_properties_from_style(raw_style: &str, props_to_strip: &[&str]) -> String {
+    if props_to_strip.is_empty() {
+        return raw_style.to_owned();
+    }
+    let mut kept = Vec::new();
+    for decl in split_css_declarations(raw_style) {
+        if let Some((name, _)) = split_css_declaration(decl) {
+            let trimmed_name = name.trim();
+            if props_to_strip
+                .iter()
+                .any(|prop| trimmed_name.eq_ignore_ascii_case(prop))
+            {
+                continue;
+            }
+        }
+        kept.push(decl.to_owned());
+    }
+    kept.join("; ")
+}
+
+pub(super) fn has_matching_rule_declaration(
+    style: &ComputedValues,
+    style_locks: &SharedRwLocks,
+    longhand: LonghandId,
+    origin_matches: impl Fn(CascadeOrigin) -> bool,
+) -> bool {
+    let Some(rule_node) = style.rules.as_ref() else {
+        return false;
+    };
+    let author_guard = style_locks.author.read();
+    let ua_or_user_guard = style_locks.ua_or_user.read();
+    let guards = StylesheetGuards {
+        author: &author_guard,
+        ua_or_user: &ua_or_user_guard,
+    };
+    let prop_id = PropertyDeclarationId::Longhand(longhand);
+    for rn in rule_node.self_and_ancestors() {
+        let level = rn.cascade_level();
+        if !origin_matches(level.origin()) {
+            continue;
+        }
+        if let Some(source) = rn.style_source() &&
+            source.read(level.guard(&guards)).contains(prop_id)
+        {
+            return true;
+        }
+    }
+    false
+}
+
+fn strip_inline_event_handler_attrs(cx: &mut JSContext, elem: &Element) {
+    let on_attrs: Vec<(Namespace, LocalName)> = elem
+        .attrs()
+        .borrow()
+        .iter()
+        .filter_map(|attr| {
+            let name_str: &str = &attr.local_name();
+            let bytes = name_str.as_bytes();
+            if bytes.len() > 2 &&
+                bytes[0].eq_ignore_ascii_case(&b'o') &&
+                bytes[1].eq_ignore_ascii_case(&b'n') &&
+                bytes[2].is_ascii_lowercase()
+            {
+                Some((attr.namespace().clone(), attr.local_name().clone()))
+            } else {
+                None
+            }
+        })
+        .collect();
+    for (ns_val, local) in on_attrs {
+        elem.remove_attribute(cx, &ns_val, &local);
+    }
+}
+
+fn remove_attr_ci(cx: &mut JSContext, elem: &Element, name: &LocalName) {
+    elem.remove_attribute(cx, &ns!(), name);
+    let lower = name.to_ascii_lowercase();
+    if lower != *name {
+        elem.remove_attribute(cx, &ns!(), &lower);
+    }
+}
+
+fn clone_subtree_for_svg_serialization(cx: &mut JSContext, node: &Node) -> DomRoot<Node> {
+    let cloned = Node::clone(
+        cx,
+        node,
+        None,
+        CloneChildrenFlag::DoNotCloneChildren,
+        None,
+    );
+    let skip_children = if let Some(elem) = cloned.downcast::<Element>() {
+        strip_inline_event_handler_attrs(cx, elem);
+        elem.local_name() == &local_name!("foreignObject") ||
+            elem.local_name() == &local_name!("script")
+    } else {
+        false
+    };
+    if !skip_children {
+        for child in node.children() {
+            let child_clone = clone_subtree_for_svg_serialization(cx, &child);
+            let _ = cloned.AppendChild(cx, &child_clone);
+        }
+    }
+    cloned
+}
+
+/// Resolves CSS `var(...)`, `currentColor`, and Stylo-computed SVG properties/transforms
+/// onto `cloned_node` by reading computed styles from the parallel live DOM `orig_node`.
 fn resolve_subtree_styles(
     cx: &mut JSContext,
     orig_node: &Node,
     cloned_node: &Node,
-    fallback_style: Option<&ServoArc<ComputedValues>>,
-    parent_state: Option<ParentResolvedState>,
+    style_ctx: &mut SubtreeStyleContext<'_>,
+    parent_state: Option<&ParentResolvedState>,
     is_root: bool,
-    parser_context: &ParserContext<'_>,
-    use_element_styles: &mut Vec<(DomRoot<Element>, Option<ServoArc<ComputedValues>>)>,
+    viewport: SvgViewport,
 ) {
-    let next_parent_state = if let (Some(orig_elem), Some(cloned_elem)) =
-        (orig_node.downcast::<Element>(), cloned_node.downcast::<Element>())
-    {
-        let own_style = orig_elem.style_without_reflow();
+    let mut next_state: Option<ParentResolvedState> = parent_state.cloned();
+    let mut child_viewport = viewport;
+    let mut own_style_opt: Option<ServoArc<ComputedValues>> = None;
+    let mut effective_style_opt: Option<ServoArc<ComputedValues>> = None;
+    let mut stripped_style_props: Vec<&'static str> = Vec::new();
+    let mut path_length_style_overrides: Vec<(&'static str, String)> = Vec::new();
+    let mut has_css_transform = false;
+    let mut has_css_transform_decl = false;
+
+    if let (Some(orig_elem), Some(cloned_elem)) = (
+        orig_node.downcast::<Element>(),
+        cloned_node.downcast::<Element>(),
+    ) {
+        if orig_elem.local_name() == &local_name!("foreignObject") ||
+            orig_elem.local_name() == &local_name!("script")
+        {
+            return;
+        }
+        let own_style = orig_elem.style_without_reflow().or_else(|| {
+            style_ctx
+                .pre_resolved_styles
+                .get(&node_address_key(orig_node))
+                .cloned()
+        });
         let effective_style = own_style
             .as_ref()
             .cloned()
-            .or_else(|| effective_computed_style(orig_node, fallback_style));
+            .or_else(|| effective_computed_style(orig_node, style_ctx.fallback_style));
+
+        if !is_root && orig_elem.local_name() == &local_name!("svg") {
+            child_viewport = compute_svg_viewport(orig_elem, effective_style.as_deref(), viewport);
+        }
 
         if cloned_elem.local_name() == &local_name!("use") {
-            use_element_styles.push((DomRoot::from_ref(cloned_elem), effective_style.clone()));
+            style_ctx.use_element_styles.push(PendingUseElement {
+                cloned_use: DomRoot::from_ref(cloned_elem),
+                orig_use: DomRoot::from_ref(orig_elem),
+                fallback_style: effective_style.clone(),
+                viewport: child_viewport,
+            });
         }
 
         if let Some(style) = effective_style.as_deref() {
-            let computed_color = style.get_inherited_text().color;
+            let has_css_decl = |longhand: LonghandId| -> bool {
+                has_matching_rule_declaration(style, style_ctx.style_locks, longhand, |origin| {
+                    !matches!(origin, CascadeOrigin::UA | CascadeOrigin::PresHints)
+                })
+            };
+
+            let has_own_color =
+                has_css_decl(LonghandId::Color) || orig_elem.has_attribute(&local_name!("color"));
+            let computed_color = if style_ctx.in_use_clone &&
+                parent_state.is_none() &&
+                !has_own_color &&
+                let Some(fallback) = style_ctx.fallback_style
+            {
+                fallback.get_inherited_text().color
+            } else {
+                style.get_inherited_text().color
+            };
             let current_color_css = format_srgb_legacy(computed_color);
             let lookup_var = |raw_name: &str| -> Option<String> {
                 let stripped = custom_properties::parse_name(raw_name.trim()).ok()?;
@@ -501,7 +1801,7 @@ fn resolve_subtree_styles(
                 &lookup_var,
                 Some(computed_color),
                 Some(current_color_css.as_str()),
-                parser_context,
+                style_ctx.parser_context,
             );
 
             let style_flags = if cloned_elem.has_attribute(&local_name!("style")) {
@@ -511,22 +1811,17 @@ fn resolve_subtree_styles(
                     &lookup_var,
                     Some(computed_color),
                     Some(current_color_css.as_str()),
-                    parser_context,
+                    style_ctx.parser_context,
                 );
                 if resolved_style != *raw_style.str() {
-                    cloned_elem.set_attribute(
-                        cx,
-                        &local_name!("style"),
-                        AttrValue::String(resolved_style),
-                    );
+                    set_cloned_style_attribute(cx, cloned_elem, resolved_style);
                 }
                 flags
             } else {
                 InlineStyleColorFlags::default()
             };
 
-            // Inject computed `color` on the root `<svg>` (or descendants whose CSS `color`
-            // differs from their parent) so `usvg` resolves `currentColor` against HTML CSS.
+            let has_css_color = has_css_decl(LonghandId::Color);
             let has_resolved_color_attr = if cloned_elem.has_attribute(&local_name!("color")) {
                 let color_attr = cloned_elem.get_string_attribute(&local_name!("color"));
                 let color_str = color_attr.str();
@@ -535,82 +1830,952 @@ fn resolve_subtree_styles(
             } else {
                 false
             };
-            if !has_resolved_color_attr &&
-                !style_flags.has_color &&
-                (is_root || parent_state.is_some_and(|p| p.color != computed_color))
+            if has_css_color ||
+                (!has_resolved_color_attr &&
+                    !style_flags.has_color &&
+                    (is_root || parent_state.is_some_and(|p| p.color != computed_color)))
             {
                 cloned_elem.set_attribute(
                     cx,
                     &local_name!("color"),
                     AttrValue::String(current_color_css),
                 );
+                if has_css_color {
+                    stripped_style_props.push("color");
+                }
             }
 
-            // If Stylo computed `fill` or `stroke` via HTML/CSS rules (and no explicit
-            // attribute or inline style declaration overrides it), inject it on the clone.
-            let svg_style = style.get_inherited_svg();
-            let resolved_fill = resolve_svg_paint(&svg_style.fill, &computed_color);
-            let resolved_stroke = resolve_svg_paint(&svg_style.stroke, &computed_color);
+            let svg_inherited = style.get_inherited_svg();
+            let svg_reset = style.get_svg();
+            let resolved_fill =
+                resolve_svg_paint(&svg_inherited.fill, &computed_color, style_ctx.doc_url);
+            let resolved_stroke =
+                resolve_svg_paint(&svg_inherited.stroke, &computed_color, style_ctx.doc_url);
 
             if own_style.is_some() {
-                let parent_fill = if is_root {
-                    Some(ResolvedSvgPaint::Color(AbsoluteColor::BLACK))
-                } else {
-                    parent_state.and_then(|p| p.fill)
-                };
-                if !cloned_elem.has_attribute(&local_name!("fill")) &&
-                    !style_flags.has_fill &&
-                    let Some(fill) = resolved_fill &&
-                    Some(fill) != parent_fill
+                let zoom = style.effective_zoom.value();
+                let diag = child_viewport.diagonal();
+                let root_inherited_ok = is_root && !style_ctx.in_use_clone;
+
+                // Resolve root `<svg>` width/height when non-percentage relative CSS units
+                // (e.g. `em`, `rem`, `calc(...)`, `vw`) are present so `usvg` parses them cleanly.
+                if is_root {
+                    let has_valid_viewbox = get_attr_value_ci(orig_elem, &local_name!("viewBox"))
+                        .and_then(|raw| parse_view_box(&raw))
+                        .is_some_and(|(_, _, w, h)| {
+                            w.is_finite() && h.is_finite() && w > 0.0 && h > 0.0
+                        });
+                    for (attr_name, size, basis) in [
+                        (local_name!("width"), &style.get_position().width, 300.0),
+                        (local_name!("height"), &style.get_position().height, 150.0),
+                    ] {
+                        if cloned_elem.has_attribute(&attr_name) {
+                            let raw = cloned_elem.get_string_attribute(&attr_name);
+                            if has_valid_viewbox && raw.str().trim().ends_with('%') {
+                                cloned_elem.remove_attribute(cx, &ns!(), &attr_name);
+                            } else if needs_svg_root_length_resolution(&raw.str()) &&
+                                let Size::LengthPercentage(lp) = size
+                            {
+                                let px = resolve_lp(&lp.0, basis, zoom);
+                                if px.is_finite() && px >= 0.0 {
+                                    let attr_value = cloned_elem.parse_attribute(
+                                        &ns!(),
+                                        &attr_name,
+                                        DOMString::from(format_svg_f64(px)),
+                                    );
+                                    cloned_elem.set_attribute(cx, &attr_name, attr_value);
+                                }
+                            }
+                        }
+                    }
+                }
+
+                // Display / visibility / opacity
+                if style.get_box().display.is_none() &&
+                    has_matching_rule_declaration(
+                        style,
+                        style_ctx.style_locks,
+                        LonghandId::Display,
+                        |origin| origin != CascadeOrigin::UA,
+                    )
                 {
                     cloned_elem.set_attribute(
                         cx,
-                        &local_name!("fill"),
-                        AttrValue::String(paint_to_attr_string(fill)),
+                        &local_name!("display"),
+                        AttrValue::String(String::from("none")),
                     );
+                } else if !style.get_box().display.is_none() &&
+                    cloned_elem.has_attribute(&local_name!("display")) &&
+                    cloned_elem
+                        .get_string_attribute(&local_name!("display"))
+                        .str()
+                        .trim()
+                        .eq_ignore_ascii_case("none")
+                {
+                    cloned_elem.set_attribute(
+                        cx,
+                        &local_name!("display"),
+                        AttrValue::String(String::from("inline")),
+                    );
+                }
+
+                if style.get_inherited_box().visibility !=
+                    style::computed_values::visibility::T::Visible &&
+                    !cloned_elem.has_attribute(&local_name!("visibility"))
+                {
+                    cloned_elem.set_attribute(
+                        cx,
+                        &local_name!("visibility"),
+                        AttrValue::String(String::from("hidden")),
+                    );
+                } else if has_css_decl(LonghandId::Visibility) {
+                    let vis_str = match style.get_inherited_box().visibility {
+                        style::computed_values::visibility::T::Visible => "visible",
+                        style::computed_values::visibility::T::Hidden => "hidden",
+                        style::computed_values::visibility::T::Collapse => "collapse",
+                    };
+                    cloned_elem.set_attribute(
+                        cx,
+                        &local_name!("visibility"),
+                        AttrValue::String(String::from(vis_str)),
+                    );
+                    stripped_style_props.push("visibility");
+                }
+
+                let opacity = style.get_effects().opacity;
+                if has_css_decl(LonghandId::Opacity) ||
+                    (opacity < 1.0 && !cloned_elem.has_attribute(&local_name!("opacity")))
+                {
+                    cloned_elem.set_attribute(
+                        cx,
+                        &local_name!("opacity"),
+                        AttrValue::String(format_svg_f32(opacity.clamp(0.0, 1.0))),
+                    );
+                    if has_css_decl(LonghandId::Opacity) {
+                        stripped_style_props.push("opacity");
+                    }
+                }
+
+                // Fill / Stroke
+                let parent_fill = if is_root {
+                    Some(ResolvedSvgPaint::Color(AbsoluteColor::BLACK))
+                } else {
+                    parent_state.and_then(|p| p.fill.clone())
+                };
+                let has_css_fill = has_css_decl(LonghandId::Fill);
+                if has_css_fill ||
+                    (!style_flags.has_fill &&
+                        !style_ctx.in_use_clone &&
+                        !cloned_elem.has_attribute(&local_name!("fill")) &&
+                        resolved_fill.is_some() &&
+                        resolved_fill != parent_fill)
+                {
+                    if let Some(fill) = resolved_fill.clone() {
+                        cloned_elem.set_attribute(
+                            cx,
+                            &local_name!("fill"),
+                            AttrValue::String(paint_to_attr_string(fill)),
+                        );
+                        if has_css_fill {
+                            stripped_style_props.push("fill");
+                        }
+                    }
                 }
 
                 let parent_stroke = if is_root {
                     Some(ResolvedSvgPaint::None)
                 } else {
-                    parent_state.and_then(|p| p.stroke)
+                    parent_state.and_then(|p| p.stroke.clone())
                 };
-                if !cloned_elem.has_attribute(&local_name!("stroke")) &&
-                    !style_flags.has_stroke &&
-                    let Some(stroke) = resolved_stroke &&
-                    Some(stroke) != parent_stroke
+                let has_css_stroke = has_css_decl(LonghandId::Stroke);
+                if has_css_stroke ||
+                    (!style_flags.has_stroke &&
+                        !style_ctx.in_use_clone &&
+                        !cloned_elem.has_attribute(&local_name!("stroke")) &&
+                        resolved_stroke.is_some() &&
+                        resolved_stroke != parent_stroke)
                 {
-                    cloned_elem.set_attribute(
-                        cx,
-                        &local_name!("stroke"),
-                        AttrValue::String(paint_to_attr_string(stroke)),
+                    if let Some(stroke) = resolved_stroke.clone() {
+                        cloned_elem.set_attribute(
+                            cx,
+                            &local_name!("stroke"),
+                            AttrValue::String(paint_to_attr_string(stroke)),
+                        );
+                        if has_css_stroke {
+                            stripped_style_props.push("stroke");
+                        }
+                    }
+                }
+
+                // Inherited SVG stroke/fill/rendering/marker/text properties
+                let mut set_propagated =
+                    |attr_name: LocalName, prop_name: &'static str, value: String| {
+                        let attr_value = cloned_elem.parse_attribute(
+                            &ns!(),
+                            &attr_name,
+                            DOMString::from(value),
+                        );
+                        cloned_elem.set_attribute(cx, &attr_name, attr_value);
+                        stripped_style_props.push(prop_name);
+                    };
+
+                if let SVGWidth::LengthPercentage(ref lp) = svg_inherited.stroke_width {
+                    let px = resolve_lp(&lp.0, diag, zoom).max(0.0);
+                    let has_css = has_css_decl(LonghandId::StrokeWidth);
+                    if has_css ||
+                        (root_inherited_ok &&
+                            !cloned_elem.has_attribute(&local_name!("stroke-width")) &&
+                            (px - 1.0).abs() > 1e-6)
+                    {
+                        set_propagated(
+                            local_name!("stroke-width"),
+                            "stroke-width",
+                            format_svg_f64(px),
+                        );
+                    }
+                }
+
+                if has_css_decl(LonghandId::StrokeLinecap) ||
+                    (root_inherited_ok &&
+                        !cloned_elem.has_attribute(&local_name!("stroke-linecap")) &&
+                        svg_inherited.stroke_linecap != StrokeLinecap::Butt)
+                {
+                    set_propagated(
+                        local_name!("stroke-linecap"),
+                        "stroke-linecap",
+                        String::from(format_stroke_linecap(svg_inherited.stroke_linecap)),
                     );
                 }
+
+                if has_css_decl(LonghandId::StrokeLinejoin) ||
+                    (root_inherited_ok &&
+                        !cloned_elem.has_attribute(&local_name!("stroke-linejoin")) &&
+                        svg_inherited.stroke_linejoin != StrokeLinejoin::Miter)
+                {
+                    set_propagated(
+                        local_name!("stroke-linejoin"),
+                        "stroke-linejoin",
+                        String::from(format_stroke_linejoin(svg_inherited.stroke_linejoin)),
+                    );
+                }
+
+                enum PathLengthScaling {
+                    None,
+                    Zero,
+                    Factor(f64),
+                }
+
+                let mut clear_path_length = false;
+                let path_length_scaling = if let Some(geom_elem) =
+                    orig_elem.downcast::<SVGGeometryElement>() &&
+                    let Some(path_length) = parse_svg_path_length_attr(orig_elem)
+                {
+                    clear_path_length = true;
+                    if path_length == 0.0 {
+                        PathLengthScaling::Zero
+                    } else {
+                        let actual_len = geom_elem.total_length_for_usvg_with_style_and_viewport(
+                            Some(style),
+                            child_viewport.vb_w,
+                            child_viewport.vb_h,
+                        );
+                        if actual_len.is_finite() && actual_len > 0.0 {
+                            PathLengthScaling::Factor(actual_len / path_length)
+                        } else {
+                            PathLengthScaling::None
+                        }
+                    }
+                } else {
+                    PathLengthScaling::None
+                };
+
+                if let SVGStrokeDashArray::Values(ref vals) = svg_inherited.stroke_dasharray {
+                    let has_css = has_css_decl(LonghandId::StrokeDasharray);
+                    let scaled_by_path_length =
+                        !matches!(path_length_scaling, PathLengthScaling::None);
+                    let zero_infinite_solid = matches!(
+                        path_length_scaling,
+                        PathLengthScaling::Zero
+                    ) && vals
+                        .first()
+                        .is_some_and(|v| resolve_lp(&v.0, diag, zoom).max(0.0) > 0.0);
+                    if has_css ||
+                        (scaled_by_path_length && !vals.is_empty()) ||
+                        (root_inherited_ok &&
+                            !cloned_elem.has_attribute(&local_name!("stroke-dasharray")) &&
+                            !vals.is_empty())
+                    {
+                        let scale = match path_length_scaling {
+                            PathLengthScaling::Factor(s) => s,
+                            PathLengthScaling::None | PathLengthScaling::Zero => 1.0,
+                        };
+                        let formatted = if vals.is_empty() || zero_infinite_solid {
+                            String::from("none")
+                        } else {
+                            vals.iter()
+                                .map(|v| {
+                                    format_svg_f64((resolve_lp(&v.0, diag, zoom) * scale).max(0.0))
+                                })
+                                .collect::<Vec<_>>()
+                                .join(" ")
+                        };
+                        if scaled_by_path_length && has_css {
+                            path_length_style_overrides
+                                .push(("stroke-dasharray", formatted.clone()));
+                        }
+                        set_propagated(
+                            local_name!("stroke-dasharray"),
+                            "stroke-dasharray",
+                            formatted,
+                        );
+                    }
+                }
+
+                if let GenericSVGLength::LengthPercentage(ref lp) = svg_inherited.stroke_dashoffset
+                {
+                    let px = resolve_lp(lp, diag, zoom);
+                    let has_css = has_css_decl(LonghandId::StrokeDashoffset);
+                    let scaled_by_path_length =
+                        !matches!(path_length_scaling, PathLengthScaling::None);
+                    let zero_infinite_solid = matches!(
+                        path_length_scaling,
+                        PathLengthScaling::Zero
+                    ) && matches!(
+                        svg_inherited.stroke_dasharray,
+                        SVGStrokeDashArray::Values(ref vals)
+                            if vals.first().is_some_and(|v| resolve_lp(&v.0, diag, zoom).max(0.0) > 0.0)
+                    );
+                    let scaled_px = if zero_infinite_solid {
+                        0.0
+                    } else if let PathLengthScaling::Factor(scale) = path_length_scaling {
+                        px * scale
+                    } else {
+                        px
+                    };
+                    if has_css ||
+                        (scaled_by_path_length &&
+                            (px.abs() > 1e-6 ||
+                                zero_infinite_solid ||
+                                cloned_elem.has_attribute(&local_name!("stroke-dashoffset")))) ||
+                        (root_inherited_ok &&
+                            !cloned_elem.has_attribute(&local_name!("stroke-dashoffset")) &&
+                            px.abs() > 1e-6)
+                    {
+                        let formatted = format_svg_f64(scaled_px);
+                        if scaled_by_path_length && has_css {
+                            path_length_style_overrides
+                                .push(("stroke-dashoffset", formatted.clone()));
+                        }
+                        set_propagated(
+                            local_name!("stroke-dashoffset"),
+                            "stroke-dashoffset",
+                            formatted,
+                        );
+                    }
+                }
+
+                let miter = svg_inherited.stroke_miterlimit.0.max(1.0);
+                if has_css_decl(LonghandId::StrokeMiterlimit) ||
+                    (root_inherited_ok &&
+                        !cloned_elem.has_attribute(&local_name!("stroke-miterlimit")) &&
+                        (miter - 4.0).abs() > 1e-6)
+                {
+                    set_propagated(
+                        local_name!("stroke-miterlimit"),
+                        "stroke-miterlimit",
+                        format_svg_f32(miter),
+                    );
+                }
+
+                if let SVGOpacity::Opacity(opacity) = svg_inherited.stroke_opacity {
+                    let clamped = opacity.clamp(0.0, 1.0);
+                    if has_css_decl(LonghandId::StrokeOpacity) ||
+                        (root_inherited_ok &&
+                            !cloned_elem.has_attribute(&local_name!("stroke-opacity")) &&
+                            clamped < 1.0)
+                    {
+                        set_propagated(
+                            local_name!("stroke-opacity"),
+                            "stroke-opacity",
+                            format_svg_f32(clamped),
+                        );
+                    }
+                }
+
+                if let SVGOpacity::Opacity(opacity) = svg_inherited.fill_opacity {
+                    let clamped = opacity.clamp(0.0, 1.0);
+                    if has_css_decl(LonghandId::FillOpacity) ||
+                        (root_inherited_ok &&
+                            !cloned_elem.has_attribute(&local_name!("fill-opacity")) &&
+                            clamped < 1.0)
+                    {
+                        set_propagated(
+                            local_name!("fill-opacity"),
+                            "fill-opacity",
+                            format_svg_f32(clamped),
+                        );
+                    }
+                }
+
+                if has_css_decl(LonghandId::FillRule) ||
+                    (root_inherited_ok &&
+                        !cloned_elem.has_attribute(&local_name!("fill-rule")) &&
+                        svg_inherited.fill_rule != FillRule::Nonzero)
+                {
+                    set_propagated(
+                        local_name!("fill-rule"),
+                        "fill-rule",
+                        String::from(format_fill_rule(svg_inherited.fill_rule)),
+                    );
+                }
+
+                if has_css_decl(LonghandId::ClipRule) ||
+                    (root_inherited_ok &&
+                        !cloned_elem.has_attribute(&local_name!("clip-rule")) &&
+                        svg_inherited.clip_rule != FillRule::Nonzero)
+                {
+                    set_propagated(
+                        local_name!("clip-rule"),
+                        "clip-rule",
+                        String::from(format_fill_rule(svg_inherited.clip_rule)),
+                    );
+                }
+
+                if has_css_decl(LonghandId::PaintOrder) ||
+                    (root_inherited_ok &&
+                        !cloned_elem.has_attribute(&local_name!("paint-order")) &&
+                        svg_inherited.paint_order != SVGPaintOrder::normal())
+                {
+                    set_propagated(
+                        local_name!("paint-order"),
+                        "paint-order",
+                        svg_inherited.paint_order.to_css_string(),
+                    );
+                }
+
+                if has_css_decl(LonghandId::VectorEffect) {
+                    let ve = if svg_reset.vector_effect == VectorEffect::NONE {
+                        "none"
+                    } else {
+                        *style_ctx.has_non_scaling_stroke = true;
+                        "non-scaling-stroke"
+                    };
+                    set_propagated(
+                        local_name!("vector-effect"),
+                        "vector-effect",
+                        String::from(ve),
+                    );
+                } else if cloned_elem
+                    .get_attribute_string_value_with_namespace(
+                        &ns!(),
+                        &local_name!("vector-effect"),
+                    )
+                    .is_some_and(|v| v.trim().eq_ignore_ascii_case("non-scaling-stroke"))
+                {
+                    *style_ctx.has_non_scaling_stroke = true;
+                }
+
+                if has_css_decl(LonghandId::StopColor) {
+                    let resolved = svg_reset.stop_color.resolve_to_absolute(&computed_color);
+                    set_propagated(
+                        local_name!("stop-color"),
+                        "stop-color",
+                        format_srgb_legacy(resolved),
+                    );
+                }
+
+                if has_css_decl(LonghandId::StopOpacity) {
+                    set_propagated(
+                        local_name!("stop-opacity"),
+                        "stop-opacity",
+                        format_svg_f32(svg_reset.stop_opacity.clamp(0.0, 1.0)),
+                    );
+                }
+
+                if has_css_decl(LonghandId::FloodColor) {
+                    let resolved = svg_reset.flood_color.resolve_to_absolute(&computed_color);
+                    set_propagated(
+                        local_name!("flood-color"),
+                        "flood-color",
+                        format_srgb_legacy(resolved),
+                    );
+                }
+
+                if has_css_decl(LonghandId::FloodOpacity) {
+                    set_propagated(
+                        local_name!("flood-opacity"),
+                        "flood-opacity",
+                        format_svg_f32(svg_reset.flood_opacity.clamp(0.0, 1.0)),
+                    );
+                }
+
+                if has_css_decl(LonghandId::LightingColor) {
+                    let resolved = svg_reset.lighting_color.resolve_to_absolute(&computed_color);
+                    set_propagated(
+                        local_name!("lighting-color"),
+                        "lighting-color",
+                        format_srgb_legacy(resolved),
+                    );
+                }
+
+                if has_css_decl(LonghandId::TextAnchor) ||
+                    (root_inherited_ok &&
+                        !cloned_elem.has_attribute(&local_name!("text-anchor")) &&
+                        svg_inherited.text_anchor != TextAnchor::Start)
+                {
+                    set_propagated(
+                        local_name!("text-anchor"),
+                        "text-anchor",
+                        String::from(format_text_anchor(svg_inherited.text_anchor)),
+                    );
+                }
+
+                if has_css_decl(LonghandId::ShapeRendering) ||
+                    (root_inherited_ok &&
+                        !cloned_elem.has_attribute(&local_name!("shape-rendering")) &&
+                        svg_inherited.shape_rendering != ShapeRendering::Auto)
+                {
+                    set_propagated(
+                        local_name!("shape-rendering"),
+                        "shape-rendering",
+                        String::from(format_shape_rendering(svg_inherited.shape_rendering)),
+                    );
+                }
+
+                if has_css_decl(LonghandId::ColorInterpolation) ||
+                    (root_inherited_ok &&
+                        !cloned_elem.has_attribute(&local_name!("color-interpolation")) &&
+                        svg_inherited.color_interpolation != ColorInterpolation::Srgb)
+                {
+                    set_propagated(
+                        local_name!("color-interpolation"),
+                        "color-interpolation",
+                        String::from(format_color_interpolation(
+                            svg_inherited.color_interpolation,
+                        )),
+                    );
+                }
+
+                if has_css_decl(LonghandId::ColorInterpolationFilters) ||
+                    (root_inherited_ok &&
+                        !cloned_elem.has_attribute(&local_name!("color-interpolation-filters")) &&
+                        svg_inherited.color_interpolation_filters != ColorInterpolation::Linearrgb)
+                {
+                    set_propagated(
+                        local_name!("color-interpolation-filters"),
+                        "color-interpolation-filters",
+                        String::from(format_color_interpolation(
+                            svg_inherited.color_interpolation_filters,
+                        )),
+                    );
+                }
+
+                if has_css_decl(LonghandId::MarkerStart) ||
+                    (root_inherited_ok &&
+                        !cloned_elem.has_attribute(&local_name!("marker-start")) &&
+                        !svg_inherited.marker_start.is_none())
+                {
+                    set_propagated(
+                        local_name!("marker-start"),
+                        "marker-start",
+                        format_url_or_none(&svg_inherited.marker_start, style_ctx.doc_url),
+                    );
+                }
+
+                if has_css_decl(LonghandId::MarkerMid) ||
+                    (root_inherited_ok &&
+                        !cloned_elem.has_attribute(&local_name!("marker-mid")) &&
+                        !svg_inherited.marker_mid.is_none())
+                {
+                    set_propagated(
+                        local_name!("marker-mid"),
+                        "marker-mid",
+                        format_url_or_none(&svg_inherited.marker_mid, style_ctx.doc_url),
+                    );
+                }
+
+                if has_css_decl(LonghandId::MarkerEnd) ||
+                    (root_inherited_ok &&
+                        !cloned_elem.has_attribute(&local_name!("marker-end")) &&
+                        !svg_inherited.marker_end.is_none())
+                {
+                    set_propagated(
+                        local_name!("marker-end"),
+                        "marker-end",
+                        format_url_or_none(&svg_inherited.marker_end, style_ctx.doc_url),
+                    );
+                }
+
+                let mut pending_polygon_clip: Option<(String, bool)> = None;
+                if has_css_decl(LonghandId::ClipPath) {
+                    if let Some(clip_path) =
+                        format_clip_path(&svg_reset.clip_path, style_ctx.doc_url)
+                    {
+                        set_propagated(local_name!("clip-path"), "clip-path", clip_path);
+                    } else if let ClipPath::Shape(ref shape, _) = svg_reset.clip_path &&
+                        let BasicShape::Polygon(ref polygon) = **shape &&
+                        polygon.coordinates.len() >= 3
+                    {
+                        let (rx, ry, rw, rh) = orig_elem
+                            .downcast::<SVGGraphicsElement>()
+                            .and_then(|g| g.bounding_box())
+                            .filter(|(_, _, w, h)| {
+                                w.is_finite() && h.is_finite() && *w > 0.0 && *h > 0.0
+                            })
+                            .unwrap_or((
+                                child_viewport.vb_x,
+                                child_viewport.vb_y,
+                                child_viewport.vb_w,
+                                child_viewport.vb_h,
+                            ));
+                        let mut pts = Vec::with_capacity(polygon.coordinates.len());
+                        for coord in polygon.coordinates.iter() {
+                            let px = rx + resolve_lp(&coord.0, rw, zoom);
+                            let py = ry + resolve_lp(&coord.1, rh, zoom);
+                            if px.is_finite() && py.is_finite() {
+                                pts.push(format!("{},{}", format_svg_f64(px), format_svg_f64(py)));
+                            }
+                        }
+                        if pts.len() >= 3 {
+                            pending_polygon_clip =
+                                Some((pts.join(" "), polygon.fill == StyleFillRule::Evenodd));
+                        }
+                    }
+                }
+
+                let mut strip_mask_image = false;
+                if !is_root &&
+                    has_css_decl(LonghandId::MaskImage) &&
+                    let Some(mask) = format_mask_image(&svg_reset.mask_image.0, style_ctx.doc_url)
+                {
+                    set_propagated(local_name!("mask"), "mask", mask);
+                    strip_mask_image = true;
+                }
+
+                // Geometry properties: only propagate when authored via CSS (never inject default 0)
+                if orig_elem.local_name() == &local_name!("path") && has_css_decl(LonghandId::D) {
+                    let path_data = match &svg_reset.d {
+                        DProperty::Path(data) => {
+                            let mut s = String::new();
+                            let _ = data.to_css(&mut CssWriter::new(&mut s), false);
+                            s
+                        },
+                        DProperty::None => String::from("none"),
+                    };
+                    set_propagated(local_name!("d"), "d", path_data);
+                }
+
+                if has_css_decl(LonghandId::Cx) {
+                    set_propagated(
+                        local_name!("cx"),
+                        "cx",
+                        format_svg_f64(resolve_lp(&svg_reset.cx, child_viewport.vb_w, zoom)),
+                    );
+                }
+                if has_css_decl(LonghandId::Cy) {
+                    set_propagated(
+                        local_name!("cy"),
+                        "cy",
+                        format_svg_f64(resolve_lp(&svg_reset.cy, child_viewport.vb_h, zoom)),
+                    );
+                }
+                if has_css_decl(LonghandId::R) {
+                    set_propagated(
+                        local_name!("r"),
+                        "r",
+                        format_svg_f64(resolve_lp(&svg_reset.r.0, diag, zoom).max(0.0)),
+                    );
+                }
+                let mut clear_rx = false;
+                if has_css_decl(LonghandId::Rx) {
+                    match &svg_reset.rx {
+                        NonNegativeLengthPercentageOrAuto::Auto => {
+                            clear_rx = true;
+                        },
+                        NonNegativeLengthPercentageOrAuto::LengthPercentage(lp) => {
+                            set_propagated(
+                                local_name!("rx"),
+                                "rx",
+                                format_svg_f64(
+                                    resolve_lp(&lp.0, child_viewport.vb_w, zoom).max(0.0),
+                                ),
+                            );
+                        },
+                    }
+                }
+                let mut clear_ry = false;
+                if has_css_decl(LonghandId::Ry) {
+                    match &svg_reset.ry {
+                        NonNegativeLengthPercentageOrAuto::Auto => {
+                            clear_ry = true;
+                        },
+                        NonNegativeLengthPercentageOrAuto::LengthPercentage(lp) => {
+                            set_propagated(
+                                local_name!("ry"),
+                                "ry",
+                                format_svg_f64(
+                                    resolve_lp(&lp.0, child_viewport.vb_h, zoom).max(0.0),
+                                ),
+                            );
+                        },
+                    }
+                }
+                if has_css_decl(LonghandId::X) {
+                    set_propagated(
+                        local_name!("x"),
+                        "x",
+                        format_svg_f64(resolve_lp(&svg_reset.x, child_viewport.vb_w, zoom)),
+                    );
+                }
+                if has_css_decl(LonghandId::Y) {
+                    set_propagated(
+                        local_name!("y"),
+                        "y",
+                        format_svg_f64(resolve_lp(&svg_reset.y, child_viewport.vb_h, zoom)),
+                    );
+                }
+                if !is_root &&
+                    has_css_decl(LonghandId::Width) &&
+                    let Size::LengthPercentage(ref lp) = style.get_position().width
+                {
+                    set_propagated(
+                        local_name!("width"),
+                        "width",
+                        format_svg_f64(resolve_lp(&lp.0, child_viewport.vb_w, zoom).max(0.0)),
+                    );
+                }
+                if !is_root &&
+                    has_css_decl(LonghandId::Height) &&
+                    let Size::LengthPercentage(ref lp) = style.get_position().height
+                {
+                    set_propagated(
+                        local_name!("height"),
+                        "height",
+                        format_svg_f64(resolve_lp(&lp.0, child_viewport.vb_h, zoom).max(0.0)),
+                    );
+                }
+
+                // Font properties for `<text>`/`<tspan>` when styled via CSS
+                let font_style = style.get_font();
+                if has_css_decl(LonghandId::FontSize) {
+                    let zoom_f64 = if zoom > 0.0 { zoom as f64 } else { 1.0 };
+                    let fs_px = font_style.font_size.computed_size().px() as f64 / zoom_f64;
+                    if fs_px.is_finite() && fs_px >= 0.0 {
+                        set_propagated(
+                            local_name!("font-size"),
+                            "font-size",
+                            format_svg_f64(fs_px),
+                        );
+                    }
+                }
+                if has_css_decl(LonghandId::FontFamily) {
+                    set_propagated(
+                        local_name!("font-family"),
+                        "font-family",
+                        font_style.font_family.to_css_string(),
+                    );
+                }
+                if has_css_decl(LonghandId::FontWeight) {
+                    set_propagated(
+                        local_name!("font-weight"),
+                        "font-weight",
+                        font_style.font_weight.to_css_string(),
+                    );
+                }
+                if has_css_decl(LonghandId::FontStyle) {
+                    set_propagated(
+                        local_name!("font-style"),
+                        "font-style",
+                        font_style.font_style.to_css_string(),
+                    );
+                }
+
+                // Release closure borrows on `cx` and `stripped_style_props` before direct mutations.
+                drop(set_propagated);
+                if let Some((points_str, evenodd)) = pending_polygon_clip {
+                    let clip_id = format!("__rovelo_clip_{}", *style_ctx.next_clip_id);
+                    *style_ctx.next_clip_id += 1;
+                    let defs_node =
+                        ensure_defs_child(cx, style_ctx.root_cloned_node, style_ctx.document);
+                    let clip_elem = Element::create(
+                        cx,
+                        QualName::new(None, ns!(svg), local_name!("clipPath")),
+                        None,
+                        style_ctx.document,
+                        ElementCreator::ScriptCreated,
+                        CustomElementCreationMode::Asynchronous,
+                        None,
+                    );
+                    clip_elem.set_attribute(
+                        cx,
+                        &local_name!("id"),
+                        AttrValue::Atom(Atom::from(clip_id.as_str())),
+                    );
+                    let poly_elem = Element::create(
+                        cx,
+                        QualName::new(None, ns!(svg), local_name!("polygon")),
+                        None,
+                        style_ctx.document,
+                        ElementCreator::ScriptCreated,
+                        CustomElementCreationMode::Asynchronous,
+                        None,
+                    );
+                    poly_elem.set_attribute(
+                        cx,
+                        &local_name!("points"),
+                        AttrValue::String(points_str),
+                    );
+                    if evenodd {
+                        poly_elem.set_attribute(
+                            cx,
+                            &local_name!("clip-rule"),
+                            AttrValue::String(String::from("evenodd")),
+                        );
+                    }
+                    let _ = clip_elem
+                        .upcast::<Node>()
+                        .AppendChild(cx, poly_elem.upcast());
+                    let _ = defs_node.AppendChild(cx, clip_elem.upcast());
+                    cloned_elem.set_attribute(
+                        cx,
+                        &local_name!("clip-path"),
+                        AttrValue::String(format!("url(#{clip_id})")),
+                    );
+                    stripped_style_props.push("clip-path");
+                }
+                if strip_mask_image {
+                    stripped_style_props.push("mask-image");
+                }
+                if clear_rx {
+                    cloned_elem.remove_attribute(cx, &ns!(), &local_name!("rx"));
+                    stripped_style_props.push("rx");
+                }
+                if clear_ry {
+                    cloned_elem.remove_attribute(cx, &ns!(), &local_name!("ry"));
+                    stripped_style_props.push("ry");
+                }
+                if clear_path_length {
+                    remove_attr_ci(cx, cloned_elem, &local_name!("pathLength"));
+                }
+
+                has_css_transform_decl = has_css_decl(LonghandId::Transform);
+                let has_individual_transform = has_css_decl(LonghandId::Translate) ||
+                    has_css_decl(LonghandId::Scale) ||
+                    has_css_decl(LonghandId::Rotate) ||
+                    !matches!(style.get_translate(), GenericTranslate::None) ||
+                    !matches!(style.get_scale(), GenericScale::None) ||
+                    !matches!(style.get_rotate(), GenericRotate::None);
+                has_css_transform = !is_root &&
+                    (has_css_transform_decl ||
+                        has_individual_transform ||
+                        !style.get_box().transform.0.is_empty());
             }
 
-            Some(ParentResolvedState {
+            next_state = Some(ParentResolvedState {
                 color: computed_color,
                 fill: resolved_fill,
                 stroke: resolved_stroke,
-            })
-        } else {
-            parent_state
+            });
         }
-    } else {
-        parent_state
-    };
+
+        own_style_opt = own_style;
+        effective_style_opt = effective_style;
+    }
 
     for (orig_child, cloned_child) in orig_node.children().zip(cloned_node.children()) {
         resolve_subtree_styles(
             cx,
             &orig_child,
             &cloned_child,
-            fallback_style,
-            next_parent_state,
+            style_ctx,
+            next_state.as_ref(),
             false,
-            parser_context,
-            use_element_styles,
+            child_viewport,
         );
+    }
+
+    // Postorder CSS `transform` + `transform-origin` + `transform-box` resolution on non-root
+    // SVG elements so `<g transform-box="fill-box">` sees already-resolved child geometry.
+    if !is_root &&
+        has_css_transform &&
+        own_style_opt.is_some() &&
+        let (Some(cloned_elem), Some(style)) = (
+            cloned_node.downcast::<Element>(),
+            effective_style_opt.as_deref(),
+        )
+    {
+        if let Some(matrix_attr) = compute_css_transform_attr(
+            cloned_elem,
+            style,
+            child_viewport,
+            !has_css_transform_decl,
+            style_ctx.style_locks,
+        ) {
+            cloned_elem.set_attribute(
+                cx,
+                &local_name!("transform"),
+                AttrValue::String(matrix_attr),
+            );
+            stripped_style_props.push("transform");
+            stripped_style_props.push("translate");
+            stripped_style_props.push("scale");
+            stripped_style_props.push("rotate");
+            stripped_style_props.push("transform-origin");
+            stripped_style_props.push("transform-box");
+        } else if has_css_transform_decl && style.get_box().transform.0.is_empty() {
+            cloned_elem.remove_attribute(cx, &ns!(), &local_name!("transform"));
+            stripped_style_props.push("transform");
+            stripped_style_props.push("translate");
+            stripped_style_props.push("scale");
+            stripped_style_props.push("rotate");
+            stripped_style_props.push("transform-origin");
+            stripped_style_props.push("transform-box");
+        }
+    }
+
+    if let Some(cloned_elem) = cloned_node.downcast::<Element>() {
+        let mut next_style = if !stripped_style_props.is_empty() &&
+            cloned_elem.has_attribute(&local_name!("style"))
+        {
+            let raw_style = cloned_elem.get_string_attribute(&local_name!("style"));
+            let updated = strip_css_properties_from_style(&raw_style.str(), &stripped_style_props);
+            Some((raw_style.str().to_owned(), updated))
+        } else {
+            None
+        };
+        if !path_length_style_overrides.is_empty() {
+            let mut base = next_style
+                .take()
+                .map(|(_, updated)| updated)
+                .unwrap_or_else(|| {
+                    if cloned_elem.has_attribute(&local_name!("style")) {
+                        cloned_elem
+                            .get_string_attribute(&local_name!("style"))
+                            .str()
+                            .to_owned()
+                    } else {
+                        String::new()
+                    }
+                });
+            for (prop, val) in path_length_style_overrides {
+                if !base.is_empty() && !base.trim_end().ends_with(';') {
+                    base.push_str("; ");
+                } else if !base.is_empty() && !base.ends_with(' ') {
+                    base.push(' ');
+                }
+                base.push_str(prop);
+                base.push_str(": ");
+                base.push_str(&val);
+                base.push_str(" !important");
+            }
+            set_cloned_style_attribute(cx, cloned_elem, base);
+        } else if let Some((raw, updated)) = next_style {
+            if updated.is_empty() {
+                cloned_elem.remove_attribute(cx, &ns!(), &local_name!("style"));
+            } else if updated != raw {
+                set_cloned_style_attribute(cx, cloned_elem, updated);
+            }
+        }
     }
 }
 
@@ -705,9 +2870,7 @@ fn resolve_style_attribute_inner(
             resolve_value_vars_and_current_color(core_value, lookup_var, current_color_css)
         };
 
-        if trimmed_name.eq_ignore_ascii_case("color") &&
-            !contains_unresolved_var(&resolved_core)
-        {
+        if trimmed_name.eq_ignore_ascii_case("color") && !contains_unresolved_var(&resolved_core) {
             flags.has_color = true;
         } else if trimmed_name.eq_ignore_ascii_case("fill") {
             flags.has_fill = true;
@@ -852,7 +3015,12 @@ fn resolve_var_references(
     depth: usize,
     lookup_var: &impl Fn(&str) -> Option<String>,
 ) -> String {
-    if depth >= MAX_VAR_DEPTH || !input.as_bytes().windows(4).any(|w| w.eq_ignore_ascii_case(b"var(")) {
+    if depth >= MAX_VAR_DEPTH ||
+        !input
+            .as_bytes()
+            .windows(4)
+            .any(|w| w.eq_ignore_ascii_case(b"var("))
+    {
         return input.to_owned();
     }
 
@@ -942,8 +3110,8 @@ fn replace_current_color(input: &str, replacement: &str) -> String {
             continue;
         }
         let before_ok = i == 0 || !is_css_ident_char(bytes[i - 1]);
-        let after_ok = i + NEEDLE.len() == bytes.len() ||
-            !is_css_ident_char(bytes[i + NEEDLE.len()]);
+        let after_ok =
+            i + NEEDLE.len() == bytes.len() || !is_css_ident_char(bytes[i + NEEDLE.len()]);
         if before_ok && after_ok && bytes[i..i + NEEDLE.len()].eq_ignore_ascii_case(NEEDLE) {
             out.push_str(&input[last_copied..i]);
             out.push_str(replacement);
@@ -1076,5 +3244,743 @@ mod tests {
             resolved,
             "--icon-color: currentColor; fill: rgb(12, 34, 56); stroke: #fff !important"
         );
+    }
+
+    #[test]
+    fn strips_propagated_style_properties() {
+        let stripped = strip_css_properties_from_style(
+            "fill: red; d: path(\"M0 0 L10 10\"); transform: rotate(45deg); transform-origin: center; opacity: 0.5",
+            &["d", "transform", "transform-origin", "transform-box"],
+        );
+        assert_eq!(stripped, "fill: red; opacity: 0.5");
+    }
+
+    #[test]
+    fn rewrites_deduplicated_url_and_hash_refs() {
+        let mut map = FxHashMap::default();
+        map.insert(String::from("clip0"), String::from("__rovelo_use_0"));
+        assert_eq!(
+            rewrite_url_id_refs("url(#clip0)", &map),
+            "url(#__rovelo_use_0)"
+        );
+        assert_eq!(rewrite_url_id_refs("#clip0", &map), "#__rovelo_use_0");
+    }
+
+    #[test]
+    fn formats_usvg_case_sensitive_enums() {
+        assert_eq!(format_color_interpolation(ColorInterpolation::Srgb), "sRGB");
+        assert_eq!(
+            format_color_interpolation(ColorInterpolation::Linearrgb),
+            "linearRGB"
+        );
+        assert_eq!(
+            format_shape_rendering(ShapeRendering::Optimizespeed),
+            "optimizeSpeed"
+        );
+        assert_eq!(
+            format_shape_rendering(ShapeRendering::Crispedges),
+            "crispEdges"
+        );
+        assert_eq!(
+            format_shape_rendering(ShapeRendering::Geometricprecision),
+            "geometricPrecision"
+        );
+    }
+
+    #[test]
+    fn computes_and_inverts_viewbox_ctm_for_non_scaling_stroke() {
+        let par_none = parse_preserve_aspect_ratio_value(Some("none"));
+        assert!(par_none.0);
+        let ctm = viewbox_transform_affine((0.0, 0.0, 24.0, 24.0), 120.0, 48.0, par_none);
+        assert!((ctm[0] - 5.0).abs() < 1e-9);
+        assert!((ctm[3] - 2.0).abs() < 1e-9);
+        let inv = invert_affine(ctm).expect("invertible");
+        let prod = mul_affine(ctm, inv);
+        assert!((prod[0] - 1.0).abs() < 1e-9);
+        assert!((prod[3] - 1.0).abs() < 1e-9);
+        assert!(prod[1].abs() < 1e-9 && prod[2].abs() < 1e-9);
+        assert!(prod[4].abs() < 1e-9 && prod[5].abs() < 1e-9);
+
+        let mut rect = cubic_rect_path(2.0, 2.0, 20.0, 20.0, 3.0, 3.0);
+        rect.transform(Transform2D::new(
+            ctm[0], ctm[1], ctm[2], ctm[3], ctm[4], ctm[5],
+        ));
+        let bbox = rect.bounding_box();
+        assert!((bbox.origin.x - 10.0).abs() < 1e-6);
+        assert!((bbox.origin.y - 4.0).abs() < 1e-6);
+        assert!((bbox.size.width - 100.0).abs() < 1e-6);
+        assert!((bbox.size.height - 40.0).abs() < 1e-6);
+    }
+}
+
+pub(super) const IDENTITY_AFFINE: [f64; 6] = [1.0, 0.0, 0.0, 1.0, 0.0, 0.0];
+
+pub(super) fn mul_affine(a: [f64; 6], b: [f64; 6]) -> [f64; 6] {
+    [
+        a[0] * b[0] + a[2] * b[1],
+        a[1] * b[0] + a[3] * b[1],
+        a[0] * b[2] + a[2] * b[3],
+        a[1] * b[2] + a[3] * b[3],
+        a[0] * b[4] + a[2] * b[5] + a[4],
+        a[1] * b[4] + a[3] * b[5] + a[5],
+    ]
+}
+
+fn invert_affine(m: [f64; 6]) -> Option<[f64; 6]> {
+    let [a, b, c, d, e, f] = m;
+    let det = a * d - b * c;
+    if !det.is_finite() || det.abs() <= 1e-12 {
+        return None;
+    }
+    let inv = [
+        d / det,
+        -b / det,
+        -c / det,
+        a / det,
+        (c * f - d * e) / det,
+        (b * e - a * f) / det,
+    ];
+    inv.iter().all(|v| v.is_finite()).then_some(inv)
+}
+
+fn format_affine_matrix(m: [f64; 6]) -> String {
+    format!(
+        "matrix({} {} {} {} {} {})",
+        format_svg_f64(m[0]),
+        format_svg_f64(m[1]),
+        format_svg_f64(m[2]),
+        format_svg_f64(m[3]),
+        format_svg_f64(m[4]),
+        format_svg_f64(m[5]),
+    )
+}
+
+pub(super) fn parse_preserve_aspect_ratio_value(raw: Option<&str>) -> (bool, bool, f64, f64) {
+    let Some(raw) = raw else {
+        return (false, false, 0.5, 0.5);
+    };
+    let mut tokens = raw.split_ascii_whitespace().peekable();
+    if tokens.peek().copied() == Some("defer") {
+        tokens.next();
+    }
+    let Some(align_token) = tokens.next() else {
+        return (false, false, 0.5, 0.5);
+    };
+    let (none, align_x, align_y) = match align_token {
+        "none" => (true, 0.0, 0.0),
+        "xMinYMin" => (false, 0.0, 0.0),
+        "xMidYMin" => (false, 0.5, 0.0),
+        "xMaxYMin" => (false, 1.0, 0.0),
+        "xMinYMid" => (false, 0.0, 0.5),
+        "xMidYMid" => (false, 0.5, 0.5),
+        "xMaxYMid" => (false, 1.0, 0.5),
+        "xMinYMax" => (false, 0.0, 1.0),
+        "xMidYMax" => (false, 0.5, 1.0),
+        "xMaxYMax" => (false, 1.0, 1.0),
+        _ => return (false, false, 0.5, 0.5),
+    };
+    let slice = match tokens.next() {
+        Some("meet") if !none => false,
+        Some("slice") if !none => true,
+        Some(_) => return (false, false, 0.5, 0.5),
+        None => false,
+    };
+    if tokens.next().is_some() {
+        return (false, false, 0.5, 0.5);
+    }
+    (none, slice, align_x, align_y)
+}
+
+pub(super) fn viewbox_transform_affine(
+    vbox: (f64, f64, f64, f64),
+    dst_w: f64,
+    dst_h: f64,
+    par: (bool, bool, f64, f64),
+) -> [f64; 6] {
+    let (vb_x, vb_y, vb_w, vb_h) = vbox;
+    if dst_w <= 0.0 || dst_h <= 0.0 || vb_w <= 0.0 || vb_h <= 0.0 {
+        return IDENTITY_AFFINE;
+    }
+    let (sx, sy, ox, oy) = if par.0 {
+        (dst_w / vb_w, dst_h / vb_h, 0.0, 0.0)
+    } else {
+        let s = if par.1 {
+            (dst_w / vb_w).max(dst_h / vb_h)
+        } else {
+            (dst_w / vb_w).min(dst_h / vb_h)
+        };
+        (
+            s,
+            s,
+            (dst_w - vb_w * s) * par.2,
+            (dst_h - vb_h * s) * par.3,
+        )
+    };
+    [sx, 0.0, 0.0, sy, ox - vb_x * sx, oy - vb_y * sy]
+}
+
+fn parse_cloned_svg_length(elem: &Element, name: &LocalName, basis: f64) -> Option<f64> {
+    let raw = get_attr_value_ci(elem, name)?;
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    if let Some(pct_str) = trimmed.strip_suffix('%') {
+        let pct = pct_str
+            .trim()
+            .parse::<f64>()
+            .ok()
+            .filter(|v| v.is_finite())?;
+        return Some(pct * 0.01 * basis);
+    }
+    let numeric = trimmed.strip_suffix("px").unwrap_or(trimmed).trim();
+    numeric.parse::<f64>().ok().filter(|v| v.is_finite())
+}
+
+pub(super) fn parse_elem_transform_affine(elem: &Element) -> [f64; 6] {
+    let mut ctm = IDENTITY_AFFINE;
+    for t in parse_transform_attribute(elem, &local_name!("transform")) {
+        ctm = mul_affine(ctm, t.matrix);
+    }
+    ctm
+}
+
+fn cubic_ellipse_path(cx: f64, cy: f64, rx: f64, ry: f64) -> Path {
+    if !cx.is_finite() ||
+        !cy.is_finite() ||
+        !rx.is_finite() ||
+        !ry.is_finite() ||
+        rx <= 0.0 ||
+        ry <= 0.0
+    {
+        return Path::new();
+    }
+    const KAPPA: f64 = 0.5522847498307936;
+    let kx = rx * KAPPA;
+    let ky = ry * KAPPA;
+    let mut path = Path::new();
+    path.move_to(cx + rx, cy);
+    path.bezier_curve_to(cx + rx, cy + ky, cx + kx, cy + ry, cx, cy + ry);
+    path.bezier_curve_to(cx - kx, cy + ry, cx - rx, cy + ky, cx - rx, cy);
+    path.bezier_curve_to(cx - rx, cy - ky, cx - kx, cy - ry, cx, cy - ry);
+    path.bezier_curve_to(cx + kx, cy - ry, cx + rx, cy - ky, cx + rx, cy);
+    path.close_path();
+    path
+}
+
+fn cubic_rect_path(x: f64, y: f64, w: f64, h: f64, rx: f64, ry: f64) -> Path {
+    if !x.is_finite() ||
+        !y.is_finite() ||
+        !w.is_finite() ||
+        !h.is_finite() ||
+        w <= 0.0 ||
+        h <= 0.0
+    {
+        return Path::new();
+    }
+    let rx = if rx.is_finite() && rx > 0.0 {
+        rx.min(w * 0.5)
+    } else {
+        0.0
+    };
+    let ry = if ry.is_finite() && ry > 0.0 {
+        ry.min(h * 0.5)
+    } else {
+        0.0
+    };
+    let mut path = Path::new();
+    if rx <= 0.0 || ry <= 0.0 {
+        path.move_to(x, y);
+        path.line_to(x + w, y);
+        path.line_to(x + w, y + h);
+        path.line_to(x, y + h);
+        path.close_path();
+        return path;
+    }
+    const KAPPA: f64 = 0.5522847498307936;
+    let kx = rx * KAPPA;
+    let ky = ry * KAPPA;
+    path.move_to(x + rx, y);
+    path.line_to(x + w - rx, y);
+    path.bezier_curve_to(x + w - rx + kx, y, x + w, y + ry - ky, x + w, y + ry);
+    path.line_to(x + w, y + h - ry);
+    path.bezier_curve_to(
+        x + w,
+        y + h - ry + ky,
+        x + w - rx + kx,
+        y + h,
+        x + w - rx,
+        y + h,
+    );
+    path.line_to(x + rx, y + h);
+    path.bezier_curve_to(x + rx - kx, y + h, x, y + h - ry + ky, x, y + h - ry);
+    path.line_to(x, y + ry);
+    path.bezier_curve_to(x, y + ry - ky, x + rx - kx, y, x + rx, y);
+    path.close_path();
+    path
+}
+
+fn build_cloned_points_path(raw: &str, close: bool) -> Path {
+    let mut path = Path::new();
+    let mut nums = raw
+        .split(|c: char| c.is_ascii_whitespace() || c == ',')
+        .filter(|tok| !tok.is_empty())
+        .filter_map(|tok| tok.parse::<f64>().ok().filter(|v| v.is_finite()));
+    let mut first = true;
+    while let (Some(x), Some(y)) = (nums.next(), nums.next()) {
+        if first {
+            path.move_to(x, y);
+            first = false;
+        } else {
+            path.line_to(x, y);
+        }
+    }
+    if close && !first {
+        path.close_path();
+    }
+    path
+}
+
+fn cloned_shape_to_canvas_path(elem: &Element, vw: f64, vh: f64) -> Option<Path> {
+    let name = elem.local_name();
+    if name == &local_name!("path") {
+        let d = get_attr_value_ci(elem, &local_name!("d"))?;
+        let trimmed = d.trim();
+        if trimmed.is_empty() || trimmed.eq_ignore_ascii_case("none") {
+            return None;
+        }
+        return Some(Path::from_svg(trimmed));
+    }
+    if name == &local_name!("line") {
+        let x1 = parse_cloned_svg_length(elem, &local_name!("x1"), vw).unwrap_or(0.0);
+        let y1 = parse_cloned_svg_length(elem, &local_name!("y1"), vh).unwrap_or(0.0);
+        let x2 = parse_cloned_svg_length(elem, &local_name!("x2"), vw).unwrap_or(0.0);
+        let y2 = parse_cloned_svg_length(elem, &local_name!("y2"), vh).unwrap_or(0.0);
+        let mut path = Path::new();
+        path.move_to(x1, y1);
+        path.line_to(x2, y2);
+        return Some(path);
+    }
+    if name == &local_name!("polyline") {
+        let pts = get_attr_value_ci(elem, &local_name!("points"))?;
+        return Some(build_cloned_points_path(&pts, false));
+    }
+    if name == &local_name!("polygon") {
+        let pts = get_attr_value_ci(elem, &local_name!("points"))?;
+        return Some(build_cloned_points_path(&pts, true));
+    }
+    if name == &local_name!("circle") {
+        let diag = ((vw * vw + vh * vh) * 0.5).sqrt();
+        let cx = parse_cloned_svg_length(elem, &local_name!("cx"), vw).unwrap_or(0.0);
+        let cy = parse_cloned_svg_length(elem, &local_name!("cy"), vh).unwrap_or(0.0);
+        let r = parse_cloned_svg_length(elem, &local_name!("r"), diag).unwrap_or(0.0);
+        return Some(cubic_ellipse_path(cx, cy, r, r));
+    }
+    if name == &local_name!("ellipse") {
+        let cx = parse_cloned_svg_length(elem, &local_name!("cx"), vw).unwrap_or(0.0);
+        let cy = parse_cloned_svg_length(elem, &local_name!("cy"), vh).unwrap_or(0.0);
+        let rx_opt = parse_cloned_svg_length(elem, &local_name!("rx"), vw).filter(|&v| v >= 0.0);
+        let ry_opt = parse_cloned_svg_length(elem, &local_name!("ry"), vh).filter(|&v| v >= 0.0);
+        let (rx, ry) = match (rx_opt, ry_opt) {
+            (Some(rx), Some(ry)) => (rx, ry),
+            (Some(rx), None) => (rx, rx),
+            (None, Some(ry)) => (ry, ry),
+            (None, None) => (0.0, 0.0),
+        };
+        return Some(cubic_ellipse_path(cx, cy, rx, ry));
+    }
+    if name == &local_name!("rect") {
+        let x = parse_cloned_svg_length(elem, &local_name!("x"), vw).unwrap_or(0.0);
+        let y = parse_cloned_svg_length(elem, &local_name!("y"), vh).unwrap_or(0.0);
+        let w = parse_cloned_svg_length(elem, &local_name!("width"), vw).unwrap_or(0.0);
+        let h = parse_cloned_svg_length(elem, &local_name!("height"), vh).unwrap_or(0.0);
+        let rx_opt = parse_cloned_svg_length(elem, &local_name!("rx"), vw).filter(|&v| v >= 0.0);
+        let ry_opt = parse_cloned_svg_length(elem, &local_name!("ry"), vh).filter(|&v| v >= 0.0);
+        let (rx, ry) = match (rx_opt, ry_opt) {
+            (Some(rx), Some(ry)) => (rx, ry),
+            (Some(rx), None) => (rx, rx),
+            (None, Some(ry)) => (ry, ry),
+            (None, None) => (0.0, 0.0),
+        };
+        return Some(cubic_rect_path(x, y, w, h, rx, ry));
+    }
+    None
+}
+
+fn is_svg_geometry_tag(name: &LocalName) -> bool {
+    name == &local_name!("path") ||
+        name == &local_name!("rect") ||
+        name == &local_name!("circle") ||
+        name == &local_name!("ellipse") ||
+        name == &local_name!("line") ||
+        name == &local_name!("polyline") ||
+        name == &local_name!("polygon")
+}
+
+fn is_svg_template_container(name: &LocalName) -> bool {
+    name == &local_name!("defs") ||
+        name == &local_name!("clipPath") ||
+        name == &local_name!("mask") ||
+        name == &local_name!("pattern") ||
+        name == &local_name!("marker") ||
+        name == &local_name!("symbol") ||
+        name == &local_name!("linearGradient") ||
+        name == &local_name!("radialGradient") ||
+        name == &local_name!("filter")
+}
+
+fn is_geometry_only_attr(name: &LocalName) -> bool {
+    name == &local_name!("x") ||
+        name == &local_name!("y") ||
+        name == &local_name!("width") ||
+        name == &local_name!("height") ||
+        name == &local_name!("rx") ||
+        name == &local_name!("ry") ||
+        name == &local_name!("cx") ||
+        name == &local_name!("cy") ||
+        name == &local_name!("r") ||
+        name == &local_name!("x1") ||
+        name == &local_name!("y1") ||
+        name == &local_name!("x2") ||
+        name == &local_name!("y2") ||
+        name == &local_name!("points") ||
+        name == &local_name!("transform") ||
+        name == &local_name!("vector-effect") ||
+        name == &local_name!("d")
+}
+
+fn is_effect_wrapper_attr(name: &LocalName) -> bool {
+    name == &local_name!("clip-path") ||
+        name == &local_name!("mask") ||
+        name == &local_name!("filter")
+}
+
+fn copy_attrs_filtered(
+    cx: &mut JSContext,
+    src: &Element,
+    dst: &Element,
+    mut keep: impl FnMut(&LocalName) -> bool,
+) {
+    let copied: Vec<(QualName, AttrValue)> = src
+        .attrs()
+        .borrow()
+        .iter()
+        .filter(|attr| keep(attr.local_name()))
+        .map(|attr| {
+            (
+                QualName::new(None, attr.namespace().clone(), attr.local_name().clone()),
+                attr.value().clone(),
+            )
+        })
+        .collect();
+    for (qname, val) in copied {
+        if qname.ns == ns!() {
+            dst.set_attribute(cx, &qname.local, val);
+        } else {
+            dst.set_attribute_with_namespace(
+                cx,
+                qname.local.clone(),
+                val,
+                qname.local,
+                qname.ns,
+                None,
+            );
+        }
+    }
+}
+
+fn compute_root_svg_stroke_ctm(
+    root_elem: &Element,
+    root_style: Option<&ComputedValues>,
+) -> ([f64; 6], f64, f64) {
+    let w_attr = parse_cloned_svg_length(root_elem, &local_name!("width"), 100.0)
+        .filter(|&v| v.is_finite() && v > 0.0);
+    let h_attr = parse_cloned_svg_length(root_elem, &local_name!("height"), 100.0)
+        .filter(|&v| v.is_finite() && v > 0.0);
+    let vbox = get_attr_value_ci(root_elem, &local_name!("viewBox")).and_then(|s| parse_view_box(&s));
+    let par_raw = get_attr_value_ci(root_elem, &local_name!("preserveAspectRatio"));
+    let par = parse_preserve_aspect_ratio_value(par_raw.as_deref());
+
+    let (tree_w, tree_h) = if let Some((_, _, vb_w, vb_h)) = vbox {
+        match (w_attr, h_attr) {
+            (Some(w), Some(h)) => (w, h),
+            (Some(w), None) => (w, vb_h * w / vb_w),
+            (None, Some(h)) => (vb_w * h / vb_h, h),
+            (None, None) => (vb_w, vb_h),
+        }
+    } else {
+        (w_attr.unwrap_or(100.0), h_attr.unwrap_or(100.0))
+    };
+
+    let usvg_ctm = match vbox {
+        Some(vb) => viewbox_transform_affine(vb, tree_w, tree_h, par),
+        None => IDENTITY_AFFINE,
+    };
+
+    let mut render_scale = IDENTITY_AFFINE;
+    if let Some(style) = root_style {
+        let zoom = style.effective_zoom.value();
+        let zoom_f64 = if zoom > 0.0 { zoom as f64 } else { 1.0 };
+        let pos = style.get_position();
+        let css_w = match pos.width {
+            Size::LengthPercentage(ref lp) => lp
+                .0
+                .to_length()
+                .map(|l| l.px() as f64 / zoom_f64)
+                .filter(|&v| v.is_finite() && v > 0.0),
+            _ => None,
+        };
+        let css_h = match pos.height {
+            Size::LengthPercentage(ref lp) => lp
+                .0
+                .to_length()
+                .map(|l| l.px() as f64 / zoom_f64)
+                .filter(|&v| v.is_finite() && v > 0.0),
+            _ => None,
+        };
+        if let (Some(cw), Some(ch)) = (css_w, css_h) &&
+            tree_w > 0.0 &&
+            tree_h > 0.0 &&
+            ((cw - tree_w).abs() > 1e-4 || (ch - tree_h).abs() > 1e-4)
+        {
+            let (rx, ry) = if par.0 || vbox.is_none() {
+                (cw / tree_w, ch / tree_h)
+            } else {
+                let s = if par.1 {
+                    (cw / tree_w).max(ch / tree_h)
+                } else {
+                    (cw / tree_w).min(ch / tree_h)
+                };
+                (s, s)
+            };
+            render_scale = [rx, 0.0, 0.0, ry, 0.0, 0.0];
+        }
+    }
+
+    let (vw, vh) = vbox.map_or((tree_w, tree_h), |(_, _, w, h)| (w, h));
+    (mul_affine(render_scale, usvg_ctm), vw, vh)
+}
+
+fn apply_non_scaling_strokes(
+    cx: &mut JSContext,
+    document: &Document,
+    root_node: &Node,
+    root_style: Option<&ComputedValues>,
+) {
+    let Some(root_elem) = root_node.downcast::<Element>() else {
+        return;
+    };
+    let (root_ctm, vw, vh) = compute_root_svg_stroke_ctm(root_elem, root_style);
+    let children: Vec<DomRoot<Node>> = root_node.children().collect();
+    for child in children {
+        apply_non_scaling_strokes_recursive(cx, document, &child, root_ctm, vw, vh);
+    }
+}
+
+fn apply_non_scaling_strokes_recursive(
+    cx: &mut JSContext,
+    document: &Document,
+    node: &Node,
+    parent_ctm: [f64; 6],
+    vw: f64,
+    vh: f64,
+) {
+    let Some(elem) = node.downcast::<Element>() else {
+        return;
+    };
+    let name = elem.local_name();
+    if is_svg_template_container(name) {
+        return;
+    }
+
+    let local_ts = parse_elem_transform_affine(elem);
+    let self_ctm = mul_affine(parent_ctm, local_ts);
+
+    if name == &local_name!("svg") {
+        let nx = parse_cloned_svg_length(elem, &local_name!("x"), vw).unwrap_or(0.0);
+        let ny = parse_cloned_svg_length(elem, &local_name!("y"), vh).unwrap_or(0.0);
+        let nw = parse_cloned_svg_length(elem, &local_name!("width"), vw).unwrap_or(vw);
+        let nh = parse_cloned_svg_length(elem, &local_name!("height"), vh).unwrap_or(vh);
+        let vbox = get_attr_value_ci(elem, &local_name!("viewBox")).and_then(|s| parse_view_box(&s));
+        let par_raw = get_attr_value_ci(elem, &local_name!("preserveAspectRatio"));
+        let par = parse_preserve_aspect_ratio_value(par_raw.as_deref());
+        let nested_ts = mul_affine(
+            [1.0, 0.0, 0.0, 1.0, nx, ny],
+            vbox.map_or(IDENTITY_AFFINE, |vb| viewbox_transform_affine(vb, nw, nh, par)),
+        );
+        let child_ctm = mul_affine(self_ctm, nested_ts);
+        let (child_vw, child_vh) = vbox.map_or((nw, nh), |(_, _, w, h)| (w, h));
+        let children: Vec<DomRoot<Node>> = node.children().collect();
+        for child in children {
+            apply_non_scaling_strokes_recursive(cx, document, &child, child_ctm, child_vw, child_vh);
+        }
+        return;
+    }
+
+    if is_svg_geometry_tag(name) {
+        let is_non_scaling = elem
+            .get_attribute_string_value_with_namespace(&ns!(), &local_name!("vector-effect"))
+            .is_some_and(|v| v.trim().eq_ignore_ascii_case("non-scaling-stroke"));
+        if !is_non_scaling {
+            return;
+        }
+        let Some(inv_parent) = invert_affine(parent_ctm) else {
+            return;
+        };
+        let Some(mut path) = cloned_shape_to_canvas_path(elem, vw, vh) else {
+            return;
+        };
+        if path.0.elements().is_empty() {
+            return;
+        }
+        path.transform(Transform2D::new(
+            self_ctm[0],
+            self_ctm[1],
+            self_ctm[2],
+            self_ctm[3],
+            self_ctm[4],
+            self_ctm[5],
+        ));
+        let transformed_d = path.0.to_svg();
+        if transformed_d.is_empty() {
+            return;
+        }
+        let inv_transform_str = format_affine_matrix(inv_parent);
+        let has_effects = elem.has_attribute(&local_name!("clip-path")) ||
+            elem.has_attribute(&local_name!("mask")) ||
+            elem.has_attribute(&local_name!("filter"));
+        let has_url_fill = elem.has_attribute(&local_name!("fill")) &&
+            elem.get_string_attribute(&local_name!("fill"))
+                .str()
+                .trim()
+                .get(..4)
+                .is_some_and(|p| p.eq_ignore_ascii_case("url("));
+
+        if !has_effects && !has_url_fill {
+            if name == &local_name!("path") {
+                elem.set_attribute(cx, &local_name!("d"), AttrValue::String(transformed_d));
+                elem.set_attribute(
+                    cx,
+                    &local_name!("transform"),
+                    AttrValue::String(inv_transform_str),
+                );
+                elem.set_attribute(
+                    cx,
+                    &local_name!("vector-effect"),
+                    AttrValue::String(String::from("none")),
+                );
+                return;
+            }
+            let Some(parent_node) = node.GetParentNode() else {
+                return;
+            };
+            let new_path = Element::create(
+                cx,
+                QualName::new(None, ns!(svg), local_name!("path")),
+                None,
+                document,
+                ElementCreator::ScriptCreated,
+                CustomElementCreationMode::Asynchronous,
+                None,
+            );
+            copy_attrs_filtered(cx, elem, &new_path, |local| !is_geometry_only_attr(local));
+            new_path.set_attribute(cx, &local_name!("d"), AttrValue::String(transformed_d));
+            new_path.set_attribute(
+                cx,
+                &local_name!("transform"),
+                AttrValue::String(inv_transform_str),
+            );
+            new_path.set_attribute(
+                cx,
+                &local_name!("vector-effect"),
+                AttrValue::String(String::from("none")),
+            );
+            let _ = parent_node.ReplaceChild(cx, new_path.upcast(), node);
+            return;
+        }
+
+        let Some(parent_node) = node.GetParentNode() else {
+            return;
+        };
+        let wrapper_g = Element::create(
+            cx,
+            QualName::new(None, ns!(svg), local_name!("g")),
+            None,
+            document,
+            ElementCreator::ScriptCreated,
+            CustomElementCreationMode::Asynchronous,
+            None,
+        );
+        copy_attrs_filtered(cx, elem, &wrapper_g, is_effect_wrapper_attr);
+
+        let stroke_path = Element::create(
+            cx,
+            QualName::new(None, ns!(svg), local_name!("path")),
+            None,
+            document,
+            ElementCreator::ScriptCreated,
+            CustomElementCreationMode::Asynchronous,
+            None,
+        );
+        copy_attrs_filtered(cx, elem, &stroke_path, |local| {
+            !is_geometry_only_attr(local) && !is_effect_wrapper_attr(local)
+        });
+        stroke_path.set_attribute(cx, &local_name!("d"), AttrValue::String(transformed_d));
+        stroke_path.set_attribute(
+            cx,
+            &local_name!("transform"),
+            AttrValue::String(inv_transform_str),
+        );
+        stroke_path.set_attribute(
+            cx,
+            &local_name!("vector-effect"),
+            AttrValue::String(String::from("none")),
+        );
+
+        if has_url_fill {
+            stroke_path.set_attribute(
+                cx,
+                &local_name!("fill"),
+                AttrValue::String(String::from("none")),
+            );
+            let fill_clone = Node::clone(cx, node, None, CloneChildrenFlag::DoNotCloneChildren, None);
+            if let Some(fill_el) = fill_clone.downcast::<Element>() {
+                fill_el.remove_attribute(cx, &ns!(), &local_name!("clip-path"));
+                fill_el.remove_attribute(cx, &ns!(), &local_name!("mask"));
+                fill_el.remove_attribute(cx, &ns!(), &local_name!("filter"));
+                fill_el.set_attribute(
+                    cx,
+                    &local_name!("stroke"),
+                    AttrValue::String(String::from("none")),
+                );
+                fill_el.set_attribute(
+                    cx,
+                    &local_name!("vector-effect"),
+                    AttrValue::String(String::from("none")),
+                );
+            }
+            let stroke_first = elem.has_attribute(&local_name!("paint-order")) &&
+                elem.get_string_attribute(&local_name!("paint-order"))
+                    .str()
+                    .split_ascii_whitespace()
+                    .next()
+                    .is_some_and(|tok| tok.eq_ignore_ascii_case("stroke"));
+            if stroke_first {
+                let _ = wrapper_g.upcast::<Node>().AppendChild(cx, stroke_path.upcast());
+                let _ = wrapper_g.upcast::<Node>().AppendChild(cx, &fill_clone);
+            } else {
+                let _ = wrapper_g.upcast::<Node>().AppendChild(cx, &fill_clone);
+                let _ = wrapper_g.upcast::<Node>().AppendChild(cx, stroke_path.upcast());
+            }
+        } else {
+            let _ = wrapper_g.upcast::<Node>().AppendChild(cx, stroke_path.upcast());
+        }
+        let _ = parent_node.ReplaceChild(cx, wrapper_g.upcast(), node);
+        return;
+    }
+
+    let children: Vec<DomRoot<Node>> = node.children().collect();
+    for child in children {
+        apply_non_scaling_strokes_recursive(cx, document, &child, self_ctm, vw, vh);
     }
 }

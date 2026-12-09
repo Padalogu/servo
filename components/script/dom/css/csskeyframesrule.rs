@@ -70,12 +70,12 @@ impl CSSKeyframesRule {
 
     fn rulelist(&self, cx: &mut JSContext) -> DomRoot<CSSRuleList> {
         self.rule_list.or_init(|| {
-            let parent_stylesheet = &self.upcast::<CSSRule>().parent_stylesheet();
+            let css_rule = self.upcast::<CSSRule>();
             CSSRuleList::new(
                 cx,
                 self.global().as_window(),
-                None,
-                parent_stylesheet,
+                Some(css_rule),
+                css_rule.parent_stylesheet(),
                 RulesSource::Keyframes(self.keyframes_rule.borrow().clone()),
             )
         })
@@ -117,6 +117,16 @@ impl CSSKeyframesRuleMethods<crate::DomTypeHolder> for CSSKeyframesRule {
     /// <https://drafts.csswg.org/css-animations/#dom-csskeyframesrule-cssrules>
     fn CssRules(&self, cx: &mut JSContext) -> DomRoot<CSSRuleList> {
         self.rulelist(cx)
+    }
+
+    /// <https://drafts.csswg.org/css-animations/#dom-csskeyframesrule-length>
+    fn Length(&self) -> u32 {
+        let guard = self.css_rule.shared_lock().read();
+        self.keyframes_rule
+            .borrow()
+            .read_with(&guard)
+            .keyframes
+            .len() as u32
     }
 
     /// <https://drafts.csswg.org/css-animations/#dom-csskeyframesrule-appendrule>
@@ -198,6 +208,13 @@ impl CSSKeyframesRuleMethods<crate::DomTypeHolder> for CSSKeyframesRule {
             .parent_stylesheet()
             .notify_invalidations(no_gc);
         Ok(())
+    }
+
+    // check-tidy: no specs after this line
+    fn IndexedGetter(&self, cx: &mut JSContext, index: u32) -> Option<DomRoot<CSSKeyframeRule>> {
+        self.rulelist(cx)
+            .item(cx, index)
+            .and_then(DomRoot::downcast)
     }
 }
 

@@ -69,7 +69,7 @@ impl PerformanceObserver {
 
     /// Trigger performance observer callback with the list of performance entries
     /// buffered since the last callback call.
-    pub(crate) fn notify(&self, cx: &mut JSContext) {
+    pub(crate) fn notify(&self, cx: &mut JSContext, dropped_entries_count: Option<u64>) {
         if self.entries.borrow().is_empty() {
             return;
         }
@@ -80,12 +80,16 @@ impl PerformanceObserver {
             .map(|entry| entry.as_rooted())
             .collect();
         let observer_entry_list = PerformanceObserverEntryList::new(cx, &self.global(), entries);
+        let options = crate::dom::bindings::codegen::Bindings::PerformanceObserverBinding::PerformanceObserverCallbackOptions {
+            droppedEntriesCount: dropped_entries_count,
+        };
         // using self both as thisArg and as the second formal argument
         let _ = self.callback.Call_(
             cx,
             self,
             &observer_entry_list,
             self,
+            &options,
             ExceptionHandling::Report,
         );
     }
@@ -123,12 +127,16 @@ impl PerformanceObserverMethods<crate::DomTypeHolder> for PerformanceObserver {
 
         // Step 3
         if options.entryTypes.is_none() && options.type_.is_none() {
-            return Err(Error::Syntax(None));
+            return Err(Error::Type(
+                c"observe() options must specify either 'entryTypes' or 'type'".to_owned(),
+            ));
         }
 
         // Step 4
         if options.entryTypes.is_some() && (options.buffered.is_some() || options.type_.is_some()) {
-            return Err(Error::Syntax(None));
+            return Err(Error::Type(
+                c"observe() options cannot specify 'entryTypes' with 'type' or 'buffered'".to_owned(),
+            ));
         }
 
         // If this point is reached, then one of options.entryTypes or options.type_

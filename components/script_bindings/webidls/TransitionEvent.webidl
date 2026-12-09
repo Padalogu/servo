@@ -12,10 +12,12 @@ interface TransitionEvent : Event {
   readonly attribute DOMString          propertyName;
   readonly attribute float              elapsedTime;
   readonly attribute DOMString          pseudoElement;
+  readonly attribute Animation?         animation;
 };
 
 dictionary TransitionEventInit : EventInit {
   DOMString propertyName = "";
   float elapsedTime = 0.0;
   DOMString pseudoElement = "";
+  Animation? animation = null;
 };

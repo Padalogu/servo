@@ -88,12 +88,20 @@ pub struct WebGLPaint {
 #[cfg(feature = "webgl")]
 impl WebGLPaint {
     fn shutdown(&self) {
+        let Some(webgl_join_handle) = self.webgl_join_handle.take() else {
+            return;
+        };
         self.webgl_threads.exit();
-        if let Some(webgl_join_handle) = self.webgl_join_handle.take() &&
-            webgl_join_handle.join().is_err()
-        {
+        if webgl_join_handle.join().is_err() {
             warn!("Could not join WebGLThread.");
         }
+    }
+}
+
+#[cfg(feature = "webgl")]
+impl Drop for WebGLPaint {
+    fn drop(&mut self) {
+        self.shutdown();
     }
 }
 
@@ -485,6 +493,26 @@ impl Paint {
                         offset,
                         external_scroll_id,
                     );
+                }
+            },
+            PaintMessage::StartSmoothScroll(
+                webview_id,
+                pipeline_id,
+                target_offset,
+                external_scroll_id,
+            ) => {
+                if let Some(mut painter) = self.maybe_painter_mut(webview_id.into()) {
+                    painter.start_smooth_scroll(
+                        webview_id,
+                        pipeline_id,
+                        target_offset,
+                        external_scroll_id,
+                    );
+                }
+            },
+            PaintMessage::CancelSmoothScroll(webview_id, pipeline_id, external_scroll_id) => {
+                if let Some(mut painter) = self.maybe_painter_mut(webview_id.into()) {
+                    painter.cancel_smooth_scroll(webview_id, pipeline_id, external_scroll_id);
                 }
             },
             PaintMessage::ScrollViewportByDelta(webview_id, delta) => {

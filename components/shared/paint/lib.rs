@@ -112,6 +112,17 @@ pub enum PaintMessage {
         LayoutVector2D,
         ExternalScrollId,
     ),
+    /// Smoothly scroll the given node ([`ExternalScrollId`]) to the provided
+    /// absolute target offset over time in `Paint`.
+    StartSmoothScroll(
+        WebViewId,
+        WebRenderPipelineId,
+        LayoutVector2D,
+        ExternalScrollId,
+    ),
+    /// Cancel any active programmatic smooth scroll for the given node
+    /// ([`ExternalScrollId`]).
+    CancelSmoothScroll(WebViewId, WebRenderPipelineId, ExternalScrollId),
     /// Scroll the WebView's viewport by the given delta. This will also do panning
     /// in the pinch zoom viewport if possible and the remaining delta will be used
     /// to scroll the root layer.
@@ -363,6 +374,41 @@ impl CrossProcessPaintApi {
             scroll_id,
         )) {
             warn!("Error scrolling node: {error}");
+        }
+    }
+
+    /// Smoothly scroll the given node ([`ExternalScrollId`]) to `target_offset`.
+    pub fn smooth_scroll_node(
+        &self,
+        webview_id: WebViewId,
+        pipeline_id: WebRenderPipelineId,
+        target_offset: LayoutVector2D,
+        scroll_id: ExternalScrollId,
+    ) {
+        if let Err(error) = self.0.send(PaintMessage::StartSmoothScroll(
+            webview_id,
+            pipeline_id,
+            target_offset,
+            scroll_id,
+        )) {
+            warn!("Error starting smooth scroll for node: {error}");
+        }
+    }
+
+    /// Cancel any active programmatic smooth scroll on the given node
+    /// ([`ExternalScrollId`]).
+    pub fn cancel_smooth_scroll(
+        &self,
+        webview_id: WebViewId,
+        pipeline_id: WebRenderPipelineId,
+        scroll_id: ExternalScrollId,
+    ) {
+        if let Err(error) = self.0.send(PaintMessage::CancelSmoothScroll(
+            webview_id,
+            pipeline_id,
+            scroll_id,
+        )) {
+            warn!("Error canceling smooth scroll for node: {error}");
         }
     }
 

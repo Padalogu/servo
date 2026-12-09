@@ -16,7 +16,7 @@ use crate::canvas_context::{CanvasContext, CanvasHelpers, HTMLCanvasElementOrOff
 use crate::dom::bindings::codegen::Bindings::CanvasRenderingContext2DBinding::{
     CanvasColorType, CanvasDirection, CanvasFillRule, CanvasImageSource, CanvasLineCap,
     CanvasLineJoin, CanvasRenderingContext2DMethods, CanvasRenderingContext2DSettings,
-    CanvasTextAlign, CanvasTextBaseline, PredefinedColorSpace,
+    CanvasTextAlign, CanvasTextBaseline, ImageDataSettings, PredefinedColorSpace,
 };
 use crate::dom::bindings::codegen::Bindings::DOMMatrixBinding::DOMMatrix2DInit;
 use crate::dom::bindings::codegen::UnionTypes::{
@@ -97,8 +97,12 @@ impl CanvasRenderingContext2D {
         size: Size2D<u32>,
         settings: &CanvasRenderingContext2DSettings,
     ) -> Option<CanvasRenderingContext2D> {
-        let canvas_state =
-            CanvasState::new(global, Size2D::new(size.width as u64, size.height as u64))?;
+        let canvas_state = CanvasState::new(
+            global,
+            Size2D::new(size.width as u64, size.height as u64),
+            settings.colorSpace,
+            settings.colorType,
+        )?;
         Some(CanvasRenderingContext2D {
             reflector_: Reflector::new(),
             canvas,
@@ -149,6 +153,10 @@ impl CanvasRenderingContext2D {
             return false;
         }
         self.canvas_state.update_rendering(Some(canvas_epoch))
+    }
+
+    pub(crate) fn color_space(&self) -> PredefinedColorSpace {
+        self.color_space
     }
 }
 
@@ -611,9 +619,10 @@ impl CanvasRenderingContext2DMethods<crate::DomTypeHolder> for CanvasRenderingCo
         cx: &mut JSContext,
         sw: i32,
         sh: i32,
+        settings: &ImageDataSettings,
     ) -> Fallible<DomRoot<ImageData>> {
         self.canvas_state
-            .create_image_data(cx, &self.global(), sw, sh)
+            .create_image_data(cx, &self.global(), sw, sh, settings)
     }
 
     /// <https://html.spec.whatwg.org/multipage/#dom-context-2d-createimagedata>
@@ -634,9 +643,18 @@ impl CanvasRenderingContext2DMethods<crate::DomTypeHolder> for CanvasRenderingCo
         sy: i32,
         sw: i32,
         sh: i32,
+        settings: &ImageDataSettings,
     ) -> Fallible<DomRoot<ImageData>> {
-        self.canvas_state
-            .get_image_data(cx, self.canvas.size(), &self.global(), sx, sy, sw, sh)
+        self.canvas_state.get_image_data(
+            cx,
+            self.canvas.size(),
+            &self.global(),
+            sx,
+            sy,
+            sw,
+            sh,
+            settings,
+        )
     }
 
     /// <https://html.spec.whatwg.org/multipage/#dom-context-2d-putimagedata>

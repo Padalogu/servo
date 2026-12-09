@@ -5,14 +5,15 @@
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
-use app_units::{Au, MAX_AU};
+use app_units::Au;
 use data_url::DataUrl;
 use embedder_traits::ViewportDetails;
 use euclid::{Scale, Size2D};
 use layout_api::{IFrameSize, LayoutElement, LayoutImageDestination, LayoutNode, SVGElementData};
 use malloc_size_of_derive::MallocSizeOf;
-use net_traits::image_cache::{Image, ImageOrMetadataAvailable, VectorImage};
+use net_traits::image_cache::{Image, ImageOrMetadataAvailable, VectorImage, VectorIntrinsicSize};
 use net_traits::request::InternalRequest;
+use pixels::ImageMetadata;
 use script::layout_dom::ServoLayoutNode;
 use servo_arc::Arc as ServoArc;
 use servo_base::cross_process_instant::CrossProcessInstant;
@@ -109,6 +110,44 @@ impl NaturalSizes {
         }
     }
 
+    pub(crate) fn from_vector_intrinsic_size(intrinsic: VectorIntrinsicSize, density: f64) -> Self {
+        let scale_px = |value: f32| {
+            let scaled = if density != 1.0 && density.is_normal() {
+                (value as f64 / density) as f32
+            } else {
+                value
+            };
+            Au::from_f32_px(scaled.max(0.0))
+        };
+
+        Self {
+            width: intrinsic.width.map(scale_px),
+            height: intrinsic.height.map(scale_px),
+            ratio: intrinsic
+                .aspect_ratio
+                .filter(|ratio| ratio.is_normal() && *ratio > 0.0),
+        }
+    }
+
+    pub(crate) fn from_image_and_metadata(
+        image: Option<&Image>,
+        metadata: Option<ImageMetadata>,
+        density: f64,
+    ) -> Self {
+        if let Some(Image::Vector(vector_image)) = image {
+            return Self::from_vector_intrinsic_size(vector_image.intrinsic_size, density);
+        }
+
+        let width = metadata.map_or(0, |metadata| metadata.width) as f64;
+        let height = metadata.map_or(0, |metadata| metadata.height) as f64;
+        let (width, height) = if density != 1.0 && density.is_normal() {
+            (width / density, height / density)
+        } else {
+            (width, height)
+        };
+        Self::from_width_and_height(width as f32, height as f32)
+    }
+
     pub(crate) fn from_natural_size_in_dots(natural_size_in_dots: PhysicalSize<f64>) -> Self {
         // FIXME: should 'image-resolution' (when implemented) be used *instead* of
         // `script::dom::htmlimageelement::ImageRequest::current_pixel_density`?
@@ -153,6 +192,83 @@ pub(crate) struct VideoInfo {
     pub poster_or_src_url: Option<ServoUrl>,
 }
 
+#[derive(Clone, Copy, Debug, MallocSizeOf, PartialEq)]
+pub(crate) struct SvgPreserveAspectRatio {
+    pub none: bool,
+    pub slice: bool,
+    pub align_x: f32,
+    pub align_y: f32,
+}
+
+impl Default for SvgPreserveAspectRatio {
+    fn default() -> Self {
+        Self {
+            none: false,
+            slice: false,
+            align_x: 0.5,
+            align_y: 0.5,
+        }
+    }
+}
+
+impl SvgPreserveAspectRatio {
+    fn parse(value: Option<&AttrValue>) -> Self {
+        let Some(value) = value else {
+            return Self::default();
+        };
+        let mut tokens = value.split_ascii_whitespace().peekable();
+        if tokens.peek().copied() == Some("defer") {
+            tokens.next();
+        }
+        let Some(align_token) = tokens.next() else {
+            return Self::default();
+        };
+        let (none, align_x, align_y) = match align_token {
+            "none" => (true, 0.0, 0.0),
+            "xMinYMin" => (false, 0.0, 0.0),
+            "xMidYMin" => (false, 0.5, 0.0),
+            "xMaxYMin" => (false, 1.0, 0.0),
+            "xMinYMid" => (false, 0.0, 0.5),
+            "xMidYMid" => (false, 0.5, 0.5),
+            "xMaxYMid" => (false, 1.0, 0.5),
+            "xMinYMax" => (false, 0.0, 1.0),
+            "xMidYMax" => (false, 0.5, 1.0),
+            "xMaxYMax" => (false, 1.0, 1.0),
+            _ => return Self::default(),
+        };
+        let slice = match tokens.next() {
+            Some("meet") if !none => false,
+            Some("slice") if !none => true,
+            Some(_) => return Self::default(),
+            None => false,
+        };
+        if tokens.next().is_some() {
+            return Self::default();
+        }
+        Self {
+            none,
+            slice,
+            align_x,
+            align_y,
+        }
+    }
+}
+
+fn scaled_vector_raster_size<U>(size: PhysicalSize<Au>, scale: f32) -> Option<Size2D<i32, U>> {
+    if size.width <= Au::zero() || size.height <= Au::zero() || !scale.is_finite() || scale <= 0.0
+    {
+        return None;
+    }
+    Some(Size2D::new(
+        (size.width.to_f32_px() * scale)
+            .round()
+            .clamp(1.0, i32::MAX as f32) as i32,
+        (size.height.to_f32_px() * scale)
+            .round()
+            .clamp(1.0, i32::MAX as f32) as i32,
+    ))
+}
+
 #[derive(Debug, MallocSizeOf)]
 pub(crate) enum ReplacedContentKind {
     Image(ImageInfo),
@@ -162,7 +278,9 @@ pub(crate) enum ReplacedContentKind {
     SVGElement {
         vector_image: Option<VectorImage>,
         has_viewbox: bool,
+        preserve_aspect_ratio: SvgPreserveAspectRatio,
         svg_id: Uuid,
+        needs_serialization: bool,
     },
     Audio,
 }
@@ -176,14 +294,11 @@ impl ReplacedContents {
         }
 
         let (kind, natural_size) = {
-            if let Some((image_info, natural_size_in_dots)) = node.as_image() {
+            if let Some((image_info, natural_size)) = node.as_image() {
                 if let Some(content_image) = Self::from_content_property(node, context) {
                     return Some(content_image);
                 }
-                (
-                    ReplacedContentKind::Image(image_info),
-                    NaturalSizes::from_natural_size_in_dots(natural_size_in_dots),
-                )
+                (ReplacedContentKind::Image(image_info), natural_size)
             } else if let Some((canvas_info, natural_size_in_dots)) = node.as_canvas() {
                 (
                     ReplacedContentKind::Canvas(canvas_info),
@@ -274,21 +389,26 @@ impl ReplacedContents {
 
         let attr_to_computed = |attr_val: &AttrValue| {
             if let AttrValue::LengthPercentage(_, length_percentage) = attr_val {
-                length_percentage
+                let length = length_percentage
                     .to_computed_value(&to_computed_context)?
-                    .to_length()
+                    .to_length()?;
+                (length.px().is_finite() && length.px() >= 0.0).then_some(length)
             } else {
                 None
             }
         };
         let width = svg_data.width.and_then(attr_to_computed);
         let height = svg_data.height.and_then(attr_to_computed);
+        let viewbox_ratio = svg_data.ratio_from_view_box();
 
         let ratio = match (width, height) {
-            (Some(width), Some(height)) if !width.is_zero() && !height.is_zero() => {
-                Some(width.px() / height.px())
+            (Some(width), Some(height)) if width.px() > 0.0 && height.px() > 0.0 => {
+                let ratio = width.px() / height.px();
+                (ratio.is_finite() && ratio > 0.0)
+                    .then_some(ratio)
+                    .or(viewbox_ratio)
             },
-            _ => svg_data.ratio_from_view_box(),
+            _ => viewbox_ratio,
         };
 
         let natural_size = NaturalSizes {
@@ -330,8 +450,12 @@ impl ReplacedContents {
         (
             ReplacedContentKind::SVGElement {
                 vector_image,
-                has_viewbox: svg_data.view_box.is_some(),
+                has_viewbox: viewbox_ratio.is_some(),
+                preserve_aspect_ratio: SvgPreserveAspectRatio::parse(
+                    svg_data.preserve_aspect_ratio,
+                ),
                 svg_id: svg_data.svg_id,
+                needs_serialization: svg_data.needs_serialization,
             },
             natural_size,
         )
@@ -363,7 +487,7 @@ impl ReplacedContents {
         let ComputedUrl::Valid(image_url) = image_url else {
             return None;
         };
-        let (image, width, height) = match context.image_resolver.get_or_request_image_or_meta(
+        let (image, natural_size) = match context.image_resolver.get_or_request_image_or_meta(
             node.opaque(),
             image_url.clone().into(),
             LayoutImageDestination::BoxTreeConstruction,
@@ -377,11 +501,14 @@ impl ReplacedContents {
                             .handle_animated_image(node.opaque(), image.clone());
                     }
                     let metadata = image.metadata();
-                    (Some(image), metadata.width as f32, metadata.height as f32)
+                    let natural_size =
+                        NaturalSizes::from_image_and_metadata(Some(&image), Some(metadata), 1.0);
+                    (Some(image), natural_size)
                 },
-                ImageOrMetadataAvailable::MetadataAvailable(metadata, _id) => {
-                    (None, metadata.width as f32, metadata.height as f32)
-                },
+                ImageOrMetadataAvailable::MetadataAvailable(metadata, _id) => (
+                    None,
+                    NaturalSizes::from_image_and_metadata(None, Some(metadata), 1.0),
+                ),
             },
             LayoutImageCacheResult::Pending | LayoutImageCacheResult::LoadError => return None,
         };
@@ -396,7 +523,7 @@ impl ReplacedContents {
             is_content_replacement: false,
             selected: Arc::new(AtomicBool::new(node.replaced_is_selected())),
             selected_style: SharedStyle::new(node.selected_style(&context.style_context)),
-            natural_size: NaturalSizes::from_width_and_height(width, height),
+            natural_size,
         })
     }
 
@@ -433,6 +560,18 @@ impl ReplacedContents {
     #[inline]
     fn is_broken_image(&self) -> bool {
         matches!(&self.kind, ReplacedContentKind::Image(image_info) if image_info.showing_broken_image_icon)
+    }
+
+    #[inline]
+    pub(crate) fn is_svg_vector_replaced(&self) -> bool {
+        matches!(
+            &self.kind,
+            ReplacedContentKind::SVGElement { .. } |
+                ReplacedContentKind::Image(ImageInfo {
+                    image: Some(Image::Vector(_)),
+                    ..
+                })
+        )
     }
 
     #[inline]
@@ -478,6 +617,7 @@ impl ReplacedContents {
             self.natural_size.height.unwrap_or(size.height),
         );
 
+        let mut svg_preserve_aspect_alignment = None;
         let object_fit_size = self.natural_size.ratio.map_or(size, |width_over_height| {
             let preserve_aspect_ratio_with_comparison =
                 |size: PhysicalSize<Au>, comparison: fn(&Au, &Au) -> bool| {
@@ -491,24 +631,59 @@ impl ReplacedContents {
                     PhysicalSize::new(size.width, candidate_height)
                 };
 
-            match style.get_object_fit() {
-                ObjectFit::Fill => size,
-                ObjectFit::Contain => preserve_aspect_ratio_with_comparison(size, PartialOrd::le),
-                ObjectFit::Cover => preserve_aspect_ratio_with_comparison(size, PartialOrd::ge),
-                ObjectFit::None => natural_size,
-                ObjectFit::ScaleDown => {
+            match (style.get_object_fit(), &self.kind) {
+                (
+                    ObjectFit::Fill,
+                    ReplacedContentKind::SVGElement {
+                        has_viewbox: true,
+                        preserve_aspect_ratio,
+                        ..
+                    },
+                ) => {
+                    if preserve_aspect_ratio.none {
+                        size
+                    } else {
+                        svg_preserve_aspect_alignment =
+                            Some((preserve_aspect_ratio.align_x, preserve_aspect_ratio.align_y));
+                        let comparison = if preserve_aspect_ratio.slice {
+                            PartialOrd::ge
+                        } else {
+                            PartialOrd::le
+                        };
+                        preserve_aspect_ratio_with_comparison(size, comparison)
+                    }
+                },
+                (ObjectFit::Fill, _) => size,
+                (ObjectFit::Contain, _) => {
+                    preserve_aspect_ratio_with_comparison(size, PartialOrd::le)
+                },
+                (ObjectFit::Cover, _) => {
+                    preserve_aspect_ratio_with_comparison(size, PartialOrd::ge)
+                },
+                (ObjectFit::None, _) => natural_size,
+                (ObjectFit::ScaleDown, _) => {
                     preserve_aspect_ratio_with_comparison(size.min(natural_size), PartialOrd::le)
                 },
             }
         });
 
-        let object_position = style.get_object_position();
-        let horizontal_position = object_position
-            .horizontal
-            .to_used_value(size.width - object_fit_size.width);
-        let vertical_position = object_position
-            .vertical
-            .to_used_value(size.height - object_fit_size.height);
+        let (horizontal_position, vertical_position) =
+            if let Some((align_x, align_y)) = svg_preserve_aspect_alignment {
+                (
+                    (size.width - object_fit_size.width).scale_by(align_x),
+                    (size.height - object_fit_size.height).scale_by(align_y),
+                )
+            } else {
+                let object_position = style.get_object_position();
+                (
+                    object_position
+                        .horizontal
+                        .to_used_value(size.width - object_fit_size.width),
+                    object_position
+                        .vertical
+                        .to_used_value(size.height - object_fit_size.height),
+                )
+            };
 
         let object_position = PhysicalPoint::new(horizontal_position, vertical_position);
         (
@@ -533,10 +708,14 @@ impl ReplacedContents {
                 .as_ref()
                 .and_then(|image| {
                     let scale = layout_context.style_context.device_pixel_ratio();
-                    let size = Size2D::new(
-                        object_fit_size.width.scale_by(scale.0).to_px(),
-                        object_fit_size.height.scale_by(scale.0).to_px(),
-                    );
+                    let size = if matches!(image, Image::Vector(_)) {
+                        scaled_vector_raster_size(object_fit_size, scale.0)?
+                    } else {
+                        Size2D::new(
+                            object_fit_size.width.scale_by(scale.0).to_px(),
+                            object_fit_size.height.scale_by(scale.0).to_px(),
+                        )
+                    };
                     layout_context.image_resolver.image_key_from_cached_image(
                         image,
                         size,
@@ -625,37 +804,37 @@ impl ReplacedContents {
             ReplacedContentKind::SVGElement {
                 vector_image,
                 has_viewbox,
+                preserve_aspect_ratio: _,
                 svg_id,
+                needs_serialization,
             } => {
-                if let Some(vector_image) = vector_image &&
-                    !has_viewbox
+                // Without a `viewBox`, an `<svg>` with explicit non-percentage length
+                // attributes renders unscaled at those natural dimensions while keeping CSS
+                // `300x150` fallback box sizes when natural dimensions are absent.
+                if !has_viewbox &&
+                    (self.natural_size.width.is_some() || self.natural_size.height.is_some())
                 {
-                    base.set_rect(
-                        PhysicalSize::new(
-                            vector_image
-                                .metadata
-                                .width
-                                .try_into()
-                                .map_or(MAX_AU, Au::from_px),
-                            vector_image
-                                .metadata
-                                .height
-                                .try_into()
-                                .map_or(MAX_AU, Au::from_px),
-                        )
-                        .into(),
+                    let mut rect = base.rect();
+                    rect.size = PhysicalSize::new(
+                        self.natural_size.width.unwrap_or(rect.size.width),
+                        self.natural_size.height.unwrap_or(rect.size.height),
                     );
+                    base.set_rect(rect);
                 }
 
                 let scale = layout_context.style_context.device_pixel_ratio();
                 let content_size = base.rect().size;
-                let raster_size = Size2D::new(
-                    content_size.width.scale_by(scale.0).to_px(),
-                    content_size.height.scale_by(scale.0).to_px(),
-                );
+                let Some(raster_size) = scaled_vector_raster_size(content_size, scale.0) else {
+                    return vec![];
+                };
 
                 let tag = self.base_fragment_info.tag.unwrap();
-                let rasterized = if let Some(vector_image) = vector_image {
+                let prev_rasterized = layout_context
+                    .image_resolver
+                    .get_last_rasterized_svg_image(&svg_id, raster_size);
+                let rasterized = if *needs_serialization && prev_rasterized.is_some() {
+                    prev_rasterized
+                } else if let Some(vector_image) = vector_image {
                     layout_context
                         .image_resolver
                         .rasterize_vector_image(
@@ -664,15 +843,9 @@ impl ReplacedContents {
                             tag.node,
                             vector_image.svg_id,
                         )
-                        .or_else(|| {
-                            layout_context
-                                .image_resolver
-                                .get_last_rasterized_svg_image(&svg_id, raster_size)
-                        })
+                        .or(prev_rasterized)
                 } else {
-                    layout_context
-                        .image_resolver
-                        .get_last_rasterized_svg_image(&svg_id, raster_size)
+                    prev_rasterized
                 };
 
                 rasterized
@@ -779,12 +952,33 @@ impl ReplacedContents {
     ) -> IndependentFormattingContextLayoutResult {
         let writing_mode = base.style.writing_mode;
         let inline_size = containing_block_for_children.size.inline;
-        let content_block_size = self.content_size(
-            LogicalAxis::Block,
-            preferred_aspect_ratio,
-            &|| SizeConstraint::Definite(inline_size),
-            &|| self.fallback_block_size(writing_mode),
-        );
+        let contains_inline = base.style.contains_inline_size(base.base_fragment_info.flags);
+        let contains_block = base.style.contains_block_size(base.base_fragment_info.flags);
+        let mut logical_natural = self.logical_natural_sizes(writing_mode);
+        if contains_inline {
+            logical_natural.inline = None;
+        }
+        let content_block_size = if contains_block {
+            Au::zero()
+        } else {
+            match (logical_natural.inline, logical_natural.block) {
+                (Some(nat_inline), Some(nat_block))
+                    if self.is_svg_vector_replaced() &&
+                        nat_inline.is_zero() &&
+                        nat_block > Au::zero() &&
+                        base.style.box_size(writing_mode).inline.is_initial() &&
+                        inline_size.is_zero() =>
+                {
+                    nat_block
+                },
+                _ => self.content_size(
+                    LogicalAxis::Block,
+                    preferred_aspect_ratio,
+                    &|| SizeConstraint::Definite(inline_size),
+                    &|| self.fallback_block_size(writing_mode),
+                ),
+            }
+        };
         let size = LogicalVec2 {
             inline: inline_size,
             block: lazy_block_size.resolve(|| content_block_size),
@@ -822,11 +1016,29 @@ impl ComputeInlineContentSizes for ReplacedContents {
         _: &LayoutContext,
         constraint_space: &ConstraintSpace,
     ) -> InlineContentSizesResult {
+        let writing_mode = constraint_space.style.writing_mode;
+        let logical_natural = self.logical_natural_sizes(writing_mode);
+        if let (Some(nat_inline), Some(nat_block)) = (logical_natural.inline, logical_natural.block) &&
+            self.is_svg_vector_replaced() &&
+            nat_inline.is_zero() &&
+            nat_block > Au::zero() &&
+            constraint_space
+                .style
+                .box_size(writing_mode)
+                .block
+                .is_initial() &&
+            matches!(constraint_space.block_size, SizeConstraint::Definite(b) if b == nat_block)
+        {
+            return InlineContentSizesResult {
+                sizes: Au::zero().into(),
+                depends_on_block_constraints: false,
+            };
+        }
         let inline_content_size = self.content_size(
             LogicalAxis::Inline,
             constraint_space.preferred_aspect_ratio,
             &|| constraint_space.block_size,
-            &|| self.fallback_inline_size(constraint_space.style.writing_mode),
+            &|| self.fallback_inline_size(writing_mode),
         );
         InlineContentSizesResult {
             sizes: inline_content_size.into(),

@@ -5,13 +5,19 @@
 #![expect(unsafe_code)]
 
 use std::marker::PhantomData;
+use std::ops::Deref;
 use std::ptr;
+use std::sync::atomic::{AtomicU8, Ordering};
 
 use js::context::{JSContext, NoGC};
+use js::glue::GetUint8ArrayLengthAndData;
 use js::jsapi::{
-    GetArrayBufferByteLength, Heap, IsArrayBufferObject, IsDetachedArrayBufferObject,
+    AutoRequireNoGC, GetArrayBufferByteLength, GetArrayBufferLengthAndData,
+    GetArrayBufferViewLengthAndData, GetSharedArrayBufferByteLength, GetSharedArrayBufferData,
+    Heap, IsArrayBufferObject, IsDetachedArrayBufferObject, IsSharedArrayBufferObject,
     JS_GetArrayBufferViewByteLength, JS_GetArrayBufferViewByteOffset, JS_GetArrayBufferViewType,
     JS_GetTypedArrayLength, JS_IsArrayBufferViewObject, JS_IsTypedArrayObject, JSObject, Type,
+    UnwrapArrayBuffer, UnwrapArrayBufferView,
 };
 use js::jsval::{ObjectValue, UndefinedValue};
 use js::rust::wrappers2::{
@@ -25,12 +31,12 @@ use js::rust::wrappers2::{
     StealArrayBufferContents,
 };
 use js::rust::{
-    CustomAutoRooterGuard, Handle, MutableHandleObject,
+    CustomAutoRooterGuard, Handle, HandleValue, MutableHandleObject,
     MutableHandleValue as SafeMutableHandleValue, Trace,
 };
 use js::typedarray::{
     ArrayBufferU8, ArrayBufferViewU8, CreateWith, TypedArray, TypedArrayElement,
-    TypedArrayElementCreator,
+    TypedArrayElementCreator, Uint8Array,
 };
 
 use crate::codegen::GenericUnionTypes::ArrayBufferViewOrArrayBuffer;
@@ -138,6 +144,159 @@ pub fn get_buffer_source_slice<'a>(
         ArrayBufferViewOrArrayBuffer::ArrayBuffer(buffer) => buffer.as_slice_safe(no_gc),
     }
     .unwrap_or(&[])
+}
+
+/// Byte view obtained from an `AllowSharedBufferSource`.
+///
+/// Unshared buffers borrow directly for `'a`; `SharedArrayBuffer`-backed views
+/// or `SharedArrayBuffer` objects are copied atomically bytewise into an owned
+/// `Vec<u8>` to avoid creating a Rust `&[u8]` over concurrent shared memory.
+pub enum AllowSharedBufferBytes<'a> {
+    Slice(&'a [u8]),
+    Owned(Vec<u8>),
+}
+
+impl Deref for AllowSharedBufferBytes<'_> {
+    type Target = [u8];
+
+    fn deref(&self) -> &[u8] {
+        self.as_ref()
+    }
+}
+
+impl AsRef<[u8]> for AllowSharedBufferBytes<'_> {
+    fn as_ref(&self) -> &[u8] {
+        match self {
+            AllowSharedBufferBytes::Slice(slice) => slice,
+            AllowSharedBufferBytes::Owned(bytes) => bytes,
+        }
+    }
+}
+
+unsafe fn bytes_from_raw<'a>(
+    data: *mut u8,
+    len: usize,
+    is_shared: bool,
+    no_gc: &'a NoGC,
+) -> AllowSharedBufferBytes<'a> {
+    if data.is_null() || len == 0 {
+        return AllowSharedBufferBytes::Slice(&[]);
+    }
+    if is_shared {
+        let mut out = Vec::with_capacity(len);
+        for i in 0..len {
+            // SAFETY: `data` points to `len` live shared bytes; bytewise relaxed
+            // atomic loads avoid creating an aliasing `&[u8]` over shared memory.
+            let byte = unsafe { AtomicU8::from_ptr(data.add(i)).load(Ordering::Relaxed) };
+            out.push(byte);
+        }
+        AllowSharedBufferBytes::Owned(out)
+    } else {
+        let _ = no_gc;
+        // SAFETY: `!is_shared` guarantees single-thread access, `data` is non-null
+        // for `len` bytes, and `no_gc` prevents GC or detachment during `'a`.
+        AllowSharedBufferBytes::Slice(unsafe { std::slice::from_raw_parts(data, len) })
+    }
+}
+
+/// Converts a JS value matching `AllowSharedBufferSource` (`[AllowShared] ArrayBufferView`,
+/// `ArrayBuffer`, or `SharedArrayBuffer`) into readable bytes without panicking on shared memory.
+pub fn read_allow_shared_buffer_source<'a>(
+    value: HandleValue,
+    no_gc: &'a NoGC,
+) -> Fallible<AllowSharedBufferBytes<'a>> {
+    if !value.get().is_object() {
+        return Err(Error::Type(
+            c"Value is not an ArrayBuffer, SharedArrayBuffer, or ArrayBufferView".to_owned(),
+        ));
+    }
+    let obj = value.get().to_object();
+
+    let view = unsafe { UnwrapArrayBufferView(obj) };
+    if !view.is_null() {
+        let mut len = 0;
+        let mut is_shared = false;
+        let mut data = ptr::null_mut();
+        unsafe { GetArrayBufferViewLengthAndData(view, &mut len, &mut is_shared, &mut data) };
+        return Ok(unsafe { bytes_from_raw(data, len, is_shared, no_gc) });
+    }
+
+    let array_buffer = unsafe { UnwrapArrayBuffer(obj) };
+    if !array_buffer.is_null() {
+        let mut len = 0;
+        let mut is_shared = false;
+        let mut data = ptr::null_mut();
+        unsafe { GetArrayBufferLengthAndData(array_buffer, &mut len, &mut is_shared, &mut data) };
+        return Ok(unsafe { bytes_from_raw(data, len, is_shared, no_gc) });
+    }
+
+    if unsafe { IsSharedArrayBufferObject(obj) } {
+        let len = unsafe { GetSharedArrayBufferByteLength(obj) };
+        if len == 0 {
+            return Ok(AllowSharedBufferBytes::Slice(&[]));
+        }
+        let mut is_shared = false;
+        let nogc_marker = AutoRequireNoGC { _address: 0 };
+        let data = unsafe { GetSharedArrayBufferData(obj, &mut is_shared, &nogc_marker) };
+        return Ok(unsafe { bytes_from_raw(data, len, true, no_gc) });
+    }
+
+    Err(Error::Type(
+        c"Value is not an ArrayBuffer, SharedArrayBuffer, or ArrayBufferView".to_owned(),
+    ))
+}
+
+/// Encodes `source` as UTF-8 into an `[AllowShared] Uint8Array`, returning `(read, written)`.
+pub fn encode_into_allow_shared_uint8_array(
+    destination: &Uint8Array,
+    no_gc: &NoGC,
+    source: &str,
+) -> (u64, u64) {
+    let mut available = 0;
+    let mut is_shared = false;
+    let mut data = ptr::null_mut();
+    unsafe {
+        GetUint8ArrayLengthAndData(
+            *destination.underlying_object(),
+            &mut available,
+            &mut is_shared,
+            &mut data,
+        );
+    }
+    if data.is_null() || available == 0 {
+        return (0, 0);
+    }
+
+    let _ = no_gc;
+    let mut read: u64 = 0;
+    let mut written = 0;
+    for ch in source.chars() {
+        let mut utf8_buf = [0u8; 4];
+        let encoded = ch.encode_utf8(&mut utf8_buf).as_bytes();
+        let utf8_len = encoded.len();
+        if available - written >= utf8_len {
+            read += if ch > '\u{FFFF}' { 2 } else { 1 };
+            if is_shared {
+                for (i, &byte) in encoded.iter().enumerate() {
+                    // SAFETY: `written + i < available`, `data` points to `available` shared
+                    // bytes, and relaxed `AtomicU8` stores avoid aliasing UB across threads.
+                    unsafe {
+                        AtomicU8::from_ptr(data.add(written + i)).store(byte, Ordering::Relaxed);
+                    }
+                }
+            } else {
+                // SAFETY: `!is_shared` and `no_gc` guarantee exclusive access to `data[..available]`.
+                unsafe {
+                    ptr::copy_nonoverlapping(encoded.as_ptr(), data.add(written), utf8_len);
+                }
+            }
+            written += utf8_len;
+        } else {
+            break;
+        }
+    }
+
+    (read, written as u64)
 }
 
 pub fn create_heap_buffer_source_with_length<T>(

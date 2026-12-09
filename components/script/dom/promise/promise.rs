@@ -600,7 +600,7 @@ impl MicrotaskRunnable for WaitForAllSuccessStepsMicrotask {
 
 /// <https://webidl.spec.whatwg.org/#wait-for-all>
 #[cfg_attr(crown, expect(crown::unrooted_must_root))]
-fn wait_for_all(
+pub(crate) fn wait_for_all(
     cx: &mut CurrentRealm,
     global: &GlobalScope,
     promises: Vec<RootedPromise>,

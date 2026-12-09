@@ -2,6 +2,7 @@
  * License, v. 2.0. If a copy of the MPL was not distributed with this
  * file, You can obtain one at https://mozilla.org/MPL/2.0/. */
 
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
 use app_units::Au;
@@ -28,17 +29,37 @@ pub struct SvgFontResolver {
     /// Cache for Font to ID
     font_id_cache: Mutex<FxHashMap<Font, fontdb::ID>>,
     fallback_id_cache: Mutex<FxHashMap<char, Vec<fontdb::ID>>>,
+    cached_generation: AtomicUsize,
     #[conditional_malloc_size_of]
     context: Arc<FontContext>,
 }
 
 impl SvgFontResolver {
     pub(crate) fn new(context: Arc<FontContext>) -> Self {
+        let generation = context.font_generation();
         Self {
             font_id_cache: Mutex::new(FxHashMap::default()),
             fallback_id_cache: Mutex::new(FxHashMap::default()),
+            cached_generation: AtomicUsize::new(generation),
             context,
         }
+    }
+
+    fn sync_font_generation(&self) -> usize {
+        let current_generation = self.context.font_generation();
+        if self.cached_generation.load(Ordering::Acquire) != current_generation {
+            let mut font_cache = self.font_id_cache.lock().unwrap();
+            let mut fallback_cache = self.fallback_id_cache.lock().unwrap();
+            let latest_generation = self.context.font_generation();
+            if self.cached_generation.load(Ordering::Acquire) != latest_generation {
+                font_cache.clear();
+                fallback_cache.clear();
+                self.cached_generation
+                    .store(latest_generation, Ordering::Release);
+            }
+            return latest_generation;
+        }
+        current_generation
     }
 
     /// Insert the font into the database in [`SvgFontResolver`] and into the cache.
@@ -46,6 +67,7 @@ impl SvgFontResolver {
         &self,
         font: &Font,
         database: &mut Arc<fontdb::Database>,
+        generation: usize,
     ) -> Option<fontdb::ID> {
         let font_descriptor = font_to_fontdescriptor(font);
 
@@ -79,7 +101,11 @@ impl SvgFontResolver {
             )));
 
             if let Some(id) = ids.get(data_and_index.index as usize).copied() {
-                self.font_id_cache.lock().unwrap().insert(font.clone(), id);
+                if self.context.web_fonts_still_loading() == 0 &&
+                    self.context.font_generation() == generation
+                {
+                    self.font_id_cache.lock().unwrap().insert(font.clone(), id);
+                }
                 return Some(id);
             }
         }
@@ -157,13 +183,14 @@ fn fontfamily_to_singlefontfamily(family: &FontFamily) -> SingleFontFamily {
 
 impl FontResolver for SvgFontResolver {
     fn resolve(&self, font: &Font, database: &mut Arc<fontdb::Database>) -> Option<fontdb::ID> {
+        let generation = self.sync_font_generation();
         {
             let id_cache = self.font_id_cache.lock().unwrap();
             if let Some(font_id) = id_cache.get(font) {
                 return Some(*font_id);
             }
         }
-        self.insert_into_database(font, database)
+        self.insert_into_database(font, database, generation)
     }
 
     fn resolve_fallback(
@@ -172,6 +199,7 @@ impl FontResolver for SvgFontResolver {
         excluded: &[fontdb::ID],
         database: &mut Arc<fontdb::Database>,
     ) -> Option<fontdb::ID> {
+        let generation = self.sync_font_generation();
         {
             let id_cache = self.fallback_id_cache.lock().unwrap();
             if let Some(font_id) = id_cache
@@ -224,12 +252,16 @@ impl FontResolver for SvgFontResolver {
                     continue;
                 }
 
-                self.fallback_id_cache
-                    .lock()
-                    .unwrap()
-                    .entry(character)
-                    .or_default()
-                    .push(*id);
+                if self.context.web_fonts_still_loading() == 0 &&
+                    self.context.font_generation() == generation
+                {
+                    self.fallback_id_cache
+                        .lock()
+                        .unwrap()
+                        .entry(character)
+                        .or_default()
+                        .push(*id);
+                }
                 return Some(*id);
             }
         }

@@ -169,8 +169,15 @@ mod from_script {
                 },
                 Self::GetChildBrowsingContextCount(..) => target!("GetChildBrowsingContextCount"),
                 Self::GetChildBrowsingContextId(..) => target!("GetChildBrowsingContextId"),
+                Self::GetChildBrowsingContextIdByName(..) => {
+                    target!("GetChildBrowsingContextIdByName")
+                },
+                Self::SetBrowsingContextName(..) => target!("SetBrowsingContextName"),
+                Self::SetOpenerDisowned(..) => target!("SetOpenerDisowned"),
+                Self::GetWebViewGroupInfo(..) => target!("GetWebViewGroupInfo"),
                 Self::LoadFinished { .. } => target!("LoadFinished"),
                 Self::LoadUrl(..) => target!("LoadUrl"),
+                Self::NavigateBrowsingContext { .. } => target!("NavigateBrowsingContext"),
                 Self::AbortLoadUrl => target!("AbortLoadUrl"),
                 Self::PostMessage { .. } => target!("PostMessage"),
                 Self::NavigatedToFragment(..) => target!("NavigatedToFragment"),

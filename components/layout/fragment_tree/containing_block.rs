@@ -83,4 +83,15 @@ impl<'a, T> ContainingBlockManager<'a, T> {
             for_absolute_and_fixed_descendants: containing_block,
         }
     }
+
+    pub(crate) fn with_for_absolute_and_fixed_descendants(
+        &self,
+        for_absolute_and_fixed_descendants: &'a T,
+    ) -> Self {
+        ContainingBlockManager {
+            for_non_absolute_descendants: self.for_non_absolute_descendants,
+            for_absolute_descendants: self.for_absolute_descendants,
+            for_absolute_and_fixed_descendants,
+        }
+    }
 }

@@ -6,8 +6,11 @@ use std::cell::RefCell;
 use std::collections::hash_map::HashMap;
 use std::convert::TryFrom;
 use std::error::Error;
+use std::net::{IpAddr, SocketAddr};
+use std::pin::Pin;
+use std::str::FromStr;
 use std::sync::{Arc, LazyLock};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use std::{fmt, io};
 
 use futures::task::{Context, Poll};
@@ -18,6 +21,7 @@ use hyper::body::Bytes;
 use hyper::rt::Executor;
 use hyper_rustls::{HttpsConnector as HyperRustlsHttpsConnector, MaybeHttpsStream};
 use hyper_util::client::legacy::Client;
+use hyper_util::client::legacy::connect::dns::{GaiResolver, Name};
 use hyper_util::client::legacy::connect::proxy::Tunnel;
 use hyper_util::client::legacy::connect::{
     Connected, Connection, HttpConnector as HyperHttpConnector,
@@ -25,6 +29,7 @@ use hyper_util::client::legacy::connect::{
 use hyper_util::rt::{TokioIo, TokioTimer};
 use log::warn;
 use parking_lot::Mutex;
+use rustc_hash::FxHashMap;
 use rustls::client::danger::ServerCertVerifier;
 use rustls::client::{ClientConnection, EchStatus};
 use rustls::crypto::{CryptoProvider, aws_lc_rs};
@@ -42,17 +47,99 @@ pub const BUF_SIZE: usize = 32768;
 /// ALPN identifier for HTTP/2 (RFC 7540 §3.1).
 pub const ALPN_H2: &str = "h2";
 
+const DNS_CACHE_TTL: Duration = Duration::from_secs(60);
+const DNS_CACHE_MAX_ENTRIES: usize = 512;
+
+static DNS_CACHE: LazyLock<Mutex<FxHashMap<String, (Vec<SocketAddr>, Instant)>>> =
+    LazyLock::new(|| Mutex::new(FxHashMap::default()));
+
+#[derive(Clone, Default)]
+struct CachingDnsResolver;
+
+impl Service<Name> for CachingDnsResolver {
+    type Response = std::vec::IntoIter<SocketAddr>;
+    type Error = io::Error;
+    type Future =
+        Pin<Box<dyn Future<Output = Result<std::vec::IntoIter<SocketAddr>, io::Error>> + Send>>;
+
+    fn poll_ready(&mut self, _cx: &mut Context<'_>) -> Poll<Result<(), Self::Error>> {
+        Poll::Ready(Ok(()))
+    }
+
+    fn call(&mut self, name: Name) -> Self::Future {
+        let host = name.as_str().to_owned();
+        let now = Instant::now();
+        {
+            let mut cache = DNS_CACHE.lock();
+            if let Some((addrs, inserted_at)) = cache.get(&host) {
+                if now.duration_since(*inserted_at) < DNS_CACHE_TTL {
+                    return Box::pin(std::future::ready(Ok(addrs.clone().into_iter())));
+                }
+                cache.remove(&host);
+            }
+        }
+
+        Box::pin(async move {
+            let mut gai = GaiResolver::new();
+            let resolved = gai.call(name).await?;
+            let addrs: Vec<SocketAddr> = resolved.collect();
+            if !addrs.is_empty() {
+                let inserted_at = Instant::now();
+                let mut cache = DNS_CACHE.lock();
+                cache.retain(|_, (_, ts)| inserted_at.duration_since(*ts) < DNS_CACHE_TTL);
+                if cache.len() >= DNS_CACHE_MAX_ENTRIES && !cache.contains_key(&host) {
+                    if let Some(oldest_key) = cache
+                        .iter()
+                        .min_by_key(|(_, (_, ts))| *ts)
+                        .map(|(k, _)| k.clone())
+                    {
+                        cache.remove(&oldest_key);
+                    }
+                }
+                cache.insert(host, (addrs.clone(), inserted_at));
+            }
+            Ok(addrs.into_iter())
+        })
+    }
+}
+
+/// Pre-resolves and caches DNS addresses for `host` when not an IP literal or already fresh.
+pub(crate) async fn warmup_dns(host: &str) {
+    let host = replace_host(host);
+    let trimmed = host.trim_start_matches('[').trim_end_matches(']');
+    if trimmed.is_empty() || trimmed.parse::<IpAddr>().is_ok() {
+        return;
+    }
+    let now = Instant::now();
+    {
+        let cache = DNS_CACHE.lock();
+        if let Some((_, inserted_at)) = cache.get(trimmed) &&
+            now.duration_since(*inserted_at) < DNS_CACHE_TTL
+        {
+            return;
+        }
+    }
+    if let Ok(name) = Name::from_str(trimmed) {
+        let mut resolver = CachingDnsResolver;
+        let _ = resolver.call(name).await;
+    }
+}
+
 #[derive(Clone)]
 pub struct ServoHttpConnector {
-    inner: HyperHttpConnector,
+    inner: HyperHttpConnector<CachingDnsResolver>,
 }
 
 impl ServoHttpConnector {
     fn new() -> ServoHttpConnector {
-        let mut inner = HyperHttpConnector::new();
+        let mut inner = HyperHttpConnector::new_with_resolver(CachingDnsResolver);
         inner.enforce_http(false);
-        inner.set_happy_eyeballs_timeout(None);
-        inner.set_connect_timeout(Some(Duration::from_secs(pref!(network_connection_timeout))));
+        inner.set_happy_eyeballs_timeout(Some(Duration::from_millis(250)));
+        inner.set_nodelay(true);
+        inner.set_keepalive(Some(Duration::from_secs(60)));
+        inner.set_connect_timeout(Some(Duration::from_secs(
+            pref!(network_connection_timeout).max(1),
+        )));
         ServoHttpConnector { inner }
     }
 }
@@ -381,7 +468,7 @@ pub fn create_tls_config(
 }
 
 #[derive(Clone)]
-struct TokioExecutor {}
+pub(crate) struct TokioExecutor {}
 
 impl<F> Executor<F> for TokioExecutor
 where
@@ -673,10 +760,15 @@ pub fn create_http_client(tls_config: TlsConfig) -> ServoClient {
         // This is necessary for hyper to reap unused idle keep-alive connections.
         .pool_timer(TokioTimer::new())
         .http2_max_header_list_size(256 * 1024)
-        .http2_adaptive_window(true)
+        // Use explicit initial HTTP/2 flow-control windows rather than hyper's 64 KiB
+        // adaptive-window baseline so servers that stream medium assets before processing
+        // WINDOW_UPDATE frames (e.g. wptserve) do not hit flow-control stalls.
+        .http2_initial_stream_window_size(4 * 1024 * 1024)
+        .http2_initial_connection_window_size(8 * 1024 * 1024)
         .http2_keep_alive_interval(Some(Duration::from_secs(30)))
         .http2_keep_alive_timeout(Duration::from_secs(20))
         .http2_keep_alive_while_idle(true)
+        .pool_idle_timeout(Duration::from_secs(20))
         // Other browsers control the maximum connections per host, tyipcally set to 6, but hyper
         // does not allow controlling this directly. Until we have code to manually do that, this
         // limit controls the maximum idle connections per host, which we still don't want to grow

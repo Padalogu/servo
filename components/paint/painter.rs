@@ -7,6 +7,7 @@ use std::collections::VecDeque;
 use std::collections::hash_map::Entry;
 use std::rc::Rc;
 use std::sync::Arc;
+use std::time::Instant;
 
 use crossbeam_channel::Sender;
 use dpi::PhysicalSize;
@@ -63,7 +64,9 @@ use crate::paint::{RepaintReason, WebRenderDebugOption};
 use crate::refresh_driver::{AnimationRefreshDriverObserver, BaseRefreshDriver};
 use crate::render_notifier::RenderNotifier;
 use crate::screenshot::ScreenshotTaker;
-use crate::web_content_animation::WebContentAnimator;
+use crate::web_content_animation::{
+    CompositorAnimationRefreshDriverObserver, WebContentAnimator,
+};
 #[cfg(feature = "webgl")]
 use crate::webrender_external_images::WebGLExternalImages;
 use crate::webview_renderer::{PinchZoomResult, ScrollResult, UnknownWebView, WebViewRenderer};
@@ -102,6 +105,9 @@ pub(crate) struct Painter {
 
     /// A [`RefreshDriverObserver`] for WebView content animations.
     animation_refresh_driver_observer: Rc<AnimationRefreshDriverObserver>,
+
+    /// A [`RefreshDriverObserver`] for off-main-thread compositor animations.
+    compositor_refresh_driver_observer: Rc<CompositorAnimationRefreshDriverObserver>,
 
     /// The WebRender [`RenderApi`] interface used to communicate with WebRender.
     pub(crate) webrender_api: RenderApi,
@@ -200,6 +206,8 @@ impl Painter {
         let animation_refresh_driver_observer = Rc::new(AnimationRefreshDriverObserver::new(
             embedder_to_constellation_sender.clone(),
         ));
+        let compositor_refresh_driver_observer =
+            Rc::new(CompositorAnimationRefreshDriverObserver);
 
         rendering_context.prepare_for_rendering();
         let clear_color = servo_config::pref!(shell_background_color_rgba);
@@ -292,6 +300,7 @@ impl Painter {
             screenshot_taker: Default::default(),
             refresh_driver,
             animation_refresh_driver_observer,
+            compositor_refresh_driver_observer,
             webrender_renderer: Some(webrender_renderer),
             webrender_api,
             webrender_document,
@@ -319,7 +328,7 @@ impl Painter {
 
     pub(crate) fn perform_updates(&mut self) {
         let mut need_zoom = false;
-        let scroll_offset_updates: Vec<_> = self
+        let mut scroll_offset_updates: Vec<_> = self
             .webview_renderers
             .values_mut()
             .filter_map(|webview_renderer| {
@@ -330,12 +339,80 @@ impl Painter {
             })
             .collect();
 
+        let smooth_scroll_ready = !self.refresh_driver.wait_to_paint() && !self.has_pending_frames();
+        let now = Instant::now();
+        let mut need_smooth_scroll_repaint = false;
+        if smooth_scroll_ready {
+            for webview_renderer in self.webview_renderers.values_mut() {
+                if webview_renderer.take_smooth_scroll_frame_advance_pending() {
+                    let updates = webview_renderer.advance_programmatic_smooth_scrolls(now);
+                    let moved = !updates.is_empty();
+                    scroll_offset_updates.extend(updates);
+                    if !moved && webview_renderer.has_active_programmatic_smooth_scrolls() {
+                        need_smooth_scroll_repaint = true;
+                    }
+                } else if webview_renderer.has_active_programmatic_smooth_scrolls() {
+                    need_smooth_scroll_repaint = true;
+                }
+            }
+        }
+        if need_smooth_scroll_repaint {
+            self.set_needs_repaint(RepaintReason::ChangedAnimationState);
+        }
+
+        let compositor_updated = if !self.refresh_driver.wait_to_paint() &&
+            !self.has_pending_frames() &&
+            !self.needs_repaint() &&
+            self.web_content_animator
+                .take_compositor_frame_advance_pending()
+        {
+            let (changed, any_active) = self
+                .web_content_animator
+                .update_compositor(&self.webview_renderers, now);
+            if !changed && any_active {
+                self.ensure_compositor_refresh_driver_observer();
+                self.set_needs_repaint(RepaintReason::ChangedAnimationState);
+            }
+            changed
+        } else {
+            false
+        };
+
         let dynamic_properties_updated =
-            self.web_content_animator.update(&self.webview_renderers) || need_zoom;
+            self.web_content_animator.update(&self.webview_renderers) ||
+                compositor_updated ||
+                need_zoom;
         self.maybe_send_scroll_and_dynamic_property_updates_transaction(
             dynamic_properties_updated,
             scroll_offset_updates,
         );
+    }
+
+    fn ensure_compositor_refresh_driver_observer(&self) {
+        if self
+            .web_content_animator
+            .has_active_compositor_animations(&self.webview_renderers) &&
+            !self.web_content_animator.is_compositor_observer_active()
+        {
+            self.web_content_animator
+                .set_compositor_observer_active(true);
+            self.web_content_animator
+                .set_compositor_frame_advance_pending(true);
+            self.refresh_driver
+                .add_observer(self.compositor_refresh_driver_observer.clone());
+            self.set_needs_repaint(RepaintReason::ChangedAnimationState);
+        }
+    }
+
+    pub(crate) fn update_compositor_animations_on_frame_start(&mut self) -> bool {
+        let any_active = self
+            .web_content_animator
+            .has_active_compositor_animations(&self.webview_renderers);
+        self.web_content_animator
+            .set_compositor_observer_active(any_active);
+        self.web_content_animator
+            .set_compositor_frame_advance_pending(any_active);
+        any_active
     }
 
     #[track_caller]
@@ -386,6 +463,13 @@ impl Painter {
         }
 
         !self.refresh_driver.wait_to_paint()
+    }
+
+    /// Returns true if any programmatic smooth scroll is currently active.
+    pub(crate) fn has_active_programmatic_smooth_scrolls(&self) -> bool {
+        self.webview_renderers
+            .values()
+            .any(WebViewRenderer::has_active_programmatic_smooth_scrolls)
     }
 
     /// Returns true if any animation callbacks (ie `requestAnimationFrame`) are waiting for a response.
@@ -650,7 +734,10 @@ impl Painter {
     fn add_dynamic_properties_to_transaction(&self, transaction: &mut Transaction) {
         transaction.reset_dynamic_properties();
         let colors = self.web_content_animator.values(&self.webview_renderers);
-        let transforms: Vec<_> = self
+        let (floats, compositor_transforms) = self
+            .web_content_animator
+            .compositor_values(&self.webview_renderers);
+        let mut transforms: Vec<_> = self
             .webview_renderers
             .values()
             .filter_map(|webview_renderer| {
@@ -663,9 +750,10 @@ impl Painter {
                 })
             })
             .collect();
+        transforms.extend(compositor_transforms);
         transaction.append_dynamic_properties(DynamicProperties {
             transforms,
-            floats: Vec::new(),
+            floats,
             colors,
         });
     }
@@ -899,16 +987,16 @@ impl Painter {
         let Some(webview_renderer) = self.webview_renderers.get_mut(&webview_id) else {
             return;
         };
-        if !webview_renderer.set_throttled(pipeline_id, throttled) {
-            return;
-        }
-
-        if self
-            .animation_refresh_driver_observer
-            .notify_animation_state_changed(webview_renderer)
+        let state_changed = webview_renderer.set_throttled(pipeline_id, throttled);
+        if state_changed &&
+            self.animation_refresh_driver_observer
+                .notify_animation_state_changed(webview_renderer)
         {
             self.refresh_driver
                 .add_observer(self.animation_refresh_driver_observer.clone());
+        }
+        if !throttled {
+            self.ensure_compositor_refresh_driver_observer();
         }
     }
 
@@ -976,21 +1064,38 @@ impl Painter {
         };
 
         let pipeline_id = pipeline_id.into();
-        let Some(pipeline_details) = webview_renderer.pipelines.get_mut(&pipeline_id) else {
-            return;
+        let cancelled_stepped =
+            webview_renderer.cancel_programmatic_smooth_scroll(pipeline_id, external_scroll_id) |
+                webview_renderer
+                    .take_cancelled_stepped_smooth_scroll(pipeline_id, external_scroll_id);
+        let (new_offset, node_exists) = {
+            let Some(pipeline_details) = webview_renderer.pipelines.get_mut(&pipeline_id) else {
+                return;
+            };
+            let new_offset = pipeline_details
+                .scroll_tree
+                .set_scroll_offset_for_node_with_external_scroll_id(
+                    external_scroll_id,
+                    offset,
+                    ScrollType::Script,
+                );
+            let node_exists = new_offset.is_some() ||
+                pipeline_details
+                    .scroll_tree
+                    .scroll_offset(external_scroll_id)
+                    .is_some();
+            (new_offset, node_exists)
         };
-
-        let Some(offset) = pipeline_details
-            .scroll_tree
-            .set_scroll_offset_for_node_with_external_scroll_id(
-                external_scroll_id,
-                offset,
-                ScrollType::Script,
-            )
-        else {
-            // The renderer should be fully up-to-date with script at this point and script
-            // should never try to scroll to an invalid location.
-            warn!("Could not scroll node with id: {external_scroll_id:?}");
+        if cancelled_stepped {
+            webview_renderer
+                .send_scroll_positions_to_layout_for_pipeline(pipeline_id, external_scroll_id);
+        }
+        let Some(offset) = new_offset else {
+            if !cancelled_stepped && !node_exists {
+                // The renderer should be fully up-to-date with script at this point and script
+                // should never try to scroll to an invalid location.
+                warn!("Could not scroll node with id: {external_scroll_id:?}");
+            }
             return;
         };
 
@@ -1005,6 +1110,41 @@ impl Painter {
 
         self.generate_frame(&mut transaction, RenderReasons::APZ);
         self.send_transaction(transaction);
+    }
+
+    pub(crate) fn start_smooth_scroll(
+        &mut self,
+        webview_id: WebViewId,
+        pipeline_id: WebRenderPipelineId,
+        target_offset: LayoutVector2D,
+        external_scroll_id: ExternalScrollId,
+    ) {
+        let Some(webview_renderer) = self.webview_renderers.get_mut(&webview_id) else {
+            return;
+        };
+        if webview_renderer.start_programmatic_smooth_scroll(
+            pipeline_id.into(),
+            external_scroll_id,
+            target_offset,
+        ) {
+            self.set_needs_repaint(RepaintReason::ChangedAnimationState);
+        }
+    }
+
+    pub(crate) fn cancel_smooth_scroll(
+        &mut self,
+        webview_id: WebViewId,
+        pipeline_id: WebRenderPipelineId,
+        external_scroll_id: ExternalScrollId,
+    ) {
+        let Some(webview_renderer) = self.webview_renderers.get_mut(&webview_id) else {
+            return;
+        };
+        let pipeline_id = pipeline_id.into();
+        if webview_renderer.cancel_programmatic_smooth_scroll(pipeline_id, external_scroll_id) {
+            webview_renderer
+                .record_cancelled_stepped_smooth_scroll(pipeline_id, external_scroll_id);
+        }
     }
 
     pub(crate) fn scroll_viewport_by_delta(
@@ -1079,9 +1219,22 @@ impl Painter {
 
         let old_scale = webview_renderer.device_pixels_per_page_pixel();
         let pipeline_id = display_list_info.pipeline_id;
+        let active_smooth_scroll_ids =
+            webview_renderer.programmatic_smooth_scroll_ids(pipeline_id.into());
         let details = webview_renderer.ensure_pipeline_details(pipeline_id.into());
+        let active_smooth_scroll_offsets: Vec<_> = active_smooth_scroll_ids
+            .into_iter()
+            .filter_map(|id| details.scroll_tree.scroll_offset(id).map(|offset| (id, offset)))
+            .collect();
 
         details.install_new_scroll_tree(display_list_info.scroll_tree);
+        for (id, offset) in active_smooth_scroll_offsets {
+            details.scroll_tree.set_scroll_offset_for_node_with_external_scroll_id(
+                id,
+                offset,
+                ScrollType::Script,
+            );
+        }
         details.viewport_scale = Some(display_list_info.viewport_details.hidpi_scale_factor);
 
         let epoch = display_list_info.epoch.into();
@@ -1121,6 +1274,8 @@ impl Painter {
 
         details.animations.handle_new_display_list(
             display_list_info.caret_property_binding,
+            display_list_info.compositor_opacity_animations,
+            display_list_info.compositor_transform_animations,
             &self.web_content_animator,
         );
 
@@ -1133,7 +1288,9 @@ impl Painter {
         transaction.set_display_list(epoch, (pipeline_id, built_display_list));
 
         self.update_transaction_with_all_scroll_offsets(&mut transaction);
+        self.add_dynamic_properties_to_transaction(&mut transaction);
         self.send_transaction(transaction);
+        self.ensure_compositor_refresh_driver_observer();
     }
 
     pub(crate) fn generate_frame_for_script(&mut self) {
@@ -1387,6 +1544,9 @@ impl Painter {
             return Ok(());
         }
         self.send_root_pipeline_display_list();
+        if !hidden {
+            self.ensure_compositor_refresh_driver_observer();
+        }
         Ok(())
     }
 
@@ -1583,7 +1743,10 @@ impl Painter {
             self.refresh_cursor()
         }
 
-        if repaint_needed || self.animation_callbacks_running() {
+        if repaint_needed ||
+            self.animation_callbacks_running() ||
+            self.has_active_programmatic_smooth_scrolls()
+        {
             self.set_needs_repaint(RepaintReason::NewWebRenderFrame);
         }
 

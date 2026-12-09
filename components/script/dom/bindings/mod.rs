@@ -138,7 +138,8 @@ pub(crate) mod buffer_source {
     pub(crate) use script_bindings::buffer_source::{
         Constructor, HeapBufferSource, byte_size, create_array_buffer_with_size,
         create_buffer_source, create_buffer_source_with_constructor,
-        create_heap_buffer_source_with_length, get_buffer_source_copy, get_buffer_source_slice,
+        create_heap_buffer_source_with_length, encode_into_allow_shared_uint8_array,
+        get_buffer_source_copy, get_buffer_source_slice, read_allow_shared_buffer_source,
     };
 }
 pub(crate) mod cell;

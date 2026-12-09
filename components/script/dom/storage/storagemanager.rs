@@ -7,13 +7,16 @@ use js::context::JSContext;
 use js::realm::CurrentRealm;
 use script_bindings::reflector::{Reflector, reflect_dom_object};
 use servo_base::generic_channel::GenericCallback;
+use servo_url::ImmutableOrigin;
+use storage_traits::StorageThreads;
+use storage_traits::client_storage::ClientStorageEstimate;
 
 use crate::dom::RootedPromise;
 use crate::dom::bindings::codegen::Bindings::PermissionStatusBinding::{
     PermissionName, PermissionState,
 };
 use crate::dom::bindings::codegen::Bindings::StorageManagerBinding::{
-    StorageEstimate, StorageManagerMethods,
+    StorageEstimate, StorageManagerMethods, StorageUsageDetails,
 };
 use crate::dom::bindings::error::Error;
 use crate::dom::bindings::refcounted::TrustedPromise;
@@ -84,30 +87,50 @@ impl StorageManagerBooleanResponseHandler {
 struct StorageManagerEstimateResponseHandler {
     trusted_promise: Option<TrustedPromise>,
     task_source: SendableTaskSource,
+    storage_threads: StorageThreads,
+    origin: ImmutableOrigin,
 }
 
 impl StorageManagerEstimateResponseHandler {
-    fn new(trusted_promise: TrustedPromise, task_source: SendableTaskSource) -> Self {
+    fn new(
+        trusted_promise: TrustedPromise,
+        task_source: SendableTaskSource,
+        storage_threads: StorageThreads,
+        origin: ImmutableOrigin,
+    ) -> Self {
         Self {
             trusted_promise: Some(trusted_promise),
             task_source,
+            storage_threads,
+            origin,
         }
     }
 
-    fn handle(&mut self, result: Result<(u64, u64), String>) {
+    fn handle(&mut self, result: Result<ClientStorageEstimate, String>) {
         let Some(trusted_promise) = self.trusted_promise.take() else {
             error!("StorageManager callback called twice.");
             return;
         };
+        let storage_threads = self.storage_threads.clone();
+        let origin = self.origin.clone();
 
         self.task_source
             .queue(task!(storage_manager_estimate_response: move |cx| {
                 let promise = trusted_promise.root(cx);
                 match result {
-                    Ok((usage, quota)) => {
+                    Ok(client_estimate) => {
+                        let caches_usage = storage_threads.cache_storage_usage(origin);
+                        let mut usage_details = StorageUsageDetails::empty();
+                        if client_estimate.indexed_db > 0 {
+                            usage_details.indexedDB = Some(client_estimate.indexed_db);
+                        }
+                        if caches_usage > 0 {
+                            usage_details.caches = Some(caches_usage);
+                        }
                         let mut estimate = StorageEstimate::empty();
-                        estimate.usage = Some(usage);
-                        estimate.quota = Some(quota);
+                        estimate.usage = Some(client_estimate.usage.saturating_add(caches_usage));
+                        estimate.quota = Some(client_estimate.quota);
+                        estimate.usageDetails = Some(usage_details);
                         promise.resolve_native(cx, &estimate);
                     },
                     Err(message) => {
@@ -246,9 +269,12 @@ impl StorageManagerMethods<crate::DomTypeHolder> for StorageManager {
         // Step 5.4. If there was an internal error while obtaining usage and quota, then queue a storage
         // task with global to reject promise with a TypeError.
         // Step 5.5. Otherwise, queue a storage task with global to resolve promise with dictionary.
+        let origin = global.origin().immutable().clone();
         let mut handler = StorageManagerEstimateResponseHandler::new(
             TrustedPromise::from(&promise),
             global.task_manager().storage_task_source().to_sendable(),
+            global.storage_threads().clone(),
+            origin.clone(),
         );
         let callback = GenericCallback::new(move |message| {
             handler.handle(message.unwrap_or_else(|error| Err(error.to_string())));
@@ -257,7 +283,7 @@ impl StorageManagerMethods<crate::DomTypeHolder> for StorageManager {
 
         if global
             .storage_threads()
-            .estimate(global.origin().immutable().clone(), callback.clone())
+            .estimate_details(origin, callback.clone())
             .is_err() &&
             let Err(error) = callback.send(Err("Failed to queue storage task".to_owned()))
         {

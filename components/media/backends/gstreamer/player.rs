@@ -141,7 +141,7 @@ impl AsRef<[f32]> for GStreamerAudioChunk {
     }
 }
 
-#[derive(PartialEq)]
+#[derive(Clone, PartialEq)]
 enum PlayerSource {
     Seekable(ServoSrc),
     Stream(ServoMediaStreamSrc),
@@ -181,6 +181,26 @@ impl PlayerInner {
             .ok_or_else(|| PlayerError::Backend("Player is stopped".into()))
     }
 
+    pub fn paused(&self) -> bool {
+        self.paused.get()
+    }
+
+    pub fn can_resume(&self) -> bool {
+        self.can_resume.get()
+    }
+
+    pub fn muted(&self) -> bool {
+        self.muted.get()
+    }
+
+    pub fn playback_rate(&self) -> f64 {
+        self.playback_rate.get()
+    }
+
+    pub fn volume(&self) -> f64 {
+        self.volume.get()
+    }
+
     pub fn set_input_size(&mut self, size: u64) -> Result<(), PlayerError> {
         // Set input_size to proxy its value, since it
         // could be set by the user before calling .setup().
@@ -201,153 +221,6 @@ impl PlayerInner {
             source.set_seekable(seekable);
         }
         Ok(())
-    }
-
-    pub fn set_mute(&mut self, muted: bool) -> Result<(), PlayerError> {
-        self.muted.set(muted);
-        self.gst_player()?.set_mute(muted);
-        Ok(())
-    }
-
-    pub fn muted(&self) -> bool {
-        self.muted.get()
-    }
-
-    pub fn set_playback_rate(&mut self, playback_rate: f64) -> Result<(), PlayerError> {
-        if !matches!(
-            self.stream_type,
-            StreamType::Seekable | StreamType::MediaSource
-        ) {
-            return Err(PlayerError::NonSeekableStream);
-        }
-
-        if self.playback_rate.get() == playback_rate {
-            return Ok(());
-        }
-
-        self.playback_rate.set(playback_rate);
-
-        // The new playback rate will not be passed to the pipeline if the
-        // current GstPlay state is less than GST_STATE_PAUSED, which will be
-        // set immediately before the initial gstreamer_play_MESSAGE_MEDIA_INFO_UPDATED
-        // message is posted to bus.
-        if self.last_metadata.is_some() {
-            self.gst_player()?.set_rate(playback_rate);
-        }
-        Ok(())
-    }
-
-    pub fn playback_rate(&self) -> f64 {
-        self.playback_rate.get()
-    }
-
-    pub fn play(&mut self) -> Result<(), PlayerError> {
-        if !self.paused.get() {
-            if !self.seeking && self.play_state != gstreamer_play::PlayState::Playing {
-                self.gst_player()?.play();
-            }
-            return Ok(());
-        }
-
-        self.paused.set(false);
-        self.can_resume.set(false);
-        self.gst_player()?.play();
-        Ok(())
-    }
-
-    pub fn pause(&mut self) -> Result<(), PlayerError> {
-        if self.paused.get() {
-            return Ok(());
-        }
-
-        self.paused.set(true);
-        self.can_resume.set(true);
-        self.gst_player()?.pause();
-        Ok(())
-    }
-
-    pub fn paused(&self) -> bool {
-        self.paused.get()
-    }
-
-    pub fn can_resume(&self) -> bool {
-        self.can_resume.get()
-    }
-
-    pub fn end_of_stream(&mut self) -> Result<(), PlayerError> {
-        match self.source {
-            Some(ref mut source) => match source {
-                PlayerSource::Seekable(source) => source
-                    .push_end_of_stream()
-                    .map(|_| ())
-                    .map_err(|_| PlayerError::EOSFailed),
-                PlayerSource::MediaSource(source) => source.end_of_stream(None),
-                PlayerSource::Stream(_) => Ok(()),
-            },
-            _ => Ok(()),
-        }
-    }
-
-    pub fn seek(&mut self, time: f64) -> Result<(), PlayerError> {
-        if !matches!(
-            self.stream_type,
-            StreamType::Seekable | StreamType::MediaSource
-        ) {
-            return Err(PlayerError::NonSeekableStream);
-        }
-        if !time.is_finite() || time < 0.0 {
-            return Err(PlayerError::SeekOutOfRange);
-        }
-
-        if let Some(PlayerSource::MediaSource(ref source)) = self.source {
-            if !source.is_seek_in_range(time) {
-                if let Some(ref player) = self.player {
-                    gstreamer::warning!(self.cat, obj = player, "Trying to seek out of range");
-                }
-                return Err(PlayerError::SeekOutOfRange);
-            }
-            if !source.pads_finalized() {
-                source.notify_seek(time);
-                return Ok(());
-            }
-        } else if let Some(ref metadata) = self.last_metadata &&
-            let Some(ref duration) = metadata.duration &&
-            duration < &time::Duration::from_secs_f64(time)
-        {
-            if let Some(ref player) = self.player {
-                gstreamer::warning!(self.cat, obj = player, "Trying to seek out of range");
-            }
-            return Err(PlayerError::SeekOutOfRange);
-        }
-
-        let seek_ct = gstreamer::ClockTime::try_from_seconds_f64(time)
-            .map_err(|_| PlayerError::SeekOutOfRange)?;
-        self.seeking = true;
-        self.gst_player()?.seek(seek_ct);
-        Ok(())
-    }
-
-    pub fn set_volume(&mut self, volume: f64) -> Result<(), PlayerError> {
-        self.volume.set(volume);
-        self.gst_player()?.set_volume(volume);
-        Ok(())
-    }
-
-    pub fn volume(&self) -> f64 {
-        self.volume.get()
-    }
-
-    pub fn push_data(&mut self, data: Vec<u8>) -> Result<(), PlayerError> {
-        if let Some(PlayerSource::Seekable(ref mut source)) = self.source {
-            if self.enough_data.load(Ordering::Relaxed) {
-                return Err(PlayerError::EnoughData);
-            }
-            return source
-                .push_buffer(data)
-                .map(|_| ())
-                .map_err(|_| PlayerError::BufferPushFailed);
-        }
-        Err(PlayerError::BufferPushFailed)
     }
 
     pub fn set_src(&mut self, source: PlayerSource) {
@@ -504,64 +377,6 @@ impl PlayerInner {
             )),
         }
     }
-
-    fn mse_add_source_buffer(&mut self, id: u32, mime_type: &str) -> Result<(), PlayerError> {
-        self.mse_source()?.add_source_buffer(id, mime_type)
-    }
-
-    fn mse_remove_source_buffer(&mut self, id: u32) -> Result<(), PlayerError> {
-        self.mse_source()?.remove_source_buffer(id)
-    }
-
-    fn mse_push_data(&mut self, source_buffer_id: u32, data: Vec<u8>) -> Result<(), PlayerError> {
-        self.mse_source()?.push_data(source_buffer_id, data)
-    }
-
-    fn mse_flush_track(&mut self, source_buffer_id: u32) -> Result<(), PlayerError> {
-        self.mse_source()?.flush_track(source_buffer_id)
-    }
-
-    fn mse_end_of_stream(&mut self, error: Option<MseEndOfStreamError>) -> Result<(), PlayerError> {
-        self.mse_source()?.end_of_stream(error)
-    }
-
-    fn mse_set_duration(&mut self, duration: Option<f64>) -> Result<(), PlayerError> {
-        self.mse_source()?.set_duration(duration)
-    }
-
-    fn mse_set_live_seekable_range(&mut self, start: f64, end: f64) -> Result<(), PlayerError> {
-        self.mse_source()?.set_live_seekable_range(start, end)
-    }
-
-    fn mse_commit_tracks(&mut self, tracks: &[MseTrackDescriptor]) -> Result<(), PlayerError> {
-        self.mse_source()?.commit_tracks(tracks)
-    }
-
-    fn set_clearkey_store(&mut self, store: Option<ClearKeyStore>) -> Result<(), PlayerError> {
-        match self.source {
-            Some(PlayerSource::MediaSource(ref source)) => source.set_clearkey_store(store)?,
-            Some(PlayerSource::Seekable(ref source)) => {
-                source
-                    .set_clearkey_store(store)
-                    .map_err(|_| PlayerError::BufferPushFailed)?;
-            },
-            _ => {},
-        }
-        Ok(())
-    }
-
-    fn notify_keys_updated(&mut self) -> Result<(), PlayerError> {
-        match self.source {
-            Some(PlayerSource::MediaSource(ref source)) => source.notify_keys_updated()?,
-            Some(PlayerSource::Seekable(ref source)) => {
-                source
-                    .notify_keys_updated()
-                    .map_err(|_| PlayerError::BufferPushFailed)?;
-            },
-            _ => {},
-        }
-        Ok(())
-    }
 }
 
 macro_rules! notify(
@@ -624,6 +439,13 @@ pub struct GStreamerPlayer {
 }
 
 impl GStreamerPlayer {
+    fn clone_mse_source(&self) -> Result<ServoMediaSourceSrc, PlayerError> {
+        self.setup()?;
+        let inner = self.inner.borrow();
+        let guard = inner.as_ref().unwrap().lock().unwrap();
+        guard.mse_source().cloned()
+    }
+
     #[allow(clippy::too_many_arguments)]
     pub fn new(
         id: usize,
@@ -1375,8 +1197,49 @@ macro_rules! inner_player_proxy {
 }
 
 impl Player for GStreamerPlayer {
-    inner_player_proxy!(play, ());
-    inner_player_proxy!(pause, ());
+    fn play(&self) -> Result<(), PlayerError> {
+        self.setup()?;
+        let player_to_play = {
+            let inner = self.inner.borrow();
+            let inner = inner.as_ref().unwrap().lock().unwrap();
+            let gst_player = inner.gst_player()?.clone();
+            if !inner.paused.get() {
+                if !inner.seeking && inner.play_state != gstreamer_play::PlayState::Playing {
+                    Some(gst_player)
+                } else {
+                    None
+                }
+            } else {
+                inner.paused.set(false);
+                inner.can_resume.set(false);
+                Some(gst_player)
+            }
+        };
+        if let Some(gst_player) = player_to_play {
+            gst_player.play();
+        }
+        Ok(())
+    }
+
+    fn pause(&self) -> Result<(), PlayerError> {
+        self.setup()?;
+        let player_to_pause = {
+            let inner = self.inner.borrow();
+            let inner = inner.as_ref().unwrap().lock().unwrap();
+            if inner.paused.get() {
+                None
+            } else {
+                inner.paused.set(true);
+                inner.can_resume.set(true);
+                Some(inner.gst_player()?.clone())
+            }
+        };
+        if let Some(gst_player) = player_to_pause {
+            gst_player.pause();
+        }
+        Ok(())
+    }
+
     inner_player_proxy_getter!(paused, bool, DEFAULT_PAUSED);
     inner_player_proxy_getter!(can_resume, bool, DEFAULT_CAN_RESUME);
 
@@ -1474,16 +1337,167 @@ impl Player for GStreamerPlayer {
 
         Ok(())
     }
-    inner_player_proxy!(end_of_stream, ());
+
+    fn end_of_stream(&self) -> Result<(), PlayerError> {
+        self.setup()?;
+        let source = {
+            let inner = self.inner.borrow();
+            let inner = inner.as_ref().unwrap().lock().unwrap();
+            inner.source.clone()
+        };
+        match source {
+            Some(PlayerSource::Seekable(source)) => source
+                .push_end_of_stream()
+                .map(|_| ())
+                .map_err(|_| PlayerError::EOSFailed),
+            Some(PlayerSource::MediaSource(source)) => source.end_of_stream(None),
+            Some(PlayerSource::Stream(_)) | None => Ok(()),
+        }
+    }
+
     inner_player_proxy!(set_input_size, size, u64);
     inner_player_proxy!(set_seekable, seekable, bool);
-    inner_player_proxy!(set_mute, muted, bool);
+
+    fn set_mute(&self, muted: bool) -> Result<(), PlayerError> {
+        self.setup()?;
+        let gst_player = {
+            let inner = self.inner.borrow();
+            let inner = inner.as_ref().unwrap().lock().unwrap();
+            inner.muted.set(muted);
+            inner.gst_player()?.clone()
+        };
+        gst_player.set_mute(muted);
+        Ok(())
+    }
+
     inner_player_proxy_getter!(muted, bool, DEFAULT_MUTED);
-    inner_player_proxy!(set_playback_rate, playback_rate, f64);
+
+    fn set_playback_rate(&self, playback_rate: f64) -> Result<(), PlayerError> {
+        self.setup()?;
+        let player_to_rate = {
+            let inner = self.inner.borrow();
+            let inner = inner.as_ref().unwrap().lock().unwrap();
+            if !matches!(
+                inner.stream_type,
+                StreamType::Seekable | StreamType::MediaSource
+            ) {
+                return Err(PlayerError::NonSeekableStream);
+            }
+            if inner.playback_rate.get() == playback_rate {
+                None
+            } else {
+                inner.playback_rate.set(playback_rate);
+                if inner.last_metadata.is_some() {
+                    Some(inner.gst_player()?.clone())
+                } else {
+                    None
+                }
+            }
+        };
+        if let Some(gst_player) = player_to_rate {
+            gst_player.set_rate(playback_rate);
+        }
+        Ok(())
+    }
+
     inner_player_proxy_getter!(playback_rate, f64, DEFAULT_PLAYBACK_RATE);
-    inner_player_proxy!(push_data, data, Vec<u8>);
-    inner_player_proxy!(seek, time, f64);
-    inner_player_proxy!(set_volume, volume, f64);
+
+    fn push_data(&self, data: Vec<u8>) -> Result<(), PlayerError> {
+        self.setup()?;
+        let seekable_source = {
+            let inner = self.inner.borrow();
+            let inner = inner.as_ref().unwrap().lock().unwrap();
+            match inner.source {
+                Some(PlayerSource::Seekable(ref source)) => {
+                    if inner.enough_data.load(Ordering::Relaxed) {
+                        return Err(PlayerError::EnoughData);
+                    }
+                    source.clone()
+                },
+                _ => return Err(PlayerError::BufferPushFailed),
+            }
+        };
+        seekable_source
+            .push_buffer(data)
+            .map(|_| ())
+            .map_err(|_| PlayerError::BufferPushFailed)
+    }
+
+    fn seek(&self, time: f64) -> Result<(), PlayerError> {
+        self.setup()?;
+        enum SeekTarget {
+            MediaSource(ServoMediaSourceSrc, gstreamer_play::Play),
+            Seekable(gstreamer_play::Play),
+        }
+        let target = {
+            let inner = self.inner.borrow();
+            let mut inner = inner.as_ref().unwrap().lock().unwrap();
+            if !matches!(
+                inner.stream_type,
+                StreamType::Seekable | StreamType::MediaSource
+            ) {
+                return Err(PlayerError::NonSeekableStream);
+            }
+            if !time.is_finite() || time < 0.0 {
+                return Err(PlayerError::SeekOutOfRange);
+            }
+            if let Some(PlayerSource::MediaSource(ref source)) = inner.source {
+                SeekTarget::MediaSource(source.clone(), inner.gst_player()?.clone())
+            } else {
+                if let Some(ref metadata) = inner.last_metadata &&
+                    let Some(ref duration) = metadata.duration &&
+                    duration < &time::Duration::from_secs_f64(time)
+                {
+                    if let Some(ref player) = inner.player {
+                        gstreamer::warning!(inner.cat, obj = player, "Trying to seek out of range");
+                    }
+                    return Err(PlayerError::SeekOutOfRange);
+                }
+                inner.seeking = true;
+                SeekTarget::Seekable(inner.gst_player()?.clone())
+            }
+        };
+
+        let seek_ct = gstreamer::ClockTime::try_from_seconds_f64(time)
+            .map_err(|_| PlayerError::SeekOutOfRange)?;
+        match target {
+            SeekTarget::MediaSource(source, gst_player) => {
+                if !source.is_seek_in_range(time) {
+                    if let Some(ref inner) = *self.inner.borrow() {
+                        let cat = inner.lock().unwrap().cat;
+                        gstreamer::warning!(cat, obj = &gst_player, "Trying to seek out of range");
+                    }
+                    return Err(PlayerError::SeekOutOfRange);
+                }
+                if !source.pads_finalized() {
+                    source.notify_seek(time);
+                    return Ok(());
+                }
+                if let Some(ref inner) = *self.inner.borrow() {
+                    inner.lock().unwrap().seeking = true;
+                }
+                gst_player.seek(seek_ct);
+                Ok(())
+            },
+            SeekTarget::Seekable(gst_player) => {
+                gst_player.seek(seek_ct);
+                Ok(())
+            },
+        }
+    }
+
+    fn set_volume(&self, volume: f64) -> Result<(), PlayerError> {
+        self.setup()?;
+        let gst_player = {
+            let inner = self.inner.borrow();
+            let inner = inner.as_ref().unwrap().lock().unwrap();
+            inner.volume.set(volume);
+            inner.gst_player()?.clone()
+        };
+        gst_player.set_volume(volume);
+        Ok(())
+    }
+
     inner_player_proxy_getter!(volume, f64, DEFAULT_VOLUME);
     inner_player_proxy_getter!(buffered, Vec<Range<f64>>, DEFAULT_TIME_RANGES);
     inner_player_proxy_getter!(seekable, Vec<Range<f64>>, DEFAULT_TIME_RANGES);
@@ -1507,39 +1521,71 @@ impl Player for GStreamerPlayer {
     }
 
     fn mse_add_source_buffer(&self, id: u32, mime_type: &str) -> Result<(), PlayerError> {
-        self.setup()?;
-        let inner = self.inner.borrow();
-        let mut inner = inner.as_ref().unwrap().lock().unwrap();
-        inner.mse_add_source_buffer(id, mime_type)
+        self.clone_mse_source()?.add_source_buffer(id, mime_type)
     }
 
-    inner_player_proxy!(mse_remove_source_buffer, id, u32);
-    inner_player_proxy!(mse_push_data, source_buffer_id, u32, data, Vec<u8>);
-    inner_player_proxy!(mse_flush_track, source_buffer_id, u32);
-    inner_player_proxy!(mse_end_of_stream, error, Option<MseEndOfStreamError>);
-    inner_player_proxy!(mse_set_duration, duration, Option<f64>);
-    inner_player_proxy!(mse_set_live_seekable_range, start, f64, end, f64);
+    fn mse_remove_source_buffer(&self, id: u32) -> Result<(), PlayerError> {
+        self.clone_mse_source()?.remove_source_buffer(id)
+    }
+
+    fn mse_push_data(&self, source_buffer_id: u32, data: Vec<u8>) -> Result<(), PlayerError> {
+        self.clone_mse_source()?.push_data(source_buffer_id, data)
+    }
+
+    fn mse_flush_track(&self, source_buffer_id: u32) -> Result<(), PlayerError> {
+        self.clone_mse_source()?.flush_track(source_buffer_id)
+    }
+
+    fn mse_end_of_stream(&self, error: Option<MseEndOfStreamError>) -> Result<(), PlayerError> {
+        self.clone_mse_source()?.end_of_stream(error)
+    }
+
+    fn mse_set_duration(&self, duration: Option<f64>) -> Result<(), PlayerError> {
+        self.clone_mse_source()?.set_duration(duration)
+    }
+
+    fn mse_set_live_seekable_range(&self, start: f64, end: f64) -> Result<(), PlayerError> {
+        self.clone_mse_source()?
+            .set_live_seekable_range(start, end)
+    }
 
     fn mse_commit_tracks(&self, tracks: &[MseTrackDescriptor]) -> Result<(), PlayerError> {
-        self.setup()?;
-        let inner = self.inner.borrow();
-        let mut inner = inner.as_ref().unwrap().lock().unwrap();
-        inner.mse_commit_tracks(tracks)
+        self.clone_mse_source()?.commit_tracks(tracks)
     }
 
     fn set_clearkey_store(&self, store: Option<ClearKeyStore>) -> Result<(), PlayerError> {
         *self.clearkey_store.lock().unwrap() = store.clone();
-        if let Some(ref inner) = *self.inner.borrow() {
-            let mut inner = inner.lock().unwrap();
-            inner.set_clearkey_store(store)?;
+        let source = self
+            .inner
+            .borrow()
+            .as_ref()
+            .and_then(|inner| inner.lock().unwrap().source.clone());
+        match source {
+            Some(PlayerSource::MediaSource(source)) => source.set_clearkey_store(store)?,
+            Some(PlayerSource::Seekable(source)) => {
+                source
+                    .set_clearkey_store(store)
+                    .map_err(|_| PlayerError::BufferPushFailed)?;
+            },
+            _ => {},
         }
         Ok(())
     }
 
     fn notify_keys_updated(&self) -> Result<(), PlayerError> {
-        if let Some(ref inner) = *self.inner.borrow() {
-            let mut inner = inner.lock().unwrap();
-            inner.notify_keys_updated()?;
+        let source = self
+            .inner
+            .borrow()
+            .as_ref()
+            .and_then(|inner| inner.lock().unwrap().source.clone());
+        match source {
+            Some(PlayerSource::MediaSource(source)) => source.notify_keys_updated()?,
+            Some(PlayerSource::Seekable(source)) => {
+                source
+                    .notify_keys_updated()
+                    .map_err(|_| PlayerError::BufferPushFailed)?;
+            },
+            _ => {},
         }
         Ok(())
     }
@@ -2651,6 +2697,330 @@ mod tests {
         assert!(
             audio_samples.load(Ordering::Relaxed) > 0,
             "expected decoded Opus audio samples"
+        );
+
+        let teardown_start = Instant::now();
+        let _ = player.lock().unwrap().stop();
+        drop(player);
+        drop(backend);
+        assert!(teardown_start.elapsed() < Duration::from_secs(5));
+    }
+
+    #[test]
+    fn mse_webm_vp9_opus_unbuffered_forward_and_backward_seek() {
+        let backend = GStreamerBackend::init();
+
+        // Generate 10s of WebM VP9 (10fps, keyframe every 1s) and 10s of WebM Opus (20ms frames).
+        let v_bytes = generate_fmp4_bytes(
+            "videotestsrc num-buffers=100 ! video/x-raw,width=64,height=64,framerate=10/1 ! videoconvert ! vp9enc keyframe-max-dist=10 deadline=1 ! webmmux streamable=true max-cluster-duration=1000000000 ! appsink name=sink sync=false",
+        );
+        let a_bytes = generate_fmp4_bytes(
+            "audiotestsrc num-buffers=470 ! audio/x-raw,rate=48000,channels=2 ! audioconvert ! audioresample ! opusenc ! webmmux streamable=true max-cluster-duration=1000000000 ! appsink name=sink sync=false",
+        );
+
+        let mut v_full = MseTrackBuffer::new_video();
+        v_full
+            .append(&v_bytes)
+            .expect("failed to parse full WebM VP9 bytes");
+        let mut a_full = MseTrackBuffer::new_audio();
+        a_full
+            .append(&a_bytes)
+            .expect("failed to parse full WebM Opus bytes");
+
+        // Build incremental track buffers starting with only [0..~3s] buffered (7.0s unbuffered).
+        let mut v_buf = MseTrackBuffer::new_video();
+        v_buf
+            .append(&v_full.active_init_segment().unwrap().bytes)
+            .unwrap();
+        for seg in v_full
+            .media_segments()
+            .iter()
+            .filter(|s| s.end_pts <= 3.1)
+        {
+            v_buf.append(&seg.bytes).unwrap();
+        }
+        let mut a_buf = MseTrackBuffer::new_audio();
+        a_buf
+            .append(&a_full.active_init_segment().unwrap().bytes)
+            .unwrap();
+        for seg in a_full
+            .media_segments()
+            .iter()
+            .filter(|s| s.end_pts <= 3.1)
+        {
+            a_buf.append(&seg.bytes).unwrap();
+        }
+        assert!(v_buf.segments_for_seek_abr(7.0).is_empty());
+        assert!(a_buf.segments_for_seek_abr(7.0).is_empty());
+
+        let (tx, rx) = mpsc::channel::<PlayerEvent>();
+        let cb = GenericCallback::new(move |res| {
+            if let Ok(ev) = res {
+                let _ = tx.send(ev);
+            }
+        })
+        .unwrap();
+
+        let video_frames = Arc::new(AtomicUsize::new(0));
+        let audio_samples = Arc::new(AtomicUsize::new(0));
+        let player = backend.create_player(
+            &ClientContextId::build(1, 39),
+            StreamType::MediaSource,
+            cb,
+            Some(Arc::new(Mutex::new(CountingVideoRenderer {
+                frames: video_frames.clone(),
+            }))),
+            Some(Arc::new(Mutex::new(CountingAudioRenderer {
+                samples: audio_samples.clone(),
+            }))),
+            Box::new(HeadlessGlContext),
+        );
+
+        {
+            let guard = player.lock().unwrap();
+            guard
+                .mse_add_source_buffer(1, "audio/webm; codecs=\"opus\"")
+                .unwrap();
+            guard
+                .mse_add_source_buffer(2, "video/webm; codecs=\"vp9\"")
+                .unwrap();
+            guard.mse_set_duration(Some(10.0)).unwrap();
+
+            let mut descs = track_descriptors_for(1, "audio/webm", &a_buf);
+            descs.extend(track_descriptors_for(2, "video/webm", &v_buf));
+            guard.mse_commit_tracks(&descs).unwrap();
+
+            guard
+                .mse_push_data(1, (*a_buf.active_init_segment().unwrap().bytes).clone())
+                .unwrap();
+            for seg in a_buf.media_segments() {
+                guard.mse_push_data(1, (*seg.bytes).clone()).unwrap();
+            }
+
+            guard
+                .mse_push_data(2, (*v_buf.active_init_segment().unwrap().bytes).clone())
+                .unwrap();
+            for seg in v_buf.media_segments() {
+                guard.mse_push_data(2, (*seg.bytes).clone()).unwrap();
+            }
+            guard.play().unwrap();
+        }
+
+        let mut saw_playing = false;
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while !(saw_playing
+            && video_frames.load(Ordering::Relaxed) > 0
+            && audio_samples.load(Ordering::Relaxed) > 0)
+            && Instant::now() < deadline
+        {
+            match rx.recv_timeout(Duration::from_millis(100)) {
+                Ok(PlayerEvent::StateChanged(PlaybackState::Playing)) => saw_playing = true,
+                Ok(PlayerEvent::Error(err)) => {
+                    panic!("unexpected PlayerEvent::Error during WebM pre-seek playback: {err}");
+                },
+                Ok(_) => {},
+                Err(mpsc::RecvTimeoutError::Timeout) => {},
+                Err(err) => panic!("event channel closed: {err}"),
+            }
+        }
+        assert!(saw_playing, "timed out waiting for initial WebM Playing");
+
+        // Forward seek into UNBUFFERED position 7.0s.
+        {
+            let guard = player.lock().unwrap();
+            guard.seek(7.0).unwrap();
+        }
+
+        let mut fwd_target: Option<f64> = None;
+        let fwd_seek_deadline = Instant::now() + Duration::from_secs(5);
+        while fwd_target.is_none() && Instant::now() < fwd_seek_deadline {
+            match rx.recv_timeout(Duration::from_millis(50)) {
+                Ok(PlayerEvent::MseSeek(target)) => fwd_target = Some(target),
+                Ok(PlayerEvent::Error(err)) => {
+                    panic!("unexpected PlayerEvent::Error during unbuffered forward WebM seek: {err}");
+                },
+                Ok(_) => {},
+                Err(mpsc::RecvTimeoutError::Timeout) => {},
+                Err(err) => panic!("event channel closed: {err}"),
+            }
+        }
+        let target = fwd_target.expect("timed out waiting for PlayerEvent::MseSeek(7.0)");
+        assert!(
+            (target - 7.0).abs() < 0.25,
+            "unexpected forward MseSeek target {target}"
+        );
+
+        // Simulate delayed async network fetch before appending [6.0..10.0].
+        std::thread::sleep(Duration::from_millis(150));
+        for seg in v_full
+            .media_segments()
+            .iter()
+            .filter(|s| s.start_pts >= 5.5)
+        {
+            v_buf.append(&seg.bytes).unwrap();
+        }
+        for seg in a_full
+            .media_segments()
+            .iter()
+            .filter(|s| s.start_pts >= 5.5)
+        {
+            a_buf.append(&seg.bytes).unwrap();
+        }
+
+        let pre_fwd_frames = video_frames.load(Ordering::Relaxed);
+        let pre_fwd_audio = audio_samples.load(Ordering::Relaxed);
+        let fwd_push_start = Instant::now();
+        {
+            let guard = player.lock().unwrap();
+            guard.mse_flush_track(1).unwrap();
+            guard.mse_flush_track(2).unwrap();
+
+            let mut pushed_a_init = None;
+            for (init, seg) in a_buf.segments_for_seek_abr(target) {
+                if pushed_a_init != Some(init.id) {
+                    guard.mse_push_data(1, (*init.bytes).clone()).unwrap();
+                    pushed_a_init = Some(init.id);
+                }
+                guard.mse_push_data(1, (*seg.bytes).clone()).unwrap();
+            }
+
+            let mut pushed_v_init = None;
+            for (init, seg) in v_buf.segments_for_seek_abr(target) {
+                if pushed_v_init != Some(init.id) {
+                    guard.mse_push_data(2, (*init.bytes).clone()).unwrap();
+                    pushed_v_init = Some(init.id);
+                }
+                guard.mse_push_data(2, (*seg.bytes).clone()).unwrap();
+            }
+        }
+
+        let mut fwd_seek_done: Option<f64> = None;
+        let mut max_fwd_pos = 0.0_f64;
+        let fwd_complete_deadline = Instant::now() + Duration::from_secs(4);
+        while !(fwd_seek_done.is_some()
+            && max_fwd_pos >= 7.05
+            && video_frames.load(Ordering::Relaxed) > pre_fwd_frames
+            && audio_samples.load(Ordering::Relaxed) > pre_fwd_audio)
+            && Instant::now() < fwd_complete_deadline
+        {
+            match rx.recv_timeout(Duration::from_millis(50)) {
+                Ok(PlayerEvent::SeekDone(pos)) => {
+                    assert!(
+                        fwd_push_start.elapsed() < Duration::from_secs(3),
+                        "forward seek stalled {:?} waiting on clock",
+                        fwd_push_start.elapsed()
+                    );
+                    if (pos - 7.0).abs() <= 1.5 {
+                        fwd_seek_done = Some(pos);
+                    }
+                },
+                Ok(PlayerEvent::PositionChanged(pos)) => {
+                    if pos > max_fwd_pos {
+                        max_fwd_pos = pos;
+                    }
+                },
+                Ok(PlayerEvent::Error(err)) => {
+                    panic!("unexpected PlayerEvent::Error after forward WebM seek push: {err}");
+                },
+                Ok(_) => {},
+                Err(mpsc::RecvTimeoutError::Timeout) => {},
+                Err(err) => panic!("event channel closed: {err}"),
+            }
+        }
+        assert!(
+            fwd_seek_done.is_some(),
+            "timed out waiting for SeekDone near 7.0 (max_fwd_pos={max_fwd_pos})"
+        );
+        assert!(
+            max_fwd_pos >= 7.05,
+            "expected PositionChanged >= 7.05 after forward seek, got {max_fwd_pos}"
+        );
+
+        // Backward seek to buffered 1.0s.
+        {
+            let guard = player.lock().unwrap();
+            guard.seek(1.0).unwrap();
+        }
+        let mut bwd_target: Option<f64> = None;
+        let bwd_seek_deadline = Instant::now() + Duration::from_secs(5);
+        while bwd_target.is_none() && Instant::now() < bwd_seek_deadline {
+            match rx.recv_timeout(Duration::from_millis(50)) {
+                Ok(PlayerEvent::MseSeek(t)) => bwd_target = Some(t),
+                Ok(PlayerEvent::Error(err)) => {
+                    panic!("unexpected PlayerEvent::Error during backward WebM seek: {err}");
+                },
+                Ok(_) => {},
+                Err(mpsc::RecvTimeoutError::Timeout) => {},
+                Err(err) => panic!("event channel closed: {err}"),
+            }
+        }
+        let target2 = bwd_target.expect("timed out waiting for PlayerEvent::MseSeek(1.0)");
+        assert!(
+            (target2 - 1.0).abs() < 0.25,
+            "unexpected backward MseSeek target {target2}"
+        );
+
+        let pre_bwd_frames = video_frames.load(Ordering::Relaxed);
+        let pre_bwd_audio = audio_samples.load(Ordering::Relaxed);
+        {
+            let guard = player.lock().unwrap();
+            guard.mse_flush_track(1).unwrap();
+            guard.mse_flush_track(2).unwrap();
+
+            let mut pushed_a_init = None;
+            for (init, seg) in a_buf.segments_for_seek_abr(target2) {
+                if pushed_a_init != Some(init.id) {
+                    guard.mse_push_data(1, (*init.bytes).clone()).unwrap();
+                    pushed_a_init = Some(init.id);
+                }
+                guard.mse_push_data(1, (*seg.bytes).clone()).unwrap();
+            }
+
+            let mut pushed_v_init = None;
+            for (init, seg) in v_buf.segments_for_seek_abr(target2) {
+                if pushed_v_init != Some(init.id) {
+                    guard.mse_push_data(2, (*init.bytes).clone()).unwrap();
+                    pushed_v_init = Some(init.id);
+                }
+                guard.mse_push_data(2, (*seg.bytes).clone()).unwrap();
+            }
+        }
+
+        let mut bwd_seek_done: Option<f64> = None;
+        let mut bwd_pos: Option<f64> = None;
+        let bwd_complete_deadline = Instant::now() + Duration::from_secs(4);
+        while !(bwd_seek_done.is_some()
+            && bwd_pos.is_some_and(|p| (1.0..=3.5).contains(&p))
+            && video_frames.load(Ordering::Relaxed) > pre_bwd_frames
+            && audio_samples.load(Ordering::Relaxed) > pre_bwd_audio)
+            && Instant::now() < bwd_complete_deadline
+        {
+            match rx.recv_timeout(Duration::from_millis(50)) {
+                Ok(PlayerEvent::SeekDone(pos)) => {
+                    if (pos - 1.0).abs() <= 1.5 {
+                        bwd_seek_done = Some(pos);
+                    }
+                },
+                Ok(PlayerEvent::PositionChanged(pos)) => {
+                    if bwd_seek_done.is_some() && (1.0..=3.5).contains(&pos) {
+                        bwd_pos = Some(pos);
+                    }
+                },
+                Ok(PlayerEvent::Error(err)) => {
+                    panic!("unexpected PlayerEvent::Error after backward WebM seek push: {err}");
+                },
+                Ok(_) => {},
+                Err(mpsc::RecvTimeoutError::Timeout) => {},
+                Err(err) => panic!("event channel closed: {err}"),
+            }
+        }
+        assert!(
+            bwd_seek_done.is_some(),
+            "timed out waiting for backward SeekDone near 1.0 (bwd_pos={bwd_pos:?})"
+        );
+        assert!(
+            bwd_pos.is_some_and(|p| (1.0..=3.5).contains(&p)),
+            "expected backward PositionChanged in [1.0, 3.5], got {bwd_pos:?}"
         );
 
         let teardown_start = Instant::now();

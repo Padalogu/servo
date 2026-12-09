@@ -311,6 +311,7 @@ impl LayoutBoxBase {
                     .to_physical_vector(containing_block.style.writing_mode)
             }
             fragment.base.set_rect_origin(origin);
+            fragment.clear_scrollable_overflow();
         }
 
         Some(fragment)

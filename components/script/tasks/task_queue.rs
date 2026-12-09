@@ -115,6 +115,22 @@ impl<T: QueuedTaskConversion> TaskQueue<T> {
         }
     }
 
+    /// Defer an already-dequeued task when its target document became
+    /// non-fully-active earlier in the same `ScriptThread` message batch.
+    pub(crate) fn defer_task_for_inactive_pipeline(
+        &self,
+        queued_task: QueuedTask,
+        pipeline_id: &PipelineId,
+    ) {
+        if !self.is_pipeline_closed(pipeline_id) {
+            self.inactive
+                .borrow_mut()
+                .entry(*pipeline_id)
+                .or_default()
+                .push_back(queued_task);
+        }
+    }
+
     /// Drain the queue for the current iteration of the event-loop.
     pub(crate) fn take_tasks(&self, first_message: T, fully_active: &FxHashSet<PipelineId>) {
         // 1. Make any previously stored task from now fully-active document available.

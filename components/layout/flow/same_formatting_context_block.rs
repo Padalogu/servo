@@ -225,10 +225,12 @@ impl SameFormattingContextBlock {
                 // TODO: This isn't completely right: if we don't add actual clearance,
                 // the margin should have been included in the parent (or some ancestor).
                 // The lookahead should stop for actual clearance, not just for `clear`.
-                let collapsible_with_parent_start_margin = collapsible_with_parent_start_margin.expect(
+                let parent_start_margin_collapsing = collapsible_with_parent_start_margin.expect(
                     "We should know whether we are collapsing the block start margin with the parent \
                     when laying out sequentially",
-                ).0 && clear == Clear::None;
+                );
+                let collapsible_with_parent_start_margin =
+                    parent_start_margin_collapsing.collapsible && clear == Clear::None;
                 if !collapsible_with_parent_start_margin && start_margin_can_collapse_with_children
                 {
                     self.contents.find_block_margin_collapsing_with_parent(
@@ -238,8 +240,20 @@ impl SameFormattingContextBlock {
                     );
                 }
 
-                // Introduce clearance if necessary.
-                clearance = sequential_layout_state.calculate_clearance(clear, &block_start_margin);
+                // Introduce clearance if necessary. When the block-start margin would collapse
+                // into a collapsible parent that already contains floats, that margin shifts the
+                // parent (and its floats) together, so compare the hypothetical edge without
+                // `block_start_margin` before solving clearance.
+                let clear_position = if parent_start_margin_collapsing.collapsible &&
+                    parent_start_margin_collapsing.has_preceding_float
+                {
+                    sequential_layout_state.calculate_clear_position(clear, &CollapsedMargin::zero())
+                } else {
+                    sequential_layout_state.calculate_clear_position(clear, &block_start_margin)
+                };
+                clearance = clear_position.map(|offset| {
+                    offset - sequential_layout_state.position_with_zero_clearance(&block_start_margin)
+                });
                 if clearance.is_some() {
                     sequential_layout_state.commit_margin();
                 }
@@ -306,7 +320,12 @@ impl SameFormattingContextBlock {
             positioning_context,
             &containing_block_for_children,
             sequential_layout_state.as_deref_mut(),
-            CollapsibleWithParentStartMargin(start_margin_can_collapse_with_children),
+            CollapsibleWithParentStartMargin {
+                collapsible: start_margin_can_collapse_with_children,
+                has_preceding_float: start_margin_can_collapse_with_children &&
+                    collapsible_with_parent_start_margin
+                        .is_some_and(|c| c.collapsible && c.has_preceding_float),
+            },
             ignore_block_margins_for_stretch,
         );
         let mut content_block_size = flow_layout.content_block_size;

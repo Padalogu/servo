@@ -8,7 +8,7 @@ use dom_struct::dom_struct;
 use euclid::default::{Point2D, Rect, Size2D};
 use js::context::{JSContext, NoGC};
 use js::realm::CurrentRealm;
-use pixels::{CorsStatus, Snapshot, SnapshotAlphaMode, SnapshotPixelFormat};
+use pixels::{CorsStatus, Snapshot, SnapshotAlphaMode, SnapshotColorSpace, SnapshotPixelFormat};
 use rustc_hash::FxHashMap;
 use script_bindings::cell::DomRefCell;
 use script_bindings::error::{Error, Fallible};
@@ -18,6 +18,10 @@ use script_bindings::structuredclone::StructuredData;
 use servo_base::id::{ImageBitmapId, ImageBitmapIndex};
 use servo_constellation_traits::SerializableImageBitmap;
 
+use crate::canvas_context::{OffscreenRenderingContext, RenderingContext};
+use crate::dom::bindings::codegen::Bindings::CanvasRenderingContext2DBinding::{
+    ImageDataMethods, PredefinedColorSpace,
+};
 use crate::dom::bindings::codegen::Bindings::ImageBitmapBinding::{
     ImageBitmapMethods, ImageBitmapOptions, ImageBitmapSource, ImageOrientation, PremultiplyAlpha,
     ResizeQuality,
@@ -27,6 +31,15 @@ use crate::dom::bindings::root::DomRoot;
 use crate::dom::bindings::transferable::Transferable;
 use crate::dom::globalscope::GlobalScope;
 use crate::dom::promise::{Promise, RootedPromise};
+
+fn predefined_to_snapshot_color_space(cs: PredefinedColorSpace) -> SnapshotColorSpace {
+    match cs {
+        PredefinedColorSpace::Display_p3 | PredefinedColorSpace::Display_p3_linear => {
+            SnapshotColorSpace::DisplayP3
+        },
+        PredefinedColorSpace::Srgb | PredefinedColorSpace::Srgb_linear => SnapshotColorSpace::Srgb,
+    }
+}
 
 #[dom_struct]
 pub(crate) struct ImageBitmap {
@@ -172,9 +185,11 @@ impl ImageBitmap {
             .intersection(&input_rect)
             .unwrap_or(Rect::zero());
 
+        let color_space = input.color_space();
+
         // Early out for empty tranformations.
         if input_rect_cropped.is_empty() {
-            return Some(Snapshot::cleared(output_size));
+            return Some(Snapshot::cleared(output_size).with_color_space(color_space));
         }
 
         // Step 6. Let output be the rectangle on the plane denoted by sourceRectangle.
@@ -183,7 +198,8 @@ impl ImageBitmap {
             input.format(),
             input.alpha_mode(),
             vec![0; source_byte_length],
-        );
+        )
+        .with_color_space(color_space);
 
         let source_rect_cropped = Rect::new(
             Point2D::new(
@@ -233,6 +249,7 @@ impl ImageBitmap {
                 source.alpha_mode(),
                 output_data,
             )
+            .with_color_space(color_space)
         } else {
             source
         };
@@ -430,10 +447,27 @@ impl ImageBitmap {
                 }
 
                 // If no ImageBitmap object can be constructed, then the promise is rejected instead.
-                let Some(snapshot) = canvas.get_image_data() else {
+                let Some(mut snapshot) = canvas.get_image_data() else {
                     p.reject_error(realm, Error::InvalidState(None));
                     return p;
                 };
+                if let Some(context) = canvas.context() {
+                    let src_cs = match *context {
+                        RenderingContext::Context2d(ref ctx) => Some(ctx.color_space()),
+                        RenderingContext::Placeholder(ref ctx) => {
+                            ctx.context().and_then(|c| match *c {
+                                OffscreenRenderingContext::Context2d(ref ctx) => {
+                                    Some(ctx.color_space())
+                                },
+                                _ => None,
+                            })
+                        },
+                        _ => None,
+                    };
+                    if let Some(src_cs) = src_cs {
+                        snapshot.set_color_space(predefined_to_snapshot_color_space(src_cs));
+                    }
+                }
 
                 // Step 6.1. Set imageBitmap's bitmap data to a copy of image's bitmap data,
                 // cropped to the source rectangle with formatting.
@@ -492,10 +526,16 @@ impl ImageBitmap {
                 }
 
                 // If no ImageBitmap object can be constructed, then the promise is rejected instead.
-                let Some(snapshot) = canvas.get_image_data() else {
+                let Some(mut snapshot) = canvas.get_image_data() else {
                     p.reject_error(realm, Error::InvalidState(None));
                     return p;
                 };
+                if let Some(context) = canvas.context() {
+                    if let OffscreenRenderingContext::Context2d(ref ctx) = *context {
+                        snapshot
+                            .set_color_space(predefined_to_snapshot_color_space(ctx.color_space()));
+                    }
+                }
 
                 // Step 6.1. Set imageBitmap's bitmap data to a copy of image's bitmap data,
                 // cropped to the source rectangle with formatting.
@@ -573,7 +613,8 @@ impl ImageBitmap {
                     SnapshotPixelFormat::RGBA,
                     alpha_mode,
                     image_data.to_vec(realm.no_gc()),
-                );
+                )
+                .with_color_space(predefined_to_snapshot_color_space(image_data.ColorSpace()));
 
                 // Step 6.3. Set imageBitmap's bitmap data to image's image data,
                 // cropped to the source rectangle with formatting.

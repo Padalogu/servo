@@ -9,12 +9,14 @@ use std::sync::LazyLock;
 use dom_struct::dom_struct;
 use html5ever::local_name;
 use js::context::JSContext;
+use rustc_hash::FxHashSet;
 use script_bindings::reflector::{Reflector, reflect_dom_object};
 use servo_arc::Arc;
 use servo_url::ServoUrl;
 use style::attr::AttrValue;
+use style::custom_properties::Name as CustomPropertyName;
 use style::properties::{
-    Importance, LonghandId, PropertyDeclarationBlock, PropertyId, ShorthandId,
+    ComputedValues, Importance, LonghandId, PropertyDeclarationBlock, PropertyId, ShorthandId,
     SourcePropertyDeclaration, parse_one_declaration_into, parse_style_attribute,
 };
 use style::selector_parser::PseudoElement;
@@ -283,6 +285,48 @@ impl CSSStyleDeclaration {
         }
     }
 
+    fn computed_values(&self) -> Option<Arc<ComputedValues>> {
+        if !self.readonly || self.pseudo.is_some() {
+            return None;
+        }
+        let CSSStyleOwner::Element(ref el) = self.owner else {
+            return None;
+        };
+        if !el.upcast::<Node>().is_connected() {
+            return None;
+        }
+        el.style()
+    }
+
+    /// Return the non-guaranteed-invalid custom property names exposed on a computed
+    /// `CSSStyleDeclaration`.
+    fn custom_property_names(&self) -> Vec<CustomPropertyName> {
+        let Some(computed_values) = self.computed_values() else {
+            return Vec::new();
+        };
+        let custom_properties = computed_values.custom_properties();
+        if custom_properties.is_empty() {
+            return Vec::new();
+        }
+        let mut names = Vec::with_capacity(
+            custom_properties.inherited.len() + custom_properties.non_inherited.len(),
+        );
+        let mut seen = FxHashSet::default();
+        for map in [
+            &custom_properties.inherited,
+            &custom_properties.non_inherited,
+        ] {
+            for (name, value) in map.iter() {
+                // `CustomPropertiesMap::iter` yields descendant overrides before ancestor
+                // entries; recording the first entry handles shadowed/removed (`None`) values.
+                if seen.insert(name) && value.is_some() {
+                    names.push(name.clone());
+                }
+            }
+        }
+        names
+    }
+
     fn get_computed_style(&self, property: PropertyId) -> DOMString {
         match self.owner {
             CSSStyleOwner::CSSRule(..) => {
@@ -466,8 +510,7 @@ impl CSSStyleDeclarationMethods<crate::DomTypeHolder> for CSSStyleDeclaration {
 
         if self.readonly {
             // Readonly style declarations are used for getComputedStyle.
-            // TODO: include custom properties whose computed value is not the guaranteed-invalid value.
-            return ENABLED_LONGHAND_PROPERTIES.len() as u32;
+            return (ENABLED_LONGHAND_PROPERTIES.len() + self.custom_property_names().len()) as u32;
         }
         self.owner.with_block(|pdb| pdb.declarations().len() as u32)
     }
@@ -587,9 +630,14 @@ impl CSSStyleDeclarationMethods<crate::DomTypeHolder> for CSSStyleDeclaration {
         }
         if self.readonly {
             // Readonly style declarations are used for getComputedStyle.
-            // TODO: include custom properties whose computed value is not the guaranteed-invalid value.
-            let longhand = ENABLED_LONGHAND_PROPERTIES.get(index as usize)?;
-            return Some(DOMString::from(longhand.name()));
+            if let Some(longhand) = ENABLED_LONGHAND_PROPERTIES.get(index as usize) {
+                return Some(DOMString::from(longhand.name()));
+            }
+            let custom_index = index as usize - ENABLED_LONGHAND_PROPERTIES.len();
+            return self
+                .custom_property_names()
+                .get(custom_index)
+                .map(|name| DOMString::from(format!("--{name}")));
         }
         self.owner.with_block(|pdb| {
             let declaration = pdb.declarations().get(index as usize)?;

@@ -166,7 +166,7 @@ impl LinkProcessingOptions {
         potential_destination: &str,
     ) -> Option<Destination> {
         // Step 2. Return the result of translating destination.
-        Some(match potential_destination {
+        Some(match &*potential_destination.to_ascii_lowercase() {
             "fetch" => Destination::None,
             "font" => Destination::Font,
             "image" => Destination::Image,

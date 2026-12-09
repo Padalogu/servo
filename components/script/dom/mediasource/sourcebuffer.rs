@@ -137,6 +137,13 @@ impl SourceBuffer {
         self.track_buffer.borrow().active_init_segment().is_some()
     }
 
+    pub(crate) fn init_segment_duration(&self) -> Option<f64> {
+        self.track_buffer
+            .borrow()
+            .active_init_segment()
+            .and_then(|init| init.duration)
+    }
+
     pub(crate) fn seek_keyframe_start(&self, target: f64) -> Option<f64> {
         self.track_buffer.borrow().seek_keyframe_start(target)
     }
@@ -171,6 +178,29 @@ impl SourceBuffer {
                 codec: track.codec.clone(),
             })
             .collect()
+    }
+
+    pub(crate) fn is_audio_buffer(&self) -> bool {
+        if self.removed.get() {
+            return false;
+        }
+        if self
+            .mime_type
+            .borrow()
+            .trim()
+            .to_ascii_lowercase()
+            .starts_with("audio/")
+        {
+            return true;
+        }
+        self.track_buffer
+            .borrow()
+            .active_init_segment()
+            .is_some_and(|init| {
+                init.tracks
+                    .iter()
+                    .any(|track| track.track_type == MseTrackType::Audio)
+            })
     }
 
     pub(crate) fn set_player_needs_data(&self, needs_data: bool, player: Option<&Arc<Mutex<dyn Player>>>) {
@@ -223,9 +253,11 @@ impl SourceBuffer {
             } else {
                 let seek_segs = tb.segments_for_seek_abr(tb.playback_position());
                 if seek_segs.is_empty() {
-                    if let Some(active_init) = tb.active_init_segment() {
-                        if cur_init_id != Some(active_init.id) && !active_init.bytes.is_empty() {
-                            chunks.push(((*active_init.bytes).clone(), active_init.id, None));
+                    if !self.media_source.tracks_committed() {
+                        if let Some(active_init) = tb.active_init_segment() {
+                            if cur_init_id != Some(active_init.id) && !active_init.bytes.is_empty() {
+                                chunks.push(((*active_init.bytes).clone(), active_init.id, None));
+                            }
                         }
                     }
                 } else {
@@ -386,6 +418,20 @@ impl SourceBuffer {
         }
     }
 
+    fn queue_event(&self, name: Atom) {
+        let this = Trusted::new(self);
+        self.global()
+            .task_manager()
+            .media_element_task_source()
+            .queue(task!(sourcebuffer_event: move |cx| {
+                let this = this.root();
+                if this.media_source.ready_state() == MediaSourceReadyState::Closed {
+                    return;
+                }
+                this.upcast::<EventTarget>().fire_event(cx, name);
+            }));
+    }
+
     fn queue_abort_and_updateend(&self) {
         let this = Trusted::new(self);
         self.global()
@@ -393,7 +439,7 @@ impl SourceBuffer {
             .media_element_task_source()
             .queue(task!(sourcebuffer_abort_events: move |cx| {
                 let this = this.root();
-                if this.is_removed() {
+                if this.media_source.ready_state() == MediaSourceReadyState::Closed {
                     return;
                 }
                 let target = this.upcast::<EventTarget>();
@@ -469,11 +515,6 @@ impl SourceBuffer {
         }
 
         let target = self.upcast::<EventTarget>();
-        target.fire_event(cx, Atom::from("updatestart"));
-
-        if generation_id != self.generation_id.get() || self.is_removed() || !self.updating.get() {
-            return;
-        }
 
         let append_result = if bytes.is_empty() {
             Ok(Default::default())
@@ -551,11 +592,6 @@ impl SourceBuffer {
         }
 
         let target = self.upcast::<EventTarget>();
-        target.fire_event(cx, Atom::from("updatestart"));
-
-        if generation_id != self.generation_id.get() || self.is_removed() || !self.updating.get() {
-            return;
-        }
 
         let (remove_result, playback_pos) = {
             let mut tb = self.track_buffer.borrow_mut();
@@ -732,6 +768,7 @@ impl SourceBufferMethods<crate::DomTypeHolder> for SourceBuffer {
         self.can_accept_append_bytes(bytes.len())?;
 
         self.updating.set(true);
+        self.queue_event(Atom::from("updatestart"));
         let generation_id = self.generation_id.get();
         let this = Trusted::new(self);
         self.global()
@@ -801,6 +838,7 @@ impl SourceBufferMethods<crate::DomTypeHolder> for SourceBuffer {
 
         self.media_source.reopen_if_ended();
         self.updating.set(true);
+        self.queue_event(Atom::from("updatestart"));
         let generation_id = self.generation_id.get();
         let this = Trusted::new(self);
         self.global()

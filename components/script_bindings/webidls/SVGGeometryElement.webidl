@@ -5,10 +5,10 @@
 // https://svgwg.org/svg2-draft/types.html#InterfaceSVGGeometryElement
 [Exposed=Window, Abstract]
 interface SVGGeometryElement : SVGGraphicsElement {
-  //[SameObject] readonly attribute SVGAnimatedNumber pathLength;
+  [SameObject] readonly attribute SVGAnimatedNumber pathLength;
 
-  //boolean isPointInFill(optional DOMPointInit point = {});
-  //boolean isPointInStroke(optional DOMPointInit point = {});
+  boolean isPointInFill(optional DOMPointInit point = {});
+  boolean isPointInStroke(optional DOMPointInit point = {});
   float getTotalLength();
-  DOMPoint getPointAtLength(float distance);
+  [Throws] DOMPoint getPointAtLength(float distance);
 };

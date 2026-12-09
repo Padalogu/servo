@@ -53,10 +53,49 @@ impl DerefMut for CacheStorageThreadHandle {
     }
 }
 
+#[derive(Clone, Copy, Debug, Default, Deserialize, MallocSizeOf, PartialEq, Eq, Serialize)]
+pub struct CacheQueryParams {
+    pub ignore_search: bool,
+    pub ignore_method: bool,
+    pub ignore_vary: bool,
+}
+
+#[derive(Clone, Copy, Debug, Default, Deserialize, MallocSizeOf, PartialEq, Eq, Serialize)]
+pub enum CachedResponseType {
+    Basic,
+    Cors,
+    #[default]
+    Default,
+    Error,
+    Opaque,
+    Opaqueredirect,
+}
+
+fn default_response_has_body() -> bool {
+    true
+}
+
+#[derive(Clone, Debug, Deserialize, MallocSizeOf, Serialize)]
+pub struct CachedHttpEntry {
+    pub request_url: String,
+    pub request_method: String,
+    pub request_headers: Vec<(String, Vec<u8>)>,
+    pub response_url: String,
+    pub response_status: u16,
+    pub response_status_text: Vec<u8>,
+    pub response_headers: Vec<(String, Vec<u8>)>,
+    pub response_body: Vec<u8>,
+    #[serde(default)]
+    pub response_type: CachedResponseType,
+    #[serde(default = "default_response_has_body")]
+    pub response_has_body: bool,
+}
+
 #[derive(Clone, Debug, Deserialize, Serialize)]
 pub enum CacheStorageThreadMessage {
     /// <https://w3c.github.io/ServiceWorker/#cache-storage-has>
     HasCache {
+        op_id: u64,
         cache_name: String,
         callback: GenericCallback<CacheStorageThreadResponse>,
         proxy: StorageProxyMap,
@@ -64,33 +103,148 @@ pub enum CacheStorageThreadMessage {
     },
     /// <https://w3c.github.io/ServiceWorker/#cache-storage-open>
     OpenCache {
+        op_id: u64,
         cache_name: String,
         callback: GenericCallback<CacheStorageThreadResponse>,
         proxy: StorageProxyMap,
+        origin: ImmutableOrigin,
+    },
+    /// <https://w3c.github.io/ServiceWorker/#dom-cachestorage-keys>
+    StorageKeys {
+        op_id: u64,
+        callback: GenericCallback<CacheStorageThreadResponse>,
+        origin: ImmutableOrigin,
+    },
+    /// <https://w3c.github.io/ServiceWorker/#dom-cachestorage-match>
+    StorageMatch {
+        op_id: u64,
+        request_url: String,
+        request_method: String,
+        request_headers: Vec<(String, Vec<u8>)>,
+        query: CacheQueryParams,
+        cache_name: Option<String>,
+        callback: GenericCallback<CacheStorageThreadResponse>,
+        origin: ImmutableOrigin,
+    },
+    /// <https://w3c.github.io/ServiceWorker/#dom-cache-match>
+    Match {
+        op_id: u64,
+        cache_name: String,
+        #[serde(default)]
+        cache_id: Option<u64>,
+        request_url: String,
+        request_method: String,
+        request_headers: Vec<(String, Vec<u8>)>,
+        query: CacheQueryParams,
+        callback: GenericCallback<CacheStorageThreadResponse>,
+        origin: ImmutableOrigin,
+    },
+    /// <https://w3c.github.io/ServiceWorker/#dom-cache-matchall>
+    MatchAll {
+        op_id: u64,
+        cache_name: String,
+        #[serde(default)]
+        cache_id: Option<u64>,
+        request_url: Option<String>,
+        request_method: String,
+        request_headers: Vec<(String, Vec<u8>)>,
+        query: CacheQueryParams,
+        callback: GenericCallback<CacheStorageThreadResponse>,
+        origin: ImmutableOrigin,
+    },
+    /// <https://w3c.github.io/ServiceWorker/#batch-cache-operations-algorithm>
+    Put {
+        op_id: u64,
+        cache_name: String,
+        #[serde(default)]
+        cache_id: Option<u64>,
+        entries: Vec<CachedHttpEntry>,
+        callback: GenericCallback<CacheStorageThreadResponse>,
+        origin: ImmutableOrigin,
+    },
+    /// <https://w3c.github.io/ServiceWorker/#dom-cache-delete>
+    Delete {
+        op_id: u64,
+        cache_name: String,
+        #[serde(default)]
+        cache_id: Option<u64>,
+        request_url: String,
+        request_method: String,
+        request_headers: Vec<(String, Vec<u8>)>,
+        query: CacheQueryParams,
+        callback: GenericCallback<CacheStorageThreadResponse>,
         origin: ImmutableOrigin,
     },
     /// <https://w3c.github.io/ServiceWorker/#cache-keys>
     Keys {
+        op_id: u64,
         cache_name: String,
+        #[serde(default)]
+        cache_id: Option<u64>,
+        request_url: Option<String>,
+        request_method: String,
+        request_headers: Vec<(String, Vec<u8>)>,
+        query: CacheQueryParams,
         callback: GenericCallback<CacheStorageThreadResponse>,
         origin: ImmutableOrigin,
     },
     DeleteCache {
+        op_id: u64,
         cache_name: String,
         callback: GenericCallback<CacheStorageThreadResponse>,
         proxy: StorageProxyMap,
         origin: ImmutableOrigin,
+    },
+    ClearDataForSites {
+        sites: Vec<String>,
+        sender: GenericSender<()>,
+    },
+    OriginUsage {
+        origin: ImmutableOrigin,
+        sender: GenericSender<u64>,
     },
     Exit(GenericSender<()>),
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
 pub enum CacheStorageThreadResponse {
-    HasCacheResult(Result<bool, String>),
+    HasCacheResult {
+        op_id: u64,
+        result: Result<bool, String>,
+    },
     OpenCacheResult {
+        op_id: u64,
         result: Result<(), String>,
         cache_name: String,
+        #[serde(default)]
+        cache_id: Option<u64>,
     },
-    KeysResult(Result<Vec<String>, String>),
-    DeleteCacheResult(Result<bool, String>),
+    StorageKeysResult {
+        op_id: u64,
+        result: Result<Vec<String>, String>,
+    },
+    MatchResult {
+        op_id: u64,
+        result: Result<Option<CachedHttpEntry>, String>,
+    },
+    MatchAllResult {
+        op_id: u64,
+        result: Result<Vec<CachedHttpEntry>, String>,
+    },
+    PutResult {
+        op_id: u64,
+        result: Result<(), String>,
+    },
+    DeleteResult {
+        op_id: u64,
+        result: Result<bool, String>,
+    },
+    KeysResult {
+        op_id: u64,
+        result: Result<Vec<CachedHttpEntry>, String>,
+    },
+    DeleteCacheResult {
+        op_id: u64,
+        result: Result<bool, String>,
+    },
 }

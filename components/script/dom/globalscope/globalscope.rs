@@ -15,7 +15,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
-use content_security_policy::CspList;
+use content_security_policy::{CspList, Violation};
 use crossbeam_channel::Sender;
 #[cfg(feature = "devtools")]
 use devtools_traits::{PageError, ScriptToDevtoolsControlMsg, get_time_stamp};
@@ -23,7 +23,7 @@ use dom_struct::dom_struct;
 use embedder_traits::{
     ConsoleLogLevel, EmbedderMsg, JavaScriptEvaluationError, ScriptToEmbedderChan,
 };
-use fonts::FontContext;
+use fonts::{CspViolationHandler, FontContext, NetworkTimingHandler, WebFontDocumentContext};
 use js::context::{JSContext, NoGC};
 use js::jsapi::{GetNonCCWObjectGlobal, HandleObject, Heap, JSObject};
 use js::jsval::UndefinedValue;
@@ -43,7 +43,9 @@ use net_traits::policy_container::PolicyContainer;
 use net_traits::request::{
     InsecureRequestsPolicy, Origin as RequestOrigin, Referrer, RequestBuilder, RequestClient,
 };
-use net_traits::{CoreResourceMsg, CoreResourceThread, ReferrerPolicy, ResourceThreads};
+use net_traits::{
+    CoreResourceMsg, CoreResourceThread, ReferrerPolicy, ResourceFetchTiming, ResourceThreads,
+};
 use profile_traits::{
     generic_callback as profile_generic_callback, generic_channel as profile_generic_channel,
     mem as profile_mem, time as profile_time,
@@ -104,6 +106,7 @@ use crate::dom::bindings::structuredclone;
 use crate::dom::bindings::trace::{CustomTraceable, HashMapTracedValues};
 use crate::dom::bindings::weakref::{DOMTracker, WeakRef};
 use crate::dom::blob::Blob;
+use crate::dom::csp::GlobalCspReporting;
 use crate::dom::dedicatedworkerglobalscope::{
     DedicatedWorkerControlMsg, DedicatedWorkerGlobalScope,
 };
@@ -126,6 +129,7 @@ use crate::dom::messageport::MessagePort;
 use crate::dom::paintworkletglobalscope::PaintWorkletGlobalScope;
 use crate::dom::performance::performance::Performance;
 use crate::dom::performance::performanceentry::EntryType;
+use crate::dom::performance::performanceresourcetiming::InitiatorType;
 use crate::dom::promise::RootedPromise;
 use crate::dom::readablestream::{CrossRealmTransformReadable, ReadableStream};
 use crate::dom::serviceworker::ServiceWorker;
@@ -151,7 +155,9 @@ use crate::event_loop::timers::{
     RootedInternalTimerCallback, TimerCallback, TimerEventId, TimerSource,
 };
 use crate::fetch::fetch::FetchGroup;
-use crate::fetch::network_listener::{FetchResponseListener, NetworkListener};
+use crate::fetch::network_listener::{
+    FetchResponseListener, NetworkListener, ResourceTimingListener, submit_timing,
+};
 use crate::messaging::{CommonScriptMsg, ScriptEventLoopReceiver, ScriptEventLoopSender};
 use crate::realms::enter_auto_realm;
 use crate::runtime::job_queue::MicrotaskRunnable;
@@ -493,6 +499,28 @@ impl GlobalScope {
             window.font_context()
         } else {
             unreachable!("Unsupported global type retrieving font context")
+        }
+    }
+
+    pub(crate) fn web_font_context(&self, no_gc: &NoGC) -> WebFontDocumentContext {
+        let task_source = self
+            .task_manager()
+            .dom_manipulation_task_source()
+            .to_sendable();
+        let (policy_container, document_url) = if let Some(window) = self.downcast::<Window>() {
+            let document = window.document_unrooted(no_gc);
+            (document.policy_container().clone(), document.base_url())
+        } else {
+            (self.policy_container(), self.api_base_url())
+        };
+        WebFontDocumentContext {
+            policy_container,
+            request_client: self.request_client(Some(no_gc)),
+            document_url,
+            csp_handler: Box::new(FontCspHandler {
+                task_source: task_source.clone(),
+            }),
+            network_timing_handler: Box::new(FontNetworkTimingHandler { task_source }),
         }
     }
 
@@ -1772,7 +1800,13 @@ impl GlobalScope {
         let origin = self.origin().immutable().clone();
 
         let (tx, rx) = profile_generic_channel::channel(self.time_profiler_chan().clone()).unwrap();
-        let msg = FileManagerThreadMsg::AddSlicedURLEntry(*parent_file_id, *rel_pos, tx, origin);
+        let msg = FileManagerThreadMsg::AddSlicedURLEntry(
+            *parent_file_id,
+            *rel_pos,
+            tx,
+            origin,
+            blob_info.blob_impl.type_string(),
+        );
         self.send_to_file_manager(msg);
         match rx.recv().expect("File manager thread is down.") {
             Ok(new_id) => {
@@ -2503,25 +2537,16 @@ impl GlobalScope {
         error_info: ErrorInfo,
         value: HandleValue,
     ) {
-        self.send_to_embedder(EmbedderMsg::ShowConsoleApiMessage(
-            self.webview_id(),
-            ConsoleLogLevel::Error,
-            format!(
-                "Error at {}:{}:{} {}",
-                error_info.filename, error_info.lineno, error_info.column, error_info.message
-            ),
-        ));
+        self.report_an_error_internal(cx, error_info, value, true);
+    }
 
-        #[cfg(feature = "js_backtrace")]
-        LAST_EXCEPTION_BACKTRACE.with(|backtrace| {
-            if let Some((js_backtrace, rust_backtrace)) = backtrace.borrow_mut().take() {
-                if let Some(stack) = js_backtrace {
-                    error!("JS backtrace:\n{}", stack);
-                }
-                error!("Rust backtrace:\n{}", rust_backtrace);
-            }
-        });
-
+    pub(crate) fn report_an_error_internal(
+        &self,
+        cx: &mut JSContext,
+        error_info: ErrorInfo,
+        value: HandleValue,
+        emit_console_error: bool,
+    ) {
         // Step 1. Let notHandled be true.
         let mut not_handled = true;
 
@@ -2556,6 +2581,27 @@ impl GlobalScope {
 
         // Step 7. If notHandled is true, then:
         if not_handled {
+            if emit_console_error {
+                self.send_to_embedder(EmbedderMsg::ShowConsoleApiMessage(
+                    self.webview_id(),
+                    ConsoleLogLevel::Error,
+                    format!(
+                        "Error at {}:{}:{} {}",
+                        error_info.filename, error_info.lineno, error_info.column, error_info.message
+                    ),
+                ));
+
+                #[cfg(feature = "js_backtrace")]
+                LAST_EXCEPTION_BACKTRACE.with(|backtrace| {
+                    if let Some((js_backtrace, rust_backtrace)) = backtrace.borrow_mut().take() {
+                        if let Some(stack) = js_backtrace {
+                            error!("JS backtrace:\n{}", stack);
+                        }
+                        error!("Rust backtrace:\n{}", rust_backtrace);
+                    }
+                });
+            }
+
             // Step 7.2. If global implements DedicatedWorkerGlobalScope,
             // queue a global task on the DOM manipulation task source with the
             // global's associated Worker's relevant global object to run these steps:
@@ -2563,7 +2609,7 @@ impl GlobalScope {
             // https://html.spec.whatwg.org/multipage/#runtime-script-errors-2
             if let Some(dedicated) = self.downcast::<DedicatedWorkerGlobalScope>() {
                 dedicated.forward_error_to_worker_object(error_info);
-            } else if self.is::<Window>() {
+            } else if emit_console_error && self.is::<Window>() {
                 // Step 7.3. Otherwise, the user agent may report exception to a developer console.
                 #[cfg(feature = "devtools")]
                 if let Some(ref chan) = self.devtools_chan {
@@ -2763,7 +2809,7 @@ impl GlobalScope {
     /// Returns a boolean indicating whether the event-loop
     /// where this global is running on can continue running JS.
     pub(crate) fn can_continue_running(&self) -> bool {
-        if self.is::<Window>() {
+        if self.is::<Window>() || self.is::<DissimilarOriginWindow>() {
             return ScriptThread::can_continue_running();
         }
         if let Some(worker) = self.downcast::<WorkerGlobalScope>() {
@@ -2914,6 +2960,9 @@ impl GlobalScope {
         // worklets do as well (they can only be created in secure contexts).
         if Some(false) == self.inherited_secure_context {
             return false;
+        }
+        if self.is::<DissimilarOriginWindow>() {
+            return self.inherited_secure_context.unwrap_or(false);
         }
         // Step 1. If environment is an environment settings object, then:
         // Step 1.1. Let global be environment's global object.
@@ -3334,3 +3383,66 @@ impl GlobalScopeHelpers<crate::DomTypeHolder> for GlobalScope {
 }
 
 impl OwnerWindow<DomTypeHolder> for GlobalScope {}
+
+#[derive(Debug, MallocSizeOf)]
+struct FontCspHandler {
+    task_source: SendableTaskSource,
+}
+
+impl CspViolationHandler for FontCspHandler {
+    fn process_violations(&self, violations: Vec<Violation>) {
+        self.task_source.queue(task!(csp_violation: move |cx| {
+            if let Some(global) = GlobalScope::current() {
+                global.report_csp_violations(cx, violations, None, None);
+            }
+        }));
+    }
+
+    fn clone(&self) -> Box<dyn CspViolationHandler> {
+        Box::new(Self {
+            task_source: self.task_source.clone(),
+        })
+    }
+}
+
+#[derive(Debug, MallocSizeOf)]
+struct FontNetworkTimingHandler {
+    task_source: SendableTaskSource,
+}
+
+impl NetworkTimingHandler for FontNetworkTimingHandler {
+    fn submit_timing(&self, url: ServoUrl, response: ResourceFetchTiming) {
+        self.task_source.queue(task!(network_timing: move |cx| {
+            let Some(global) = GlobalScope::current() else {
+                return
+            };
+
+            submit_timing(
+                cx,
+                &global,
+                &FontFetchListener {
+                    url,
+                },
+                &Ok(()),
+                &response,
+            );
+        }));
+    }
+
+    fn clone(&self) -> Box<dyn NetworkTimingHandler> {
+        Box::new(Self {
+            task_source: self.task_source.clone(),
+        })
+    }
+}
+
+#[derive(Debug)]
+struct FontFetchListener {
+    url: ServoUrl,
+}
+
+impl ResourceTimingListener for FontFetchListener {
+    fn resource_timing_information(&self) -> (InitiatorType, ServoUrl) {
+        (InitiatorType::Css, self.url.clone())
+    }
+}

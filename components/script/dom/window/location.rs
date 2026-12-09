@@ -2,12 +2,15 @@
  * License, v. 2.0. If a copy of the MPL was not distributed with this
  * file, You can obtain one at https://mozilla.org/MPL/2.0/. */
 
+use content_security_policy::sandboxing_directive::SandboxingFlagSet;
 use dom_struct::dom_struct;
 use js::context::JSContext;
 use net_traits::request::Referrer;
 use script_bindings::dom::MutNullableDom;
 use script_bindings::reflector::{Reflector, reflect_dom_object};
-use servo_constellation_traits::{LoadData, LoadOrigin, NavigationHistoryBehavior};
+use servo_constellation_traits::{
+    LoadData, LoadOrigin, NavigationHistoryBehavior, ScriptToConstellationMessage,
+};
 use servo_url::ServoUrl;
 
 use crate::dom::bindings::codegen::Bindings::LocationBinding::LocationMethods;
@@ -129,6 +132,39 @@ impl Location {
         };
         // Step 4. Navigate navigable to url using sourceDocument, with exceptionsEnabled set to true and historyHandling set to historyHandling.
         navigate(cx, navigable, history_handling, false, load_data);
+    }
+
+    /// Navigate a cross-origin [`DissimilarOriginWindow`]'s browsing context via the constellation.
+    fn navigate_dissimilar_origin(
+        &self,
+        dissimilar_window: &DissimilarOriginWindow,
+        value: &USVString,
+        history_handling: NavigationHistoryBehavior,
+    ) -> ErrorResult {
+        let window_proxy = dissimilar_window.window_proxy();
+        if window_proxy.is_browsing_context_discarded() {
+            return Ok(());
+        }
+        let url = match self.entry_settings_object().encoding_parse_a_url(&value.0) {
+            Ok(url) => url,
+            Err(e) => return Err(Error::Syntax(Some(format!("Couldn't parse URL: {e}")))),
+        };
+        if url.scheme() == "javascript" {
+            return Ok(());
+        }
+        let incumbent_global = GlobalScope::incumbent().expect("no incumbent global object");
+        let mut load_data = incumbent_global
+            .as_window()
+            .load_data_for_document(url, incumbent_global.pipeline_id());
+        load_data.creation_sandboxing_flag_set = SandboxingFlagSet::empty();
+        let _ = incumbent_global.script_to_constellation_chan().send(
+            ScriptToConstellationMessage::NavigateBrowsingContext {
+                target_browsing_context_id: window_proxy.browsing_context_id(),
+                load_data,
+                history_handling,
+            },
+        );
+        Ok(())
     }
 
     /// Navigate the relevant `Document`'s browsing context.
@@ -368,7 +404,13 @@ impl LocationMethods<crate::DomTypeHolder> for Location {
 
     /// <https://html.spec.whatwg.org/multipage/#dom-location-replace>
     fn Replace(&self, cx: &mut JSContext, url: USVString) -> ErrorResult {
-        // TODO: This should eventually support cross-origin operation.
+        if let LocationWindow::DissimilarOrigin(ref dissimilar_window) = self.window {
+            return self.navigate_dissimilar_origin(
+                dissimilar_window,
+                &url,
+                NavigationHistoryBehavior::Replace,
+            );
+        }
         let window = self.window.same_origin_window()?;
 
         // Step 1: If this Location object's relevant Document is null, then return.
@@ -477,6 +519,13 @@ impl LocationMethods<crate::DomTypeHolder> for Location {
 
     /// <https://html.spec.whatwg.org/multipage/#dom-location-href>
     fn SetHref(&self, cx: &mut JSContext, value: USVString) -> ErrorResult {
+        if let LocationWindow::DissimilarOrigin(ref dissimilar_window) = self.window {
+            return self.navigate_dissimilar_origin(
+                dissimilar_window,
+                &value,
+                NavigationHistoryBehavior::Auto,
+            );
+        }
         let window = self.window.same_origin_window()?;
 
         // Step 1. If this's relevant Document is null, then return.

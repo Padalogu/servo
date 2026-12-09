@@ -2,11 +2,20 @@
  * License, v. 2.0. If a copy of the MPL was not distributed with this
  * file, You can obtain one at https://mozilla.org/MPL/2.0/. */
 
-use http::header::{CACHE_CONTROL, CONTENT_LENGTH, CONTENT_RANGE, EXPIRES, HeaderValue, RANGE};
-use http::{HeaderMap, StatusCode};
+use std::sync::Arc as StdArc;
+
+use http::header::{
+    CACHE_CONTROL, CONTENT_LENGTH, CONTENT_LOCATION, CONTENT_RANGE, EXPIRES, HeaderName,
+    HeaderValue, PRAGMA, RANGE,
+};
+use http::{HeaderMap, Method, StatusCode};
 use net::http_cache::{CacheKey, HttpCache, HttpCacheAssignment, ValidationStatus, refresh};
 use net_traits::blob_url_store::UrlWithBlobClaim;
-use net_traits::request::{Referrer, RequestBuilder};
+use net_traits::policy_container::PolicyContainer;
+use net_traits::pub_domains::Site;
+use net_traits::request::{
+    CredentialsMode, InsecureRequestsPolicy, Origin, Referrer, RequestBuilder, RequestClient,
+};
 use net_traits::response::{Response, ResponseBody};
 use net_traits::{ResourceFetchTiming, ResourceTimingType};
 use servo_base::id::TEST_PIPELINE_ID;
@@ -348,4 +357,278 @@ async fn http_cache_do_not_evict_unfinished_requests() {
         .await;
     println!("cache {:?}", cache);
     assert!(result.is_some());
+}
+
+#[tokio::test]
+async fn pragma_no_cache_with_cache_control() {
+    let url = ServoUrl::parse("https://servo.org/pragma").unwrap();
+    let request = RequestBuilder::new(
+        None,
+        UrlWithBlobClaim::new(url.clone(), None),
+        Referrer::NoReferrer,
+    )
+    .pipeline_id(Some(TEST_PIPELINE_ID))
+    .origin(url.origin())
+    .build();
+
+    let cache = HttpCache::new(HttpCacheAssignment::Public);
+
+    let mut non_cacheable = Response::new(
+        url.clone(),
+        ResourceFetchTiming::new(ResourceTimingType::Navigation),
+    );
+    non_cacheable
+        .headers
+        .insert(CACHE_CONTROL, HeaderValue::from_static("max-age=2592000, public"));
+    non_cacheable
+        .headers
+        .insert(PRAGMA, HeaderValue::from_static("no-cache"));
+    *non_cacheable.body.lock() = ResponseBody::Done(b"v1".to_vec());
+    cache.store(&request, &non_cacheable).await;
+    assert!(cache.construct_response(&request, &mut None).await.is_none());
+
+    let mut immutable_resp = Response::new(
+        url,
+        ResourceFetchTiming::new(ResourceTimingType::Navigation),
+    );
+    immutable_resp.headers.insert(
+        CACHE_CONTROL,
+        HeaderValue::from_static("max-age=2592000, immutable"),
+    );
+    immutable_resp
+        .headers
+        .insert(PRAGMA, HeaderValue::from_static("no-cache"));
+    *immutable_resp.body.lock() = ResponseBody::Done(b"v2".to_vec());
+    cache.store(&request, &immutable_resp).await;
+    assert!(cache.construct_response(&request, &mut None).await.is_some());
+}
+
+#[tokio::test]
+async fn credentials_and_partition_key_isolate_cache_entries() {
+    let url = ServoUrl::parse("https://servo.org/partitioned").unwrap();
+    let site_a_url = ServoUrl::parse("https://a.example").unwrap();
+    let site_b_url = ServoUrl::parse("https://b.example").unwrap();
+    let make_client = |site_url: &ServoUrl| RequestClient {
+        preloaded_resources: Default::default(),
+        policy_container: StdArc::new(PolicyContainer::default()),
+        origin: Origin::Origin(site_url.origin()),
+        is_nested_browsing_context: false,
+        insecure_requests_policy: InsecureRequestsPolicy::DoNotUpgrade,
+        has_trustworthy_ancestor_origin: true,
+        network_partition_key: Some(Site::from_origin(&site_url.origin())),
+    };
+
+    let req_anon = RequestBuilder::new(
+        None,
+        UrlWithBlobClaim::new(url.clone(), None),
+        Referrer::NoReferrer,
+    )
+    .pipeline_id(Some(TEST_PIPELINE_ID))
+    .origin(url.origin())
+    .credentials_mode(CredentialsMode::Omit)
+    .client(make_client(&site_a_url))
+    .build();
+
+    let req_cred = RequestBuilder::new(
+        None,
+        UrlWithBlobClaim::new(url.clone(), None),
+        Referrer::NoReferrer,
+    )
+    .pipeline_id(Some(TEST_PIPELINE_ID))
+    .origin(url.origin())
+    .credentials_mode(CredentialsMode::Include)
+    .client(make_client(&site_a_url))
+    .build();
+
+    let req_other_site = RequestBuilder::new(
+        None,
+        UrlWithBlobClaim::new(url.clone(), None),
+        Referrer::NoReferrer,
+    )
+    .pipeline_id(Some(TEST_PIPELINE_ID))
+    .origin(url.origin())
+    .credentials_mode(CredentialsMode::Include)
+    .client(make_client(&site_b_url))
+    .build();
+
+    let cache = HttpCache::new(HttpCacheAssignment::Public);
+
+    let mut resp_anon = Response::new(
+        url.clone(),
+        ResourceFetchTiming::new(ResourceTimingType::Navigation),
+    );
+    resp_anon
+        .headers
+        .insert(CACHE_CONTROL, HeaderValue::from_static("max-age=3600"));
+    *resp_anon.body.lock() = ResponseBody::Done(b"anon".to_vec());
+    cache.store(&req_anon, &resp_anon).await;
+
+    assert!(cache.construct_response(&req_cred, &mut None).await.is_none());
+
+    let mut resp_cred = Response::new(
+        url,
+        ResourceFetchTiming::new(ResourceTimingType::Navigation),
+    );
+    resp_cred
+        .headers
+        .insert(CACHE_CONTROL, HeaderValue::from_static("max-age=3600"));
+    *resp_cred.body.lock() = ResponseBody::Done(b"cred".to_vec());
+    cache.store(&req_cred, &resp_cred).await;
+
+    // Anonymous entry remains intact after credentialled insert.
+    let anon_hit = cache.construct_response(&req_anon, &mut None).await.unwrap();
+    assert_eq!(&*anon_hit.body.lock(), &ResponseBody::Done(b"anon".to_vec()));
+    let cred_hit = cache.construct_response(&req_cred, &mut None).await.unwrap();
+    assert_eq!(&*cred_hit.body.lock(), &ResponseBody::Done(b"cred".to_vec()));
+    // Cross-site top-level partition misses.
+    assert!(
+        cache
+            .construct_response(&req_other_site, &mut None)
+            .await
+            .is_none()
+    );
+}
+
+#[tokio::test]
+async fn post_and_patch_with_content_location_and_freshness_cache_for_get() {
+    let url = ServoUrl::parse("https://servo.org/resource").unwrap();
+    let cache = HttpCache::new(HttpCacheAssignment::Public);
+
+    for method in [Method::POST, Method::from_bytes(b"PATCH").unwrap()] {
+        cache.clear();
+        let req_write = RequestBuilder::new(
+            None,
+            UrlWithBlobClaim::new(url.clone(), None),
+            Referrer::NoReferrer,
+        )
+        .pipeline_id(Some(TEST_PIPELINE_ID))
+        .origin(url.origin())
+        .method(method)
+        .build();
+
+        let mut resp = Response::new(
+            url.clone(),
+            ResourceFetchTiming::new(ResourceTimingType::Navigation),
+        );
+        resp.headers.insert(
+            CACHE_CONTROL,
+            HeaderValue::from_static("private, max-age=1000"),
+        );
+        resp.headers
+            .insert(CONTENT_LOCATION, HeaderValue::from_static(""));
+        *resp.body.lock() = ResponseBody::Done(b"abc".to_vec());
+        cache.store(&req_write, &resp).await;
+
+        let req_get = RequestBuilder::new(
+            None,
+            UrlWithBlobClaim::new(url.clone(), None),
+            Referrer::NoReferrer,
+        )
+        .pipeline_id(Some(TEST_PIPELINE_ID))
+        .origin(url.origin())
+        .build();
+        let cached = cache.construct_response(&req_get, &mut None).await;
+        assert!(cached.is_some());
+    }
+}
+
+#[tokio::test]
+async fn no_vary_search_matching() {
+    let cache = HttpCache::new(HttpCacheAssignment::Public);
+    let make_req = |url_str: &str| {
+        let url = ServoUrl::parse(url_str).unwrap();
+        RequestBuilder::new(
+            None,
+            UrlWithBlobClaim::new(url.clone(), None),
+            Referrer::NoReferrer,
+        )
+        .pipeline_id(Some(TEST_PIPELINE_ID))
+        .origin(url.origin())
+        .build()
+    };
+
+    let nvs_header = HeaderName::from_static("no-vary-search");
+
+    // 1. params + except
+    let req1 = make_req("https://servo.org/api?dispatch=test&uuid=1&a=1&b=2");
+    let mut resp1 = Response::new(
+        req1.current_url(),
+        ResourceFetchTiming::new(ResourceTimingType::Navigation),
+    );
+    resp1
+        .headers
+        .insert(CACHE_CONTROL, HeaderValue::from_static("max-age=10000"));
+    resp1.headers.insert(
+        nvs_header.clone(),
+        HeaderValue::from_static("params, except=(\"dispatch\" \"uuid\")"),
+    );
+    *resp1.body.lock() = ResponseBody::Done(b"hit1".to_vec());
+    cache.store(&req1, &resp1).await;
+
+    assert!(
+        cache
+            .construct_response(&make_req("https://servo.org/api?dispatch=test&uuid=1"), &mut None)
+            .await
+            .is_some()
+    );
+    assert!(
+        cache
+            .construct_response(&make_req("https://servo.org/api?dispatch=test&uuid=2"), &mut None)
+            .await
+            .is_none()
+    );
+
+    // 2. params list + key-order
+    cache.clear();
+    let req2 = make_req("https://servo.org/api?utm=x&b=2&a=1");
+    let mut resp2 = Response::new(
+        req2.current_url(),
+        ResourceFetchTiming::new(ResourceTimingType::Navigation),
+    );
+    resp2
+        .headers
+        .insert(CACHE_CONTROL, HeaderValue::from_static("max-age=10000"));
+    resp2.headers.insert(
+        nvs_header.clone(),
+        HeaderValue::from_static("params=(\"utm\"), key-order"),
+    );
+    *resp2.body.lock() = ResponseBody::Done(b"hit2".to_vec());
+    cache.store(&req2, &resp2).await;
+
+    assert!(
+        cache
+            .construct_response(&make_req("https://servo.org/api?a=1&b=2&utm=y"), &mut None)
+            .await
+            .is_some()
+    );
+    assert!(
+        cache
+            .construct_response(&make_req("https://servo.org/api?a=1&b=99&utm=y"), &mut None)
+            .await
+            .is_none()
+    );
+
+    // 3. Invalid params list + except falls back to exact match.
+    cache.clear();
+    let req3 = make_req("https://servo.org/api?a=1");
+    let mut resp3 = Response::new(
+        req3.current_url(),
+        ResourceFetchTiming::new(ResourceTimingType::Navigation),
+    );
+    resp3
+        .headers
+        .insert(CACHE_CONTROL, HeaderValue::from_static("max-age=10000"));
+    resp3.headers.insert(
+        nvs_header,
+        HeaderValue::from_static("params=(\"a\"), except=(\"b\")"),
+    );
+    *resp3.body.lock() = ResponseBody::Done(b"hit3".to_vec());
+    cache.store(&req3, &resp3).await;
+
+    assert!(
+        cache
+            .construct_response(&make_req("https://servo.org/api?a=2"), &mut None)
+            .await
+            .is_none()
+    );
 }

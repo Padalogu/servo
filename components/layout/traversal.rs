@@ -3,11 +3,13 @@
  * file, You can obtain one at https://mozilla.org/MPL/2.0/. */
 
 use std::sync::Arc;
+use std::sync::atomic::Ordering;
 
 use layout_api::{
     DangerousStyleElement, DangerousStyleNode, LayoutDamage, LayoutElement, LayoutNode,
 };
 use script::layout_dom::ServoLayoutNode;
+use style::computed_value_flags::ComputedValueFlags;
 use style::context::{SharedStyleContext, StyleContext};
 use style::dom::{NodeInfo, TElement, TNode};
 use style::selector_parser::RestyleDamage;
@@ -53,6 +55,12 @@ where
         if !had_style_data {
             element_data.damage = RestyleDamage::reconstruct();
         }
+        if element_data
+            .restyle_kind(&self.context.style_context)
+            .is_some()
+        {
+            layout_element.as_node().take_svg_skip_layout_requeue();
+        }
 
         recalc_style_at(
             self,
@@ -61,6 +69,15 @@ where
             &mut element_data,
             note_child,
         );
+        if let Some(primary) = element_data.styles.get_primary() &&
+            primary
+                .flags
+                .contains(ComputedValueFlags::SELF_OR_ANCESTOR_HAS_SIZE_CONTAINER_TYPE)
+        {
+            self.context
+                .has_size_containers
+                .store(true, Ordering::Relaxed);
+        }
     }
 
     #[inline]
@@ -154,6 +171,7 @@ pub(crate) fn compute_damage_and_rebuild_box_tree_above_dirty_root<'dom>(
             from_parent: LayoutDamage::empty(),
             on_element: LayoutDamage::empty(),
             from_children: damage_for_parent,
+            has_dirty_descendants: false,
             // Ancestors above the dirty root do not have damage, so will never subsume
             // any existing layout roots, but they may isolate upward flowing fragment
             // tree damage.
@@ -167,16 +185,27 @@ pub(crate) fn compute_damage_and_rebuild_box_tree_above_dirty_root<'dom>(
     damage_for_parent
 }
 
-pub(crate) fn compute_damage_and_rebuild_box_tree_below_dirty_root<'dom>(
+struct DamageFrame<'dom> {
+    damage_set: ElementDamageSet<'dom>,
+    damage_for_children: LayoutDamage,
+    children: std::vec::IntoIter<ServoLayoutNode<'dom>>,
+}
+
+enum PreparedDamageFrame<'dom> {
+    Immediate(LayoutDamage),
+    Recurse(DamageFrame<'dom>),
+}
+
+fn prepare_damage_frame<'dom>(
     layout_context: &LayoutContext,
     node: ServoLayoutNode<'dom>,
     damage_from_parent: LayoutDamage,
     layout_roots: &mut Vec<LayoutRoot<'dom>>,
-) -> LayoutDamage {
+) -> PreparedDamageFrame<'dom> {
     // Don't do any kind of damage propagation or box tree construction for non-Element
     // nodes, such as text and comments.
     let Some(element) = node.as_element() else {
-        return damage_from_parent;
+        return PreparedDamageFrame::Immediate(damage_from_parent);
     };
 
     let (element_damage, is_display_none) = {
@@ -199,7 +228,7 @@ pub(crate) fn compute_damage_and_rebuild_box_tree_below_dirty_root<'dom>(
 
     if is_display_none {
         node.unset_all_boxes();
-        return element_damage | damage_from_parent;
+        return PreparedDamageFrame::Immediate(element_damage | damage_from_parent);
     }
 
     let mut damage_set = ElementDamageSet {
@@ -207,6 +236,7 @@ pub(crate) fn compute_damage_and_rebuild_box_tree_below_dirty_root<'dom>(
         from_parent: damage_from_parent,
         on_element: element_damage,
         from_children: LayoutDamage::empty(),
+        has_dirty_descendants,
         incoming_layout_root_count: layout_roots.len(),
     };
 
@@ -214,17 +244,68 @@ pub(crate) fn compute_damage_and_rebuild_box_tree_below_dirty_root<'dom>(
     // doesn't get passed down to children.
     let damage_for_children = damage_set.isolate_incoming_damage();
 
-    // Propagate damage to children and gather the resulting damage into `from_children`.
-    damage_set.propagate_damage_to_children(
-        layout_context,
-        has_dirty_descendants,
-        damage_for_children,
-        layout_roots,
-    );
+    // Propagate damage into children, but only if:
+    //  1. There is a descendant that was dirty / possibly restyled.
+    //  2. We detected that we need to rebuild child boxes.
+    //  3. An ancestor will be laid out and children need to have their fragment caches cleared.
+    if has_dirty_descendants ||
+        damage_for_children.intersects(LayoutDamage::BoxDamage | LayoutDamage::Relayout)
+    {
+        let children: Vec<_> = node
+            .flat_tree_children()
+            .filter(|child| child.is_element())
+            .collect();
+        if !children.is_empty() {
+            return PreparedDamageFrame::Recurse(DamageFrame {
+                damage_set,
+                damage_for_children,
+                children: children.into_iter(),
+            });
+        }
+    }
 
-    // Apply the calculated damage to this element (perhaps triggering box tree layout),
-    // and propagate resulting damage to ancestors.
-    damage_set.apply_damage(layout_context, layout_roots)
+    PreparedDamageFrame::Immediate(damage_set.apply_damage(layout_context, layout_roots))
+}
+
+pub(crate) fn compute_damage_and_rebuild_box_tree_below_dirty_root<'dom>(
+    layout_context: &LayoutContext,
+    node: ServoLayoutNode<'dom>,
+    damage_from_parent: LayoutDamage,
+    layout_roots: &mut Vec<LayoutRoot<'dom>>,
+) -> LayoutDamage {
+    let mut stack = match prepare_damage_frame(layout_context, node, damage_from_parent, layout_roots)
+    {
+        PreparedDamageFrame::Immediate(damage) => return damage,
+        PreparedDamageFrame::Recurse(frame) => vec![frame],
+    };
+
+    while let Some(frame) = stack.last_mut() {
+        if let Some(child) = frame.children.next() {
+            let damage_for_children = frame.damage_for_children;
+            match prepare_damage_frame(layout_context, child, damage_for_children, layout_roots) {
+                PreparedDamageFrame::Immediate(child_damage) => {
+                    stack
+                        .last_mut()
+                        .expect("DamageFrame stack non-empty")
+                        .damage_set
+                        .from_children |= child_damage;
+                },
+                PreparedDamageFrame::Recurse(child_frame) => {
+                    stack.push(child_frame);
+                },
+            }
+        } else {
+            let finished = stack.pop().expect("DamageFrame stack non-empty");
+            let damage = finished.damage_set.apply_damage(layout_context, layout_roots);
+            if let Some(parent) = stack.last_mut() {
+                parent.damage_set.from_children |= damage;
+            } else {
+                return damage;
+            }
+        }
+    }
+
+    unreachable!("DamageFrame root frame always returns")
 }
 
 enum BoxDamageAction<'a> {
@@ -248,6 +329,7 @@ pub(crate) struct ElementDamageSet<'a> {
     pub from_parent: LayoutDamage,
     pub on_element: LayoutDamage,
     pub from_children: LayoutDamage,
+    pub has_dirty_descendants: bool,
     pub incoming_layout_root_count: usize,
 }
 
@@ -278,39 +360,6 @@ impl<'a> ElementDamageSet<'a> {
         }
 
         damage_for_children
-    }
-
-    /// Given the damage the damage to children and whether or not this element had any
-    /// dirty descendants, conditionally propagated damage to children and set the resulting
-    /// damage from children on this [`ElementDamageSet`].
-    fn propagate_damage_to_children(
-        &mut self,
-        layout_context: &LayoutContext<'_>,
-        has_dirty_descendants: bool,
-        damage_for_children: LayoutDamage,
-        layout_roots: &mut Vec<LayoutRoot<'a>>,
-    ) {
-        // Propagate damage into children, but only if:
-        //  1. There is a descendant that was dirty / possibly restyled.
-        //  2. We detected that we need to rebuild child boxes.
-        //  3. An ancestor will be laid out and children need to have their fragment caches cleared.
-        //
-        // In other situations, such as when layout will not run at all or when we are
-        // guaranteed that children are undamaged, we can skip traversing children entirely.
-        if has_dirty_descendants ||
-            damage_for_children.intersects(LayoutDamage::BoxDamage | LayoutDamage::Relayout)
-        {
-            for child in self.node.flat_tree_children() {
-                if child.is_element() {
-                    self.from_children |= compute_damage_and_rebuild_box_tree_below_dirty_root(
-                        layout_context,
-                        child,
-                        damage_for_children,
-                        layout_roots,
-                    );
-                }
-            }
-        }
     }
 
     /// Given the damage from this element, the parent, and children, determine what action to
@@ -410,6 +459,7 @@ impl<'a> ElementDamageSet<'a> {
 
                 self.node.with_layout_box_base_including_pseudos(|base| {
                     base.invalidate_caches(&self);
+                    base.clear_scrollable_overflow_all_on_fragments();
                     base.mark_fragments_as_descendants_changed();
                 });
                 LayoutDamage::RecalculateOverflow |
@@ -426,6 +476,7 @@ impl<'a> ElementDamageSet<'a> {
                 let mut inline_size_depends_on_content = false;
                 self.node.with_layout_box_base_including_pseudos(|base| {
                     inline_size_depends_on_content |= base.invalidate_caches(&self);
+                    base.clear_scrollable_overflow_all_on_fragments();
                     base.mark_fragments_as_descendants_changed();
                 });
                 self.adjust_inline_content_size_damage(
@@ -446,6 +497,26 @@ impl<'a> ElementDamageSet<'a> {
             },
             BoxDamageAction::None => only_layout_mode_damage,
         };
+
+        // Re-serialize inline `<svg>` elements whenever CSS/style changes affect `<svg>`
+        // or its `display: none` direct children; `svgsvgelement` checks `old_url == new_url`
+        // so unchanged DOM/styles cause zero reflow loops. Skip re-queueing when post-reflow
+        // SVG serialization or rasterization completion triggered a box-only update.
+        if let Some(svg_data) = self.node.as_svg() {
+            let skip_requeue = self.node.take_svg_skip_layout_requeue();
+            let should_skip = skip_requeue &&
+                !svg_data.needs_serialization &&
+                self.from_children.is_empty() &&
+                !self.has_dirty_descendants;
+            if !should_skip &&
+                (!(self.on_element | self.from_children).is_empty() ||
+                    self.has_dirty_descendants)
+            {
+                layout_context
+                    .image_resolver
+                    .queue_svg_element_for_serialization(self.node);
+            }
+        }
 
         // If this element's boxes are preserved and its style has changed, whether or not
         // we run fragment tree layout, we need to update any preserved layout data

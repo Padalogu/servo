@@ -67,9 +67,7 @@ use crate::dom::bindings::codegen::Bindings::NodeBinding::{
 };
 use crate::dom::bindings::codegen::Bindings::NodeListBinding::NodeListMethods;
 use crate::dom::bindings::codegen::Bindings::ShadowRootBinding::ShadowRoot_Binding::ShadowRootMethods;
-use crate::dom::bindings::codegen::Bindings::ShadowRootBinding::{
-    ShadowRootMode, SlotAssignmentMode,
-};
+use crate::dom::bindings::codegen::Bindings::ShadowRootBinding::ShadowRootMode;
 use crate::dom::bindings::codegen::Bindings::WindowBinding::WindowMethods;
 use crate::dom::bindings::codegen::UnionTypes::NodeOrString;
 use crate::dom::bindings::conversions::{self, DerivedFrom};
@@ -432,8 +430,8 @@ impl Node {
         // Since both the initial traversal in light dom and the inner traversal
         // in shadow DOM share the same code, we define a closure to prevent omissions.
         let cleanup_node = |cx: &mut JSContext, node: &Node| {
-            let document = node.owner_document_unrooted(cx.no_gc());
-            document.cancel_animations_for_node(node);
+            let document = node.owner_document();
+            document.cancel_animations_for_node(cx, node);
             document.clean_up_style_and_layout_data_for_node(node);
 
             // Step 11 & 14.1. Run the removing steps.
@@ -797,6 +795,36 @@ impl Node {
         rare_data
             .mutation_observers
             .retain(|registered_observer| &*registered_observer.observer != observer)
+    }
+
+    pub(crate) fn remove_transient_mutation_observers(
+        &self,
+        observer: &MutationObserver,
+        source_node: Option<&Node>,
+    ) {
+        let mut rare_data = self.rare_data.borrow_mut();
+        let Some(rare_data) = rare_data.as_mut() else {
+            return;
+        };
+        rare_data.mutation_observers.retain(|registered_observer| {
+            let matches_observer = &*registered_observer.observer == observer;
+            let matches_source = match source_node {
+                Some(source) => registered_observer.source_node.as_deref() == Some(source),
+                None => registered_observer.source_node.is_some(),
+            };
+            !(matches_observer && matches_source)
+        });
+    }
+
+    pub(crate) fn has_mutation_observer(&self, observer: &MutationObserver) -> bool {
+        let rare_data = self.rare_data.borrow();
+        let Some(rare_data) = rare_data.as_ref() else {
+            return false;
+        };
+        rare_data
+            .mutation_observers
+            .iter()
+            .any(|registered_observer| &*registered_observer.observer == observer)
     }
 
     /// Returns a string that describes this node.
@@ -1185,6 +1213,11 @@ impl Node {
             .box_area_query(cx, self, BoxAreaType::Content, false)
     }
 
+    pub(crate) fn content_box_without_reflow(&self) -> Option<Rect<Au, CSSPixel>> {
+        self.owner_window()
+            .box_area_query_without_reflow(self, BoxAreaType::Content, false)
+    }
+
     pub(crate) fn border_box(&self, cx: &mut JSContext) -> Option<Rect<Au, CSSPixel>> {
         self.owner_window()
             .box_area_query(cx, self, BoxAreaType::Border, false)
@@ -1232,16 +1265,19 @@ impl Node {
 
         let in_quirks_mode = document.quirks_mode() == QuirksMode::Quirks;
         let is_root = self.downcast::<Element>().is_some_and(|e| e.is_root());
-        let is_body_element = self
+        let is_non_potentially_scrollable_body = self
             .downcast::<HTMLElement>()
-            .is_some_and(|e| e.is_body_element());
+            .is_some_and(|e| e.is_body_element()) &&
+            !self
+                .downcast::<Element>()
+                .is_some_and(|e| e.is_potentially_scrollable_body());
 
         // "4. If the element is the root element and document is not in quirks mode
         // return max(viewport scrolling area width/height, viewport width/height)."
         // "5. If the element is the body element, document is in quirks mode and the
         // element is not potentially scrollable, return max(viewport scrolling area
         // width, viewport width)."
-        if (is_root && !in_quirks_mode) || (is_body_element && in_quirks_mode) {
+        if (is_root && !in_quirks_mode) || (is_non_potentially_scrollable_body && in_quirks_mode) {
             let viewport_scrolling_area = window.scrolling_area_query(None);
             return Rect::new(
                 viewport_scrolling_area.origin,
@@ -1571,7 +1607,7 @@ impl Node {
         }
 
         // Step 17. Add transient registered observers given node and oldParent.
-        // TODO: Implement this.
+        MutationObserver::add_transient_registered_observers(cx, node, &old_parent);
 
         // Step 18. If child is non-null:
         if let Some(child) = child {
@@ -1594,12 +1630,12 @@ impl Node {
         // Step 21. Otherwise, insert node into newParent’s children before child’s index.
         new_parent.add_child(cx, MoveOrInsert::Move, node, child);
 
-        // Step 22. If newParent is a shadow host whose shadow root’s slot assignment is "named" and
-        // node is a slottable, then assign a slot for node.
-        if let Some(shadow_root) = new_parent
+        // Step 22. If newParent is a shadow host and node is a slottable,
+        // then assign a slot for node (handling both "named" and "manual" assignment).
+        if new_parent
             .downcast::<Element>()
-            .and_then(Element::shadow_root) &&
-            shadow_root.SlotAssignment() == SlotAssignmentMode::Named &&
+            .and_then(Element::shadow_root)
+            .is_some() &&
             (node.is::<Element>() || node.is::<Text>())
         {
             rooted!(&in(cx) let slottable = Slottable(Dom::from_ref(node)));
@@ -2829,12 +2865,9 @@ impl Node {
             // Step 7.3. Otherwise, insert node into parent’s children before child’s index.
             parent.add_child(cx, MoveOrInsert::Insert, kid, child);
 
-            // Step 7.4 If parent is a shadow host whose shadow root’s slot assignment is "named"
-            // and node is a slottable, then assign a slot for node.
-            if let Some(ref shadow_root) = parent_shadow_root &&
-                shadow_root.SlotAssignment() == SlotAssignmentMode::Named &&
-                (kid.is::<Element>() || kid.is::<Text>())
-            {
+            // Step 7.4 If parent is a shadow host and node is a slottable,
+            // then assign a slot for node (handling both "named" and "manual" assignment).
+            if parent_shadow_root.is_some() && (kid.is::<Element>() || kid.is::<Text>()) {
                 rooted!(&in(cx) let slottable = Slottable(Dom::from_ref(kid)));
                 slottable.assign_a_slot(cx);
             }
@@ -3155,7 +3188,8 @@ impl Node {
             node.assign_slottables_for_a_tree(cx, ForceSlottableNodeReconciliation::Force);
         }
 
-        // TODO: Step 15. transient registered observers
+        // Step 15. Add transient registered observers given node and parent.
+        MutationObserver::add_transient_registered_observers(cx, node, parent);
 
         // Step 16.
         if let SuppressObserver::Unsuppressed = suppress_observers {
@@ -3246,11 +3280,11 @@ impl Node {
                     window,
                     HasBrowsingContext::No,
                     Some(document.url()),
-                    None,
+                    document.about_base_url(),
                     // https://github.com/whatwg/dom/issues/378
                     document.origin().clone(),
                     is_html_doc,
-                    None,
+                    Some(document.content_type_mime()),
                     None,
                     DocumentActivity::Inactive,
                     loader,
@@ -3322,6 +3356,15 @@ impl Node {
                 let copy_doc = copy.downcast::<Document>().unwrap();
                 copy_doc.set_encoding(node_doc.encoding());
                 copy_doc.set_quirks_mode(node_doc.quirks_mode());
+                let copied_base_url = if clone_children == CloneChildrenFlag::DoNotCloneChildren {
+                    node_doc
+                        .base_element()
+                        .map(|_| node_doc.base_url())
+                        .or_else(|| node_doc.copied_base_url())
+                } else {
+                    node_doc.copied_base_url()
+                };
+                copy_doc.set_copied_base_url(copied_base_url);
             },
             NodeTypeId::Element(..) => {
                 let node_elem = node.downcast::<Element>().unwrap();
@@ -4705,6 +4748,9 @@ pub(crate) enum NodeDamage {
     ContentOrHeritage,
     /// Other parts of a node changed; attributes, text content, etc.
     Other,
+    /// An SVG element's serialized data URL or rasterized pixels updated without
+    /// needing CSS style recalculation or SVG re-serialization.
+    SvgBoxUpdate,
 }
 
 /// Helper trait to insert an element into vector whose elements

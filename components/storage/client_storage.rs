@@ -12,8 +12,8 @@ use servo_base::generic_channel::{self, GenericReceiver, GenericSender};
 use servo_base::id::{BrowsingContextId, WebViewId};
 use servo_url::ImmutableOrigin;
 use storage_traits::client_storage::{
-    ClientStorageErrorr, ClientStorageThreadHandle, ClientStorageThreadMessage, Mode,
-    StorageIdentifier, StorageProxyMap, StorageType,
+    ClientStorageErrorr, ClientStorageEstimate, ClientStorageThreadHandle,
+    ClientStorageThreadMessage, Mode, StorageIdentifier, StorageProxyMap, StorageType,
 };
 use uuid::Uuid;
 
@@ -50,6 +50,10 @@ trait RegistryEngine {
         permission_granted: bool,
     ) -> Result<bool, String>;
     fn estimate(&mut self, origin: ImmutableOrigin) -> Result<(u64, u64), String>;
+    fn estimate_details(
+        &mut self,
+        origin: ImmutableOrigin,
+    ) -> Result<ClientStorageEstimate, String>;
 }
 
 struct SqliteEngine {
@@ -361,10 +365,10 @@ fn set_bucket_mode(bucket_id: i64, mode: Mode, tx: &Transaction) -> rusqlite::Re
 ///
 /// This cannot be an exact amount as user agents might, and are encouraged to, use deduplication,
 /// compression, and other techniques that obscure exactly how much bytes a storage shelf uses.
-fn storage_usage_for_bucket(bucket_id: i64, tx: &Transaction) -> Result<u64, String> {
+fn storage_usage_for_bucket(bucket_id: i64, tx: &Transaction) -> Result<(u64, u64), String> {
     let mut stmt = tx
         .prepare(
-            "SELECT directories.path
+            "SELECT bottles.identifier, directories.path
              FROM directories
              JOIN databases ON directories.database_id = databases.id
              JOIN bottles ON databases.bottle_id = bottles.id
@@ -373,14 +377,23 @@ fn storage_usage_for_bucket(bucket_id: i64, tx: &Transaction) -> Result<u64, Str
         .map_err(|error| error.to_string())?;
 
     let rows = stmt
-        .query_map([bucket_id], |row| row.get::<_, String>(0))
+        .query_map([bucket_id], |row| {
+            Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+        })
         .map_err(|error| error.to_string())?;
 
-    let mut usage = 0_u64;
-    for path in rows {
-        usage += directory_size(&PathBuf::from(path.map_err(|error| error.to_string())?))?;
+    let mut total_usage = 0_u64;
+    let mut indexed_db_usage = 0_u64;
+    let idb_identifier = StorageIdentifier::IndexedDB.as_str();
+    for row in rows {
+        let (identifier, path) = row.map_err(|error| error.to_string())?;
+        let dir_usage = directory_size(&PathBuf::from(path))?;
+        total_usage = total_usage.saturating_add(dir_usage);
+        if identifier == idb_identifier {
+            indexed_db_usage = indexed_db_usage.saturating_add(dir_usage);
+        }
     }
-    Ok(usage)
+    Ok((total_usage, indexed_db_usage))
 }
 
 /// <https://storage.spec.whatwg.org/#storage-quota>
@@ -644,6 +657,14 @@ impl RegistryEngine for SqliteEngine {
     }
 
     fn estimate(&mut self, origin: ImmutableOrigin) -> Result<(u64, u64), String> {
+        let details = self.estimate_details(origin)?;
+        Ok((details.usage, details.quota))
+    }
+
+    fn estimate_details(
+        &mut self,
+        origin: ImmutableOrigin,
+    ) -> Result<ClientStorageEstimate, String> {
         let tx = self
             .connection
             .transaction()
@@ -655,13 +676,17 @@ impl RegistryEngine for SqliteEngine {
         let shelf = obtain_a_local_storage_shelf(&origin, &tx)?;
 
         // Let usage be storage usage for shelf.
-        let usage = storage_usage_for_bucket(shelf.default_bucket_id, &tx)?;
+        let (usage, indexed_db) = storage_usage_for_bucket(shelf.default_bucket_id, &tx)?;
         // Let quota be storage quota for shelf.
         let quota = storage_quota_for_bucket(shelf.default_bucket_id, &tx)?;
 
         tx.commit().map_err(|error| error.to_string())?;
 
-        Ok((usage, quota))
+        Ok(ClientStorageEstimate {
+            usage,
+            quota,
+            indexed_db,
+        })
     }
 }
 
@@ -776,6 +801,9 @@ where
                 },
                 ClientStorageThreadMessage::Estimate { origin, sender } => {
                     let _ = sender.send(self.engine.estimate(origin));
+                },
+                ClientStorageThreadMessage::EstimateDetails { origin, sender } => {
+                    let _ = sender.send(self.engine.estimate_details(origin));
                 },
                 ClientStorageThreadMessage::Exit(sender) => {
                     let _ = sender.send(());

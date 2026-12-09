@@ -34,7 +34,7 @@ use background_hang_monitor_api::BackgroundHangMonitorRegister;
 use bitflags::bitflags;
 pub use container_timing_record::ContainerTimingRecord;
 use embedder_traits::{Cursor, ScriptToEmbedderChan, Theme, UntrustedNodeAddress, ViewportDetails};
-use euclid::{Point2D, Rect};
+use euclid::{Point2D, Rect, SideOffsets2D};
 use fonts::{FontContext, WebFontDocumentContext, WebFontSetDifference};
 pub use largest_contentful_paint_candidate::LCPCandidate;
 pub use layout_damage::LayoutDamage;
@@ -50,7 +50,7 @@ use malloc_size_of_derive::MallocSizeOf;
 use net_traits::image_cache::{ImageCache, ImageCacheFactory, PendingImageId};
 use net_traits::request::InternalRequest;
 use paint_api::CrossProcessPaintApi;
-use paint_api::display_list::PaintTimingInfo;
+use paint_api::display_list::{PaintTimingInfo, SnapScrollIntent};
 use parking_lot::RwLock;
 use pixels::{RasterImage, Repeat};
 use profile_traits::mem::Report;
@@ -84,7 +84,7 @@ use style::thread_state::{self, ThreadState};
 use style::values::computed::Overflow;
 use style_traits::CSSPixel;
 use uuid::Uuid;
-use webrender_api::units::{DeviceIntSize, LayoutPoint, LayoutVector2D};
+use webrender_api::units::{DeviceIntSize, LayoutPixel, LayoutPoint, LayoutVector2D};
 use webrender_api::{ExternalScrollId, ImageKey};
 
 pub trait GenericLayoutDataTrait: Any + MallocSizeOfTrait + Send + Sync + 'static {
@@ -176,6 +176,8 @@ pub struct SVGElementData<'dom> {
     pub svg_id: Uuid,
     /// <https://www.w3.org/TR/SVG11/coords.html#ViewBoxAttribute>
     pub view_box: Option<&'dom AttrValue>,
+    /// <https://svgwg.org/svg2-draft/coords.html#PreserveAspectRatioAttribute>
+    pub preserve_aspect_ratio: Option<&'dom AttrValue>,
 }
 
 impl SVGElementData<'_> {
@@ -189,16 +191,19 @@ impl SVGElementData<'_> {
         let _min_y = parse_double(iter.next()?).ok()?;
 
         let width = parse_double(iter.next()?).ok()?;
-        if width == 0f64 {
+        if !width.is_finite() || width <= 0f64 {
             return None;
         }
 
         let height = parse_double(iter.next()?).ok()?;
-        if height == 0f64 {
+        if !height.is_finite() || height <= 0f64 {
             return None;
         }
 
-        iter.next().is_none().then(|| width as f32 / height as f32)
+        iter.next()
+            .is_none()
+            .then(|| (width / height) as f32)
+            .filter(|ratio| ratio.is_normal() && *ratio > 0.0)
     }
 }
 
@@ -365,6 +370,23 @@ pub trait Layout {
     /// not exist in the tree.
     fn scroll_offset(&self, id: ExternalScrollId) -> Option<LayoutVector2D>;
 
+    /// Compute the CSS Scroll Snap offset for the scroll node with id [`ExternalScrollId`].
+    fn compute_snapped_scroll_offset(
+        &self,
+        id: ExternalScrollId,
+        target_offset: LayoutVector2D,
+        intent: SnapScrollIntent,
+    ) -> LayoutVector2D;
+
+    /// Query the resolved `scroll-padding` for a scroll container node (`None` = viewport).
+    fn query_scroll_padding(
+        &self,
+        node: Option<TrustedNodeAddress>,
+    ) -> SideOffsets2D<f32, LayoutPixel>;
+
+    /// Query the physical `scroll-margin` sides for a DOM node.
+    fn query_scroll_margin(&self, node: TrustedNodeAddress) -> PhysicalSides<Au>;
+
     /// Returns true if this layout needs to produce a new display list for rendering updates.
     fn needs_new_display_list(&self) -> bool;
 
@@ -392,6 +414,7 @@ pub trait Layout {
         area: BoxAreaType,
         exclude_transform_and_inline: bool,
     ) -> Option<Rect<Au, CSSPixel>>;
+    fn query_node_to_root_transform(&self, node: TrustedNodeAddress) -> Option<[f32; 16]>;
     fn query_box_areas(&self, node: TrustedNodeAddress, area: BoxAreaType) -> CSSPixelRectVec;
     fn query_client_rect(&self, node: TrustedNodeAddress) -> Rect<i32, CSSPixel>;
     fn query_current_css_zoom(&self, node: TrustedNodeAddress) -> f32;
@@ -415,6 +438,20 @@ pub trait Layout {
         animations: DocumentAnimationSet,
         animation_timeline_value: f64,
     ) -> String;
+
+    fn query_computed_style(
+        &self,
+        node: TrustedNodeAddress,
+        animations: DocumentAnimationSet,
+        animation_timeline_value: f64,
+    ) -> Option<ServoArc<ComputedValues>>;
+
+    fn query_computed_styles(
+        &self,
+        nodes: &[TrustedNodeAddress],
+        animations: DocumentAnimationSet,
+        animation_timeline_value: f64,
+    ) -> Vec<Option<ServoArc<ComputedValues>>>;
 
     fn query_accesskit_node(&self, node: TrustedNodeAddress) -> Option<accesskit::Node>;
 
@@ -696,7 +733,7 @@ pub enum ReflowGoal {
     /// Tells layout about a single new scrolling offset from the script. The rest will
     /// remain untouched. Layout will forward whether the element is scrolled through
     /// [ReflowResult].
-    UpdateScrollNode(ExternalScrollId, LayoutVector2D),
+    UpdateScrollNode(ExternalScrollId, LayoutVector2D, SnapScrollIntent),
 }
 
 impl ReflowGoal {
@@ -1171,7 +1208,9 @@ mod test {
     use std::sync::Arc;
     use std::time::Duration;
 
-    use pixels::{CorsStatus, ImageFrame, ImageMetadata, PixelFormat, RasterImage, Repeat};
+    use pixels::{
+        CorsStatus, ImageFrame, ImageMetadata, PixelFormat, RasterImage, Repeat, SnapshotColorSpace,
+    };
 
     use crate::ImageAnimationState;
 
@@ -1198,6 +1237,7 @@ mod test {
             load_time: None,
             loop_count: Some(Repeat::Infinite),
             is_opaque: false,
+            color_space: SnapshotColorSpace::Srgb,
         };
         let mut image_animation_state = ImageAnimationState::new(Arc::new(image), 0.0);
 
@@ -1240,6 +1280,7 @@ mod test {
             load_time: None,
             loop_count: Some(Repeat::Finite(NonZeroU32::new(1).unwrap())),
             is_opaque: false,
+            color_space: SnapshotColorSpace::Srgb,
         };
         let mut image_animation_state = ImageAnimationState::new(Arc::new(image), 0.0);
 

@@ -118,6 +118,10 @@ impl SpecificCSSRule for CSSStyleRule {
             .to_css_string(&guard)
             .into()
     }
+
+    fn deparent_children(&self) {
+        self.css_grouping_rule.deparent_children();
+    }
 }
 
 impl CSSStyleRuleMethods<crate::DomTypeHolder> for CSSStyleRule {
@@ -172,7 +176,7 @@ impl CSSStyleRuleMethods<crate::DomTypeHolder> for CSSStyleRule {
             let parse_relative = match self
                 .upcast::<CSSRule>()
                 .parent_rule()
-                .map(|parent| parent.upcast::<CSSRule>().rule_type())
+                .map(|parent| parent.rule_type())
             {
                 Some(CssRuleType::Style) => ParseRelative::ForNesting,
                 Some(CssRuleType::Scope) => ParseRelative::ForScope,

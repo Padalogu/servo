@@ -11,28 +11,38 @@ use embedder_traits::ViewportDetails;
 use euclid::{Point2D, Rect, SideOffsets2D, Size2D};
 use malloc_size_of_derive::MallocSizeOf;
 use paint_api::display_list::{
-    AxesScrollSensitivity, PaintDisplayListInfo, ReferenceFrameNodeInfo, ScrollType,
-    ScrollableNodeInfo, SpatialTreeNodeInfo, StickyNodeInfo, TouchAction,
+    AxesScrollSensitivity, ExtractedNodeCompositorAnimations, PaintDisplayListInfo,
+    ReferenceFrameNodeInfo, ScrollSnapArea, ScrollSnapAxisAlignment, ScrollSnapContainerInfo,
+    ScrollSnapStrictness, ScrollType, ScrollableNodeInfo, SpatialTreeNodeInfo, StickyNodeInfo,
+    TouchAction, extract_compositor_animations_for_node, snapshot_script_animations_for_pipeline,
 };
+use rustc_hash::{FxHashMap, FxHashSet};
 use servo_base::id::ScrollTreeNodeId;
 use servo_base::print_tree::PrintTree;
 use servo_config::opts::{DiagnosticsLogging, DiagnosticsLoggingOption};
-use servo_geometry::MaxRect;
+use servo_geometry::{FastLayoutTransform, MaxRect};
 use style::Zero;
+use style::animation::{AnimationSetKey, DocumentAnimationSet};
 use style::color::AbsoluteColor;
+use style::computed_value_flags::ComputedValueFlags;
 use style::computed_values::overflow_x::T as ComputedOverflow;
 use style::computed_values::position::T as ComputedPosition;
 use style::computed_values::text_decoration_style::T as TextDecorationStyle;
 use style::computed_values::text_decoration_thickness::T as TextDecorationThickness;
+use style::logical_geometry::{PhysicalSide, WritingMode};
+use style::properties::ComputedValues;
 use style::values::computed::angle::Angle;
-use style::values::computed::{ClipRectOrAuto, Length, TextDecorationLine};
+use style::values::computed::{
+    ClipRectOrAuto, Length, ScrollSnapAlign, ScrollSnapAlignKeyword, ScrollSnapAxis,
+    TextDecorationLine,
+};
 use style::values::generics::box_::{OverflowClipMarginBox, Perspective};
 use style::values::generics::transform::{
     self, GenericRotate, GenericScale, GenericTranslate, get_normalized_vector_and_angle,
 };
 use style_traits::CSSPixel;
 use webrender_api::units::{LayoutPoint, LayoutRect, LayoutTransform, LayoutVector2D};
-use webrender_api::{self as wr, BorderRadius};
+use webrender_api::{self as wr, BorderRadius, PropertyBindingKey};
 use wr::StickyOffsetBounds;
 use wr::units::{LayoutPixel, LayoutSize};
 
@@ -78,9 +88,19 @@ pub(crate) struct ContainingBlock {
 
     /// Whether current containing block established a scroll frame.
     established_scroll_frame: bool,
+
+    /// Nearest ancestor scroll container capturing horizontal snap positions, if it snaps on X.
+    snap_target_x: Option<ScrollTreeNodeId>,
+
+    /// Nearest ancestor scroll container capturing vertical snap positions, if it snaps on Y.
+    snap_target_y: Option<ScrollTreeNodeId>,
+
+    /// Writing mode of the capturing scroll container for resolving logical `scroll-snap-align`.
+    snap_container_writing_mode: WritingMode,
 }
 
 impl ContainingBlock {
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn new(
         rect: PhysicalRect<Au>,
         scroll_node_id: ScrollTreeNodeId,
@@ -88,6 +108,9 @@ impl ContainingBlock {
         clip_id: ClipId,
         accumulated_reference_frame_offset: PhysicalVec<Au>,
         established_scroll_frame: bool,
+        snap_target_x: Option<ScrollTreeNodeId>,
+        snap_target_y: Option<ScrollTreeNodeId>,
+        snap_container_writing_mode: WritingMode,
     ) -> Self {
         ContainingBlock {
             scroll_node_id,
@@ -96,6 +119,9 @@ impl ContainingBlock {
             rect,
             accumulated_reference_frame_offset,
             established_scroll_frame,
+            snap_target_x,
+            snap_target_y,
+            snap_container_writing_mode,
         }
     }
 
@@ -218,6 +244,30 @@ pub(crate) struct StackingContextTree {
     /// for things like `overflow`. More clips may be created later during WebRender
     /// display list construction, but they are never added here.
     pub clip_store: StackingContextTreeClipStore,
+
+    /// Nodes verified as 100% compositor-driven (`opacity` / `transform`) in this tree.
+    #[ignore_malloc_size_of = "stylo::animation::AnimationSetKey"]
+    pub(crate) compositor_active_nodes: Vec<AnimationSetKey>,
+
+    /// Transient script animation snapshot used while building this tree.
+    #[ignore_malloc_size_of = "Transient per-build animation snapshot"]
+    compositor_script_animations: Option<(DocumentAnimationSet, f64, bool)>,
+
+    /// Transient per-node extraction cache used while building this tree.
+    #[ignore_malloc_size_of = "Transient per-build cache"]
+    compositor_extracted: FxHashMap<AnimationSetKey, Option<ExtractedNodeCompositorAnimations>>,
+
+    /// Transient set of nodes ineligible for compositor offload (e.g. fragmented transform).
+    #[ignore_malloc_size_of = "Transient per-build set"]
+    compositor_ineligible_nodes: FxHashSet<AnimationSetKey>,
+
+    /// Transient tracking of nodes whose opacity track was already registered in `paint_info`.
+    #[ignore_malloc_size_of = "Transient per-build set"]
+    compositor_opacity_emitted: FxHashSet<AnimationSetKey>,
+
+    /// Transient count of ReferenceFrames created per node.
+    #[ignore_malloc_size_of = "Transient per-build map"]
+    compositor_transform_frames: FxHashMap<AnimationSetKey, usize>,
 }
 
 impl StackingContextTree {
@@ -238,7 +288,7 @@ impl StackingContextTree {
         ));
 
         let viewport_size = viewport_details.layout_size();
-        let paint_info = PaintDisplayListInfo::new(
+        let mut paint_info = PaintDisplayListInfo::new(
             viewport_details,
             scroll_area,
             pipeline_id,
@@ -249,6 +299,37 @@ impl StackingContextTree {
         );
 
         let root_scroll_node_id = paint_info.root_scroll_node_id;
+        let (viewport_snap_target_x, viewport_snap_target_y, viewport_writing_mode) =
+            if let Some(root_box_fragment) = fragment_tree.root_box_fragment() {
+                let root_style = root_box_fragment.style();
+                let root_wm = root_style.writing_mode;
+                let writing_mode = if root_wm.is_horizontal() && root_wm.is_bidi_ltr() {
+                    fragment_tree
+                        .body_fragment()
+                        .map(|body| body.style().writing_mode)
+                        .unwrap_or(root_wm)
+                } else {
+                    root_wm
+                };
+                let snap_info = scroll_snap_container_info_from_style(
+                    &root_style,
+                    viewport_size,
+                    writing_mode,
+                );
+                let target_x = (snap_info.x_strictness != ScrollSnapStrictness::None)
+                    .then_some(root_scroll_node_id);
+                let target_y = (snap_info.y_strictness != ScrollSnapStrictness::None)
+                    .then_some(root_scroll_node_id);
+                if snap_info.has_snapping() || snap_info.scroll_padding != SideOffsets2D::zero() {
+                    paint_info
+                        .scroll_tree
+                        .set_scroll_snap_info(root_scroll_node_id, snap_info);
+                }
+                (target_x, target_y, writing_mode)
+            } else {
+                (None, None, WritingMode::horizontal_tb())
+            };
+
         let cb_for_non_fixed_descendants = ContainingBlock::new(
             fragment_tree.initial_containing_block,
             root_scroll_node_id,
@@ -256,6 +337,9 @@ impl StackingContextTree {
             ClipId::INVALID,
             PhysicalVec::zero(),
             true,
+            viewport_snap_target_x,
+            viewport_snap_target_y,
+            viewport_writing_mode,
         );
         let cb_for_fixed_descendants = ContainingBlock::new(
             fragment_tree.initial_containing_block,
@@ -264,6 +348,9 @@ impl StackingContextTree {
             ClipId::INVALID,
             PhysicalVec::zero(),
             false,
+            None,
+            None,
+            WritingMode::horizontal_tb(),
         );
 
         // We need to specify all three containing blocks here, because absolute
@@ -278,12 +365,19 @@ impl StackingContextTree {
             for_absolute_and_fixed_descendants: &cb_for_fixed_descendants,
         };
 
+        let compositor_script_animations = snapshot_script_animations_for_pipeline(pipeline_id);
         let mut stacking_context_tree = Self {
             // This is just a temporary value that will be replaced once we have finished
             // building the tree.
             root_stacking_context: StackingContext::root(root_scroll_node_id),
             paint_info,
             clip_store: Default::default(),
+            compositor_active_nodes: Vec::new(),
+            compositor_script_animations,
+            compositor_extracted: FxHashMap::default(),
+            compositor_ineligible_nodes: FxHashSet::default(),
+            compositor_opacity_emitted: FxHashSet::default(),
+            compositor_transform_frames: FxHashMap::default(),
         };
 
         let mut root_stacking_context = StackingContext::root(root_scroll_node_id);
@@ -295,6 +389,35 @@ impl StackingContextTree {
                 &StackingContextParentInfo::default(),
             );
         }
+
+        // Collect all nodes verified as 100% compositor-bound and clear transient caches.
+        let mut verified = Vec::new();
+        for (key, maybe_extracted) in stacking_context_tree.compositor_extracted.drain() {
+            let Some(extracted) = maybe_extracted else {
+                continue;
+            };
+            if !extracted.covers_all_ticking
+                || stacking_context_tree.compositor_ineligible_nodes.contains(&key)
+            {
+                continue;
+            }
+            let opacity_ok = extracted.opacity.is_none()
+                || stacking_context_tree.compositor_opacity_emitted.contains(&key);
+            let transform_ok = extracted.transform.is_none()
+                || stacking_context_tree
+                    .compositor_transform_frames
+                    .get(&key)
+                    .copied()
+                    == Some(1);
+            if opacity_ok && transform_ok {
+                verified.push(key);
+            }
+        }
+        stacking_context_tree.compositor_active_nodes = verified;
+        stacking_context_tree.compositor_script_animations = None;
+        stacking_context_tree.compositor_ineligible_nodes.clear();
+        stacking_context_tree.compositor_opacity_emitted.clear();
+        stacking_context_tree.compositor_transform_frames.clear();
 
         root_stacking_context.sort();
         stacking_context_tree.root_stacking_context = root_stacking_context;
@@ -308,6 +431,47 @@ impl StackingContextTree {
         stacking_context_tree
     }
 
+    /// Mark an animated node ineligible for compositor offloading and strip any already-emitted
+    /// transform/opacity compositor bindings and descriptors.
+    fn mark_compositor_node_ineligible(
+        &mut self,
+        anim_key: &AnimationSetKey,
+        extracted: Option<&ExtractedNodeCompositorAnimations>,
+    ) {
+        self.compositor_ineligible_nodes.insert(anim_key.clone());
+        let (tr_key, op_key) = extracted
+            .or_else(|| {
+                self.compositor_extracted
+                    .get(anim_key)
+                    .and_then(|maybe| maybe.as_ref())
+            })
+            .map_or((None, None), |ex| {
+                (
+                    ex.transform.as_ref().map(|t| t.key),
+                    ex.opacity.as_ref().map(|o| o.key),
+                )
+            });
+        if let Some(tr_key) = tr_key {
+            self.paint_info
+                .compositor_transform_animations
+                .retain(|existing| existing.key != tr_key);
+            for node in &mut self.paint_info.scroll_tree.nodes {
+                if let SpatialTreeNodeInfo::ReferenceFrame(ref mut rf) = node.info
+                    && rf.transform_property_binding_key == Some(tr_key)
+                {
+                    rf.transform_property_binding_key = None;
+                }
+            }
+        }
+        if let Some(op_key) = op_key {
+            self.paint_info
+                .compositor_opacity_animations
+                .retain(|existing| existing.key != op_key);
+            self.compositor_opacity_emitted.remove(anim_key);
+        }
+    }
+
+    #[expect(clippy::too_many_arguments)]
     fn push_reference_frame(
         &mut self,
         origin: LayoutPoint,
@@ -316,6 +480,7 @@ impl StackingContextTree {
         transform_style: wr::TransformStyle,
         transform: LayoutTransform,
         kind: wr::ReferenceFrameKind,
+        transform_property_binding_key: Option<PropertyBindingKey<LayoutTransform>>,
     ) -> ScrollTreeNodeId {
         self.paint_info.scroll_tree.add_scroll_tree_node(
             Some(parent_scroll_node_id),
@@ -325,6 +490,7 @@ impl StackingContextTree {
                 transform_style,
                 transform: transform.into(),
                 kind,
+                transform_property_binding_key,
             }),
         )
     }
@@ -348,6 +514,7 @@ impl StackingContextTree {
                 touch_action,
                 offset: LayoutVector2D::zero(),
                 offset_changed: Cell::new(false),
+                scroll_snap_info: None,
             }),
         )
     }
@@ -490,6 +657,11 @@ pub struct StackingContext {
     /// Whether or not this [`StackingContext`] participates in a 3D rendering context.
     /// See <https://www.w3.org/TR/css-transforms-2/#3d-rendering-contexts>
     pub(crate) participates_in_a_3d_rendering_context: bool,
+
+    /// Optional WebRender dynamic float binding key and initial opacity when this stacking
+    /// context is driven off-main-thread by a compositor `opacity` animation/transition.
+    #[ignore_malloc_size_of = "webrender_api::PropertyBindingKey"]
+    pub(crate) opacity_property_binding: Option<(PropertyBindingKey<f32>, f32)>,
 }
 
 impl StackingContext {
@@ -506,6 +678,7 @@ impl StackingContext {
             container_timing_roots: None,
             reference_frame_info: None,
             participates_in_a_3d_rendering_context: false,
+            opacity_property_binding: None,
         }
     }
 
@@ -519,6 +692,7 @@ impl StackingContext {
         initializing_fragment: Arc<BoxFragment>,
         reference_frame_info: Option<StackingContextReferenceFrameInfo>,
         parent_info: &StackingContextParentInfo,
+        opacity_property_binding: Option<(PropertyBindingKey<f32>, f32)>,
     ) -> Self {
         let z_index = initializing_fragment
             .style()
@@ -536,6 +710,7 @@ impl StackingContext {
             reference_frame_info,
             participates_in_a_3d_rendering_context: parent_info
                 .participates_in_a_3d_rendering_context,
+            opacity_property_binding,
         }
     }
 
@@ -580,9 +755,13 @@ impl Fragment {
         containing_block_info: &ContainingBlockInfo,
         stacking_context: &mut StackingContext,
         parent_info: &StackingContextParentInfo,
-    ) {
+    ) -> bool {
         match self {
             Fragment::Box(fragment) | Fragment::Float(fragment) => {
+                let self_inherits_reset = fragment
+                    .style()
+                    .flags
+                    .contains(ComputedValueFlags::INHERITS_RESET_STYLE);
                 // Absolutely positioned elements are processed when their originating
                 // `Fragment::AbsoluteOrFixedPositionedPlaceholder` placeholder is
                 // processed.
@@ -592,7 +771,7 @@ impl Fragment {
                     .position
                     .is_absolutely_positioned()
                 {
-                    return;
+                    return self_inherits_reset;
                 }
 
                 let parent_info = match self {
@@ -605,11 +784,12 @@ impl Fragment {
                     containing_block_info,
                     stacking_context,
                     parent_info,
-                );
+                ) || self_inherits_reset
             },
             Fragment::LayoutRoot(..) => {
                 // These fragments are processed at their originating
                 // `Fragment::AbsoluteOrFixedPositionedPlaceholder` position.
+                false
             },
             Fragment::AbsoluteOrFixedPositionedPlaceholder(fragment) => {
                 let shared_fragment = fragment.borrow();
@@ -623,17 +803,15 @@ impl Fragment {
                     containing_block_info,
                     stacking_context,
                     &parent_info.without_text_decorations(),
-                );
+                )
             },
-            Fragment::Positioning(fragment) => {
-                fragment.build_stacking_context_tree(
-                    stacking_context_tree,
-                    containing_block_info,
-                    stacking_context,
-                    parent_info,
-                );
-            },
-            Fragment::Text(_) | Fragment::Image(_) | Fragment::IFrame(_) => {},
+            Fragment::Positioning(fragment) => fragment.build_stacking_context_tree(
+                stacking_context_tree,
+                containing_block_info,
+                stacking_context,
+                parent_info,
+            ),
+            Fragment::Text(_) | Fragment::Image(_) | Fragment::IFrame(_) => false,
         }
     }
 }
@@ -675,7 +853,7 @@ impl BoxFragment {
         containing_block_info: &ContainingBlockInfo,
         parent_stacking_context: &mut StackingContext,
         parent_info: &StackingContextParentInfo,
-    ) {
+    ) -> bool {
         let containing_block = containing_block_info.containing_block_for_box(self);
         let cumulative_containing_block = containing_block
             .rect
@@ -683,7 +861,7 @@ impl BoxFragment {
         self.set_cumulative_content_rect(&cumulative_containing_block);
 
         if self.base.flags.contains(FragmentFlags::IS_COLLAPSED) {
-            return;
+            return false;
         }
 
         self.clear_stacking_context_tree_traversal_data();
@@ -693,7 +871,74 @@ impl BoxFragment {
             containing_block_info,
             parent_stacking_context,
             parent_info,
-        );
+        )
+    }
+
+    fn animation_set_key(&self) -> Option<AnimationSetKey> {
+        let tag = self.base.tag?;
+        if tag.pseudo_element_chain.secondary.is_some() {
+            return None;
+        }
+        Some(AnimationSetKey::new(
+            tag.node,
+            tag.pseudo_element_chain.primary,
+        ))
+    }
+
+    fn extract_compositor_animations_if_needed(
+        &self,
+        stacking_context_tree: &mut StackingContextTree,
+        border_rect: &PhysicalRect<Au>,
+    ) -> Option<(AnimationSetKey, ExtractedNodeCompositorAnimations)> {
+        let anim_key = self.animation_set_key()?;
+        if stacking_context_tree
+            .compositor_ineligible_nodes
+            .contains(&anim_key)
+        {
+            return None;
+        }
+        if let Some(cached) = stacking_context_tree.compositor_extracted.get(&anim_key) {
+            return cached.clone().map(|ex| (anim_key, ex));
+        }
+
+        let extracted = stacking_context_tree
+            .compositor_script_animations
+            .as_ref()
+            .and_then(|(doc_anims, timeline_now, has_timeline)| {
+                let sets_guard = doc_anims.sets.read();
+                let element_set = sets_guard.get(&anim_key)?;
+                let style = self.style();
+                let flags = self.base.flags;
+                let has_effective_transform = style.has_effective_transform(flags);
+                let is_transformable = style.is_transformable(flags);
+                let before_delay_transform = if has_effective_transform {
+                    self.calculate_transform_matrix(border_rect)
+                } else {
+                    None
+                };
+                let (static_post_transform, transform_origin) =
+                    self.static_post_transform_and_origin(border_rect);
+                extract_compositor_animations_for_node(
+                    element_set,
+                    &**style,
+                    *timeline_now,
+                    *has_timeline,
+                    has_effective_transform,
+                    is_transformable,
+                    before_delay_transform,
+                    static_post_transform,
+                    transform_origin,
+                    Some((
+                        border_rect.size.width.to_f32_px(),
+                        border_rect.size.height.to_f32_px(),
+                    )),
+                )
+            });
+
+        stacking_context_tree
+            .compositor_extracted
+            .insert(anim_key.clone(), extracted.clone());
+        extracted.map(|ex| (anim_key, ex))
     }
 
     fn build_stacking_context_tree_maybe_creating_reference_frames(
@@ -703,28 +948,65 @@ impl BoxFragment {
         containing_block_info: &ContainingBlockInfo,
         parent_stacking_context: &mut StackingContext,
         parent_info: &StackingContextParentInfo,
-    ) {
-        let reference_frame_data =
-            match self.transform_reference_frame_data_if_necessary(&containing_block.rect) {
-                Some(reference_frame_data) => reference_frame_data,
-                None => {
-                    return self.build_stacking_context_tree_maybe_creating_stacking_context(
-                        stacking_context_tree,
-                        containing_block,
-                        containing_block_info,
-                        parent_stacking_context,
-                        None, /* reference_frame_info */
-                        parent_info,
-                    );
-                },
-            };
+    ) -> bool {
+        let abs_border_rect = self
+            .border_rect()
+            .translate(containing_block.rect.origin.to_vector());
+        let compositor =
+            self.extract_compositor_animations_if_needed(stacking_context_tree, &abs_border_rect);
+
+        let Some(mut reference_frame_data) =
+            self.transform_reference_frame_data_if_necessary(&containing_block.rect)
+        else {
+            return self.build_stacking_context_tree_maybe_creating_stacking_context(
+                stacking_context_tree,
+                containing_block,
+                containing_block_info,
+                parent_stacking_context,
+                None, /* reference_frame_info */
+                parent_info,
+            );
+        };
+
+        let mut transform_binding_key = None;
+        if let Some((ref anim_key, ref extracted)) = compositor
+            && let Some(ref tr_anim) = extracted.transform
+        {
+            let count = stacking_context_tree
+                .compositor_transform_frames
+                .entry(anim_key.clone())
+                .or_insert(0);
+            *count += 1;
+            if *count == 1 {
+                reference_frame_data.transform = tr_anim.initial_value;
+                transform_binding_key = Some(tr_anim.key);
+            } else {
+                stacking_context_tree.mark_compositor_node_ineligible(anim_key, Some(extracted));
+            }
+        }
 
         // <https://drafts.csswg.org/css-transforms/#transform-function-lists>
         // > If a transform function causes the current transformation matrix of an object
         // > to be non-invertible, the object and its content do not get displayed.
         if !reference_frame_data.transform.is_invertible() {
+            if let Some((ref anim_key, ref extracted)) = compositor {
+                stacking_context_tree.mark_compositor_node_ineligible(anim_key, Some(extracted));
+            }
             self.clear_stacking_context_tree_traversal_data_recursively();
-            return;
+            return false;
+        }
+
+        if let Some((ref anim_key, ref extracted)) = compositor
+            && let Some(ref tr_anim) = extracted.transform
+            && transform_binding_key == Some(tr_anim.key)
+            && !stacking_context_tree
+                .compositor_ineligible_nodes
+                .contains(anim_key)
+        {
+            stacking_context_tree
+                .paint_info
+                .compositor_transform_animations
+                .push(tr_anim.clone());
         }
 
         let style = self.style();
@@ -743,6 +1025,7 @@ impl BoxFragment {
             style.used_transform_style(self.base.flags).to_webrender(),
             reference_frame_data.transform,
             reference_frame_data.kind,
+            transform_binding_key,
         );
 
         // WebRender reference frames establish a new coordinate system at their
@@ -763,6 +1046,9 @@ impl BoxFragment {
             ClipId::INVALID,
             containing_block.accumulated_reference_frame_offset + reference_frame_offset,
             false,
+            containing_block.snap_target_x,
+            containing_block.snap_target_y,
+            containing_block.snap_container_writing_mode,
         );
         let new_containing_block_info =
             containing_block_info.new_for_non_absolute_descendants(&adjusted_containing_block);
@@ -779,7 +1065,7 @@ impl BoxFragment {
             parent_stacking_context,
             Some(reference_frame_info),
             parent_info,
-        );
+        )
     }
 
     fn build_stacking_context_tree_maybe_creating_stacking_context(
@@ -790,18 +1076,55 @@ impl BoxFragment {
         parent_stacking_context: &mut StackingContext,
         reference_frame_info: Option<StackingContextReferenceFrameInfo>,
         parent_info: &StackingContextParentInfo,
-    ) {
+    ) -> bool {
         let with_style = &self.with_style();
         let style = with_style.style();
-        let Some(stacking_context_type) = self.stacking_context_type() else {
-            with_style.build_stacking_context_tree_for_children(
+        let self_inherits_reset = style
+            .flags
+            .contains(ComputedValueFlags::INHERITS_RESET_STYLE);
+        let opacity_binding = self.animation_set_key().and_then(|anim_key| {
+            if stacking_context_tree
+                .compositor_ineligible_nodes
+                .contains(&anim_key)
+            {
+                return None;
+            }
+            let op_anim = stacking_context_tree
+                .compositor_extracted
+                .get(&anim_key)?
+                .as_ref()?
+                .opacity
+                .as_ref()?
+                .clone();
+            if stacking_context_tree
+                .compositor_opacity_emitted
+                .insert(anim_key)
+            {
+                stacking_context_tree
+                    .paint_info
+                    .compositor_opacity_animations
+                    .push(op_anim.clone());
+            }
+            Some((op_anim.key, op_anim.initial_value))
+        });
+
+        let stacking_context_type = if opacity_binding.is_some() {
+            Some(StackingContextType::StackingContext)
+        } else {
+            self.stacking_context_type()
+        };
+        let Some(stacking_context_type) = stacking_context_type else {
+            let child_inherits_reset = with_style.build_stacking_context_tree_for_children(
                 stacking_context_tree,
                 containing_block,
                 containing_block_info,
                 parent_stacking_context,
                 parent_info,
             );
-            return;
+            if child_inherits_reset && let Some(anim_key) = self.animation_set_key() {
+                stacking_context_tree.mark_compositor_node_ineligible(&anim_key, None);
+            }
+            return self_inherits_reset || child_inherits_reset;
         };
 
         let new_scroll_frame_size = containing_block_info
@@ -815,23 +1138,52 @@ impl BoxFragment {
             containing_block.established_scroll_frame,
         );
 
-        let clip_id = with_style.build_clip_frame_if_necessary(
+        let scroll_node_id = spatial_id.unwrap_or(containing_block.scroll_node_id);
+        let css_clip_id = with_style.build_clip_frame_if_necessary(
             stacking_context_tree,
-            spatial_id.unwrap_or(containing_block.scroll_node_id),
+            scroll_node_id,
             containing_block.clip_id,
             &containing_block.rect,
         );
+
+        let fixed_cb = containing_block_info.for_absolute_and_fixed_descendants;
+        let updated_fixed_cb = css_clip_id
+            .filter(|_| !style.establishes_containing_block_for_all_descendants(self.base.flags))
+            .and_then(|css_clip_id| {
+                // CSS `clip` applies to all DOM descendants including `position: fixed`,
+                // without inheriting intermediate `overflow` clips from `containing_block`.
+                let fixed_clip_id = if containing_block.clip_id == fixed_cb.clip_id {
+                    Some(css_clip_id)
+                } else {
+                    with_style.build_clip_frame_if_necessary(
+                        stacking_context_tree,
+                        scroll_node_id,
+                        fixed_cb.clip_id,
+                        &containing_block.rect,
+                    )
+                };
+                fixed_clip_id.map(|clip_id| ContainingBlock {
+                    clip_id,
+                    ..*fixed_cb
+                })
+            });
+        let containing_block_info = match &updated_fixed_cb {
+            Some(updated_fixed_cb) => {
+                &containing_block_info.with_for_absolute_and_fixed_descendants(updated_fixed_cb)
+            },
+            None => containing_block_info,
+        };
 
         let clip_id = stacking_context_tree
             .clip_store
             .add_for_clip_path(
                 &style.get_svg().clip_path,
-                spatial_id.unwrap_or(containing_block.scroll_node_id),
-                clip_id.unwrap_or(containing_block.clip_id),
+                scroll_node_id,
+                css_clip_id.unwrap_or(containing_block.clip_id),
                 with_style,
                 containing_block.rect.origin,
             )
-            .or(clip_id);
+            .or(css_clip_id);
 
         let containing_block = if clip_id.is_some() || spatial_id.is_some() {
             if let Some(clip_id) = clip_id {
@@ -858,14 +1210,21 @@ impl BoxFragment {
             box_fragment,
             reference_frame_info,
             parent_info,
+            opacity_binding,
         );
-        with_style.build_stacking_context_tree_for_children(
+        let child_inherits_reset = with_style.build_stacking_context_tree_for_children(
             stacking_context_tree,
             containing_block,
             containing_block_info,
             &mut child_stacking_context,
             parent_info,
         );
+        if child_inherits_reset {
+            child_stacking_context.opacity_property_binding = None;
+            if let Some(anim_key) = self.animation_set_key() {
+                stacking_context_tree.mark_compositor_node_ineligible(&anim_key, None);
+            }
+        }
 
         let mut stolen_children = vec![];
         if stacking_context_type != StackingContextType::StackingContext {
@@ -881,6 +1240,7 @@ impl BoxFragment {
         parent_stacking_context
             .children
             .append(&mut stolen_children);
+        self_inherits_reset || child_inherits_reset
     }
 }
 
@@ -892,7 +1252,7 @@ impl BoxFragmentWithStyle<'_> {
         containing_block_info: &ContainingBlockInfo,
         stacking_context: &mut StackingContext,
         parent_info: &StackingContextParentInfo,
-    ) {
+    ) -> bool {
         let style = self.style();
         let establishes_containing_block_for_all_descendants =
             style.establishes_containing_block_for_all_descendants(self.base.flags);
@@ -902,6 +1262,8 @@ impl BoxFragmentWithStyle<'_> {
         let original_scroll_node_id = containing_block.scroll_node_id;
         let mut new_scroll_node_id = original_scroll_node_id;
         self.spatial_tree_node.set(Some(new_scroll_node_id));
+
+        self.register_snap_area_if_necessary(stacking_context_tree, containing_block);
 
         // We want to build the scroll frame after the background and border, because
         // they shouldn't scroll with the rest of the box content.
@@ -915,6 +1277,9 @@ impl BoxFragmentWithStyle<'_> {
         if established_scroll_frame && !self.base.is_anonymous() {
             established_scroll_frame = false;
         }
+        let mut snap_target_x = containing_block.snap_target_x;
+        let mut snap_target_y = containing_block.snap_target_y;
+        let mut snap_container_writing_mode = containing_block.snap_container_writing_mode;
         let mut new_clip_id = containing_block.clip_id;
         if let Some(overflow_frame_data) = self.build_overflow_frame_if_necessary(
             stacking_context_tree,
@@ -930,6 +1295,23 @@ impl BoxFragmentWithStyle<'_> {
                 new_scroll_frame_size = Some(scroll_frame_data.scroll_frame_rect.size());
                 established_scroll_frame = true;
                 self.set_generated_scroll_tree_node_id(new_scroll_node_id);
+
+                let snap_info = scroll_snap_container_info_from_style(
+                    style,
+                    scroll_frame_data.scroll_frame_rect.size(),
+                    style.writing_mode,
+                );
+                snap_target_x = (snap_info.x_strictness != ScrollSnapStrictness::None)
+                    .then_some(new_scroll_node_id);
+                snap_target_y = (snap_info.y_strictness != ScrollSnapStrictness::None)
+                    .then_some(new_scroll_node_id);
+                snap_container_writing_mode = style.writing_mode;
+                if snap_info.has_snapping() || snap_info.scroll_padding != SideOffsets2D::zero() {
+                    stacking_context_tree
+                        .paint_info
+                        .scroll_tree
+                        .set_scroll_snap_info(new_scroll_node_id, snap_info);
+                }
             }
         }
 
@@ -951,6 +1333,9 @@ impl BoxFragmentWithStyle<'_> {
             new_clip_id,
             containing_block.accumulated_reference_frame_offset,
             established_scroll_frame,
+            snap_target_x,
+            snap_target_y,
+            snap_container_writing_mode,
         );
 
         // Create a new `ContainingBlockInfo` for descendants depending on
@@ -966,15 +1351,113 @@ impl BoxFragmentWithStyle<'_> {
                 .new_for_non_absolute_descendants(&containing_block_for_descendants)
         };
 
+        let mut descendant_inherits_reset = false;
         let parent_info_for_children = parent_info.for_children(self, new_perspective_node);
         for child in &self.children {
-            child.build_stacking_context_tree(
+            descendant_inherits_reset |= child.build_stacking_context_tree(
                 stacking_context_tree,
                 &new_containing_block_info,
                 stacking_context,
                 &parent_info_for_children,
             );
         }
+        descendant_inherits_reset
+    }
+
+    fn register_snap_area_if_necessary(
+        &self,
+        stacking_context_tree: &mut StackingContextTree,
+        containing_block: &ContainingBlock,
+    ) {
+        if self.base.is_anonymous() ||
+            self.base.flags.contains(FragmentFlags::IS_ROOT_ELEMENT) ||
+            (containing_block.snap_target_x.is_none() && containing_block.snap_target_y.is_none())
+        {
+            return;
+        }
+
+        let style = self.style();
+        let align = style.get_box().scroll_snap_align;
+        if align.is_none() {
+            return;
+        }
+
+        let (mut align_x, mut align_y) =
+            resolve_snap_alignments(&align, containing_block.snap_container_writing_mode);
+        let target_x = containing_block
+            .snap_target_x
+            .filter(|_| align_x != ScrollSnapAxisAlignment::None);
+        let target_y = containing_block
+            .snap_target_y
+            .filter(|_| align_y != ScrollSnapAxisAlignment::None);
+        if target_x.is_none() {
+            align_x = ScrollSnapAxisAlignment::None;
+        }
+        if target_y.is_none() {
+            align_y = ScrollSnapAxisAlignment::None;
+        }
+        let Some(target_node_id) = target_x.or(target_y) else {
+            return;
+        };
+
+        let mut rect = self
+            .border_rect()
+            .translate(containing_block.rect.origin.to_vector())
+            .to_webrender();
+
+        let mut current_id = containing_block.scroll_node_id;
+        while current_id != target_node_id {
+            let node = stacking_context_tree
+                .paint_info
+                .scroll_tree
+                .get_node(current_id);
+            if let SpatialTreeNodeInfo::ReferenceFrame(ref rf) = node.info {
+                rect = match rf.transform {
+                    FastLayoutTransform::Offset(offset) => rect.translate(offset),
+                    FastLayoutTransform::Transform { transform, .. } => {
+                        let Some(transformed) = transform.outer_transformed_rect(&rect.to_rect())
+                        else {
+                            return;
+                        };
+                        transformed.to_box2d()
+                    },
+                }
+                .translate(rf.origin.to_vector());
+            }
+            let Some(parent_id) = node.parent else {
+                return;
+            };
+            current_id = parent_id;
+        }
+
+        let SpatialTreeNodeInfo::Scroll(ref container_info) = stacking_context_tree
+            .paint_info
+            .scroll_tree
+            .get_node(target_node_id)
+            .info
+        else {
+            return;
+        };
+        rect = rect.translate(-container_info.clip_rect.min.to_vector());
+
+        let margin = style.get_margin();
+        let min_x = rect.min.x - margin.scroll_margin_left.px();
+        let min_y = rect.min.y - margin.scroll_margin_top.px();
+        let max_x = rect.max.x + margin.scroll_margin_right.px();
+        let max_y = rect.max.y + margin.scroll_margin_bottom.px();
+        let area = ScrollSnapArea {
+            rect: LayoutRect::from_origin_and_size(
+                LayoutPoint::new(min_x, min_y),
+                LayoutSize::new((max_x - min_x).max(0.0), (max_y - min_y).max(0.0)),
+            ),
+            align_x,
+            align_y,
+            stop: style.get_box().scroll_snap_stop.into(),
+        };
+        stacking_context_tree
+            .paint_info
+            .scroll_tree
+            .add_snap_area(target_node_id, area);
     }
 
     fn build_perspective_frame_if_necessary(
@@ -1024,6 +1507,7 @@ impl BoxFragmentWithStyle<'_> {
             wr::ReferenceFrameKind::Perspective {
                 scrolling_relative_to,
             },
+            None,
         ))
     }
 
@@ -1230,7 +1714,6 @@ impl BoxFragment {
             offsets.bottom.map(|v| v.to_used_value(scroll_frame_height)),
             offsets.left.map(|v| v.to_used_value(scroll_frame_width)),
         );
-        self.set_resolved_sticky_insets(offsets);
 
         if scroll_frame_size.is_none() {
             return None;
@@ -1381,13 +1864,13 @@ impl BoxFragment {
         })
     }
 
-    /// Returns the 4D matrix representing this fragment's transform.
-    pub fn calculate_transform_matrix(
+    /// Compute the static individual-transform post-matrix (`rotate * scale * translate`)
+    /// and resolved `transform-origin` in CSS pixels for this fragment's border box.
+    fn static_post_transform_and_origin(
         &self,
         border_rect: &Rect<Au, CSSPixel>,
-    ) -> Option<LayoutTransform> {
+    ) -> (LayoutTransform, [f32; 3]) {
         let style = self.style();
-        let list = &style.get_box().transform;
         let length_rect = au_rect_to_length_rect(border_rect);
         // https://drafts.csswg.org/css-transforms-2/#individual-transforms
         let rotate = match style.get_rotate() {
@@ -1413,10 +1896,7 @@ impl BoxFragment {
         };
 
         let angle = euclid::Angle::radians(rotate.3.radians());
-        let transform_base = list
-            .to_transform_3d_matrix(Some(&length_rect.to_untyped()))
-            .ok()?;
-        let transform = LayoutTransform::from_untyped(&transform_base.0)
+        let static_post = LayoutTransform::identity()
             .then_rotate(rotate.0, rotate.1, rotate.2, angle)
             .then_scale(scale.0, scale.1, scale.2)
             .then(&translation);
@@ -1432,7 +1912,26 @@ impl BoxFragment {
             .to_f32_px();
         let transform_origin_z = transform_origin.depth.px();
 
-        Some(transform.change_basis(transform_origin_x, transform_origin_y, transform_origin_z))
+        (
+            static_post,
+            [transform_origin_x, transform_origin_y, transform_origin_z],
+        )
+    }
+
+    /// Returns the 4D matrix representing this fragment's transform.
+    pub fn calculate_transform_matrix(
+        &self,
+        border_rect: &Rect<Au, CSSPixel>,
+    ) -> Option<LayoutTransform> {
+        let style = self.style();
+        let list = &style.get_box().transform;
+        let length_rect = au_rect_to_length_rect(border_rect);
+        let transform_base = list
+            .to_transform_3d_matrix(Some(&length_rect.to_untyped()))
+            .ok()?;
+        let (static_post, origin) = self.static_post_transform_and_origin(border_rect);
+        let transform = LayoutTransform::from_untyped(&transform_base.0).then(&static_post);
+        Some(transform.change_basis(origin[0], origin[1], origin[2]))
     }
 
     /// Returns the 4D matrix representing this fragment's perspective.
@@ -1502,7 +2001,7 @@ impl PositioningFragment {
         containing_block_info: &ContainingBlockInfo,
         stacking_context: &mut StackingContext,
         parent_info: &StackingContextParentInfo,
-    ) {
+    ) -> bool {
         let containing_block = containing_block_info.for_non_absolute_descendants;
         let cumulative_containing_block = containing_block
             .rect
@@ -1517,14 +2016,16 @@ impl PositioningFragment {
         let new_containing_block_info =
             containing_block_info.new_for_non_absolute_descendants(&new_containing_block);
 
+        let mut descendant_inherits_reset = false;
         for child in &self.children {
-            child.build_stacking_context_tree(
+            descendant_inherits_reset |= child.build_stacking_context_tree(
                 stacking_context_tree,
                 &new_containing_block_info,
                 stacking_context,
                 parent_info,
             );
         }
+        descendant_inherits_reset
     }
 }
 
@@ -1533,4 +2034,113 @@ pub(crate) fn au_rect_to_length_rect(rect: &Rect<Au, CSSPixel>) -> Rect<Length, 
         Point2D::new(rect.origin.x.into(), rect.origin.y.into()),
         Size2D::new(rect.size.width.into(), rect.size.height.into()),
     )
+}
+
+fn scroll_snap_container_info_from_style(
+    style: &ComputedValues,
+    snapport_size: LayoutSize,
+    writing_mode: WritingMode,
+) -> ScrollSnapContainerInfo {
+    let snap_type = style.get_box().scroll_snap_type;
+    let (x_strictness, y_strictness) = if snap_type.is_none() {
+        (ScrollSnapStrictness::None, ScrollSnapStrictness::None)
+    } else {
+        let strictness = ScrollSnapStrictness::from(snap_type.strictness());
+        match snap_type.axis() {
+            ScrollSnapAxis::X => (strictness, ScrollSnapStrictness::None),
+            ScrollSnapAxis::Y => (ScrollSnapStrictness::None, strictness),
+            ScrollSnapAxis::Both => (strictness, strictness),
+            ScrollSnapAxis::Inline => {
+                if writing_mode.is_horizontal() {
+                    (strictness, ScrollSnapStrictness::None)
+                } else {
+                    (ScrollSnapStrictness::None, strictness)
+                }
+            },
+            ScrollSnapAxis::Block => {
+                if writing_mode.is_horizontal() {
+                    (ScrollSnapStrictness::None, strictness)
+                } else {
+                    (strictness, ScrollSnapStrictness::None)
+                }
+            },
+        }
+    };
+
+    let padding = style.get_padding();
+    let width_au = Au::from_f32_px(snapport_size.width);
+    let height_au = Au::from_f32_px(snapport_size.height);
+    let scroll_padding = SideOffsets2D::new(
+        padding
+            .scroll_padding_top
+            .to_used_value(height_au)
+            .unwrap_or_default()
+            .to_f32_px(),
+        padding
+            .scroll_padding_right
+            .to_used_value(width_au)
+            .unwrap_or_default()
+            .to_f32_px(),
+        padding
+            .scroll_padding_bottom
+            .to_used_value(height_au)
+            .unwrap_or_default()
+            .to_f32_px(),
+        padding
+            .scroll_padding_left
+            .to_used_value(width_au)
+            .unwrap_or_default()
+            .to_f32_px(),
+    );
+
+    ScrollSnapContainerInfo {
+        x_strictness,
+        y_strictness,
+        scroll_padding,
+        snap_areas: Vec::new(),
+    }
+}
+
+fn resolve_snap_alignments(
+    align: &ScrollSnapAlign,
+    container_writing_mode: WritingMode,
+) -> (ScrollSnapAxisAlignment, ScrollSnapAxisAlignment) {
+    let map_keyword = |keyword: ScrollSnapAlignKeyword, start_is_min: bool| match keyword {
+        ScrollSnapAlignKeyword::None => ScrollSnapAxisAlignment::None,
+        ScrollSnapAlignKeyword::Center => ScrollSnapAxisAlignment::Center,
+        ScrollSnapAlignKeyword::Start => {
+            if start_is_min {
+                ScrollSnapAxisAlignment::Start
+            } else {
+                ScrollSnapAxisAlignment::End
+            }
+        },
+        ScrollSnapAlignKeyword::End => {
+            if start_is_min {
+                ScrollSnapAxisAlignment::End
+            } else {
+                ScrollSnapAxisAlignment::Start
+            }
+        },
+    };
+
+    if container_writing_mode.is_horizontal() {
+        let x_start_is_min =
+            container_writing_mode.inline_start_physical_side() == PhysicalSide::Left;
+        let y_start_is_min =
+            container_writing_mode.block_start_physical_side() == PhysicalSide::Top;
+        (
+            map_keyword(align.inline(), x_start_is_min),
+            map_keyword(align.block(), y_start_is_min),
+        )
+    } else {
+        let x_start_is_min =
+            container_writing_mode.block_start_physical_side() == PhysicalSide::Left;
+        let y_start_is_min =
+            container_writing_mode.inline_start_physical_side() == PhysicalSide::Top;
+        (
+            map_keyword(align.block(), x_start_is_min),
+            map_keyword(align.inline(), y_start_is_min),
+        )
+    }
 }

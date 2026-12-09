@@ -23,8 +23,8 @@ use crate::dom::bindings::root::{Dom, DomRoot, LayoutDom, MutNullableDom};
 use crate::dom::css::cssstyledeclaration::{
     CSSModificationAccess, CSSStyleDeclaration, CSSStyleOwner,
 };
-use crate::dom::document::Document;
 use crate::dom::document::focus::FocusableArea;
+use crate::dom::document::{Document, RenderingUpdateReason};
 use crate::dom::domstringmap::DOMStringMap;
 use crate::dom::element::attributes::storage::AttrRef;
 use crate::dom::element::{AttributeMutation, Element};
@@ -40,6 +40,7 @@ use crate::dom::svg::svgpathelement::SVGPathElement;
 use crate::dom::svg::svgrectelement::SVGRectElement;
 use crate::dom::svg::svgsvgelement::SVGSVGElement;
 use crate::dom::svg::svgsymbolelement::SVGSymbolElement;
+use crate::dom::svg::svguseelement::SVGUseElement;
 
 #[dom_struct]
 pub(crate) struct SVGElement {
@@ -91,15 +92,27 @@ impl SVGElement {
         self.upcast::<Element>()
     }
 
-    fn invalidate_enclosing_svgs(&self, no_gc: &NoGC) {
+    fn invalidate_enclosing_svgs_inner(&self, no_gc: &NoGC, force: bool) {
         for ancestor in self
             .upcast::<Node>()
             .inclusive_ancestors_unrooted(no_gc, ShadowIncluding::No)
         {
             if let Some(svg) = ancestor.downcast::<SVGSVGElement>() {
-                svg.mark_subtree_dirty(no_gc);
+                if force {
+                    svg.force_dirty_for_reserialization(no_gc);
+                } else {
+                    svg.mark_subtree_dirty(no_gc);
+                }
             }
         }
+    }
+
+    pub(crate) fn invalidate_enclosing_svgs(&self, no_gc: &NoGC) {
+        self.invalidate_enclosing_svgs_inner(no_gc, false);
+    }
+
+    pub(crate) fn force_invalidate_enclosing_svgs(&self, no_gc: &NoGC) {
+        self.invalidate_enclosing_svgs_inner(no_gc, true);
     }
 }
 
@@ -130,6 +143,12 @@ impl VirtualMethods for SVGElement {
             }
         }
         self.invalidate_enclosing_svgs(cx.no_gc());
+        let doc = self.owner_document();
+        if doc.has_resize_observers() {
+            doc.add_rendering_update_reason(
+                RenderingUpdateReason::ResizeObserverStartedObservingTarget,
+            );
+        }
     }
 
     fn children_changed(&self, cx: &mut JSContext, mutation: &ChildrenMutation) {
@@ -140,6 +159,7 @@ impl VirtualMethods for SVGElement {
     }
 
     fn attribute_affects_presentational_hints(&self, attr: AttrRef<'_>) -> bool {
+        let is_root_svg = self.is::<SVGSVGElement>();
         matches!(
             attr.local_name(),
             &local_name!("fill") |
@@ -153,6 +173,22 @@ impl VirtualMethods for SVGElement {
                 &local_name!("stroke-dashoffset") |
                 &local_name!("stroke-miterlimit") |
                 &local_name!("stroke-opacity") |
+                &local_name!("stop-color") |
+                &local_name!("stop-opacity") |
+                &local_name!("flood-color") |
+                &local_name!("flood-opacity") |
+                &local_name!("lighting-color") |
+                &local_name!("vector-effect") |
+                &local_name!("clip-rule") |
+                &local_name!("paint-order") |
+                &local_name!("text-anchor") |
+                &local_name!("shape-rendering") |
+                &local_name!("color-interpolation") |
+                &local_name!("color-interpolation-filters") |
+                &local_name!("marker-start") |
+                &local_name!("marker-mid") |
+                &local_name!("marker-end") |
+                &local_name!("clip-path") |
                 &local_name!("display") |
                 &local_name!("visibility") |
                 &local_name!("opacity") |
@@ -163,13 +199,19 @@ impl VirtualMethods for SVGElement {
                 &local_name!("ry") |
                 &local_name!("x") |
                 &local_name!("y") |
+                &local_name!("x1") |
+                &local_name!("y1") |
+                &local_name!("x2") |
+                &local_name!("y2") |
+                &local_name!("points") |
+                &local_name!("font-size") |
                 &local_name!("width") |
                 &local_name!("height") |
                 &local_name!("d")
-        ) || self
-            .super_type()
-            .unwrap()
-            .attribute_affects_presentational_hints(attr)
+        ) || (!is_root_svg && attr.local_name() == &local_name!("mask")) ||
+            self.super_type()
+                .unwrap()
+                .attribute_affects_presentational_hints(attr)
     }
 }
 
@@ -188,20 +230,30 @@ impl SVGElementMethods<crate::DomTypeHolder> for SVGElement {
 
     /// <https://svgwg.org/svg2-draft/types.html#__svg__SVGElement__ownerSVGElement>
     fn GetOwnerSVGElement(&self) -> Option<DomRoot<SVGSVGElement>> {
-        self.upcast::<Node>()
-            .ancestors()
-            .find_map(|ancestor| ancestor.downcast::<SVGSVGElement>().map(DomRoot::from_ref))
+        for ancestor in self.upcast::<Node>().ancestors() {
+            let svg_element = ancestor.downcast::<SVGElement>()?;
+            if svg_element.as_element().local_name() == &local_name!("foreignObject") {
+                return None;
+            }
+            if let Some(svg) = ancestor.downcast::<SVGSVGElement>() {
+                return Some(DomRoot::from_ref(svg));
+            }
+        }
+        None
     }
 
     /// <https://svgwg.org/svg2-draft/types.html#__svg__SVGElement__viewportElement>
     fn GetViewportElement(&self) -> Option<DomRoot<SVGElement>> {
-        self.upcast::<Node>().ancestors().find_map(|ancestor| {
-            if ancestor.is::<SVGSVGElement>() || ancestor.is::<SVGSymbolElement>() {
-                ancestor.downcast::<SVGElement>().map(DomRoot::from_ref)
-            } else {
-                None
+        for ancestor in self.upcast::<Node>().ancestors() {
+            let svg_element = ancestor.downcast::<SVGElement>()?;
+            if svg_element.as_element().local_name() == &local_name!("foreignObject") {
+                return None;
             }
-        })
+            if ancestor.is::<SVGSVGElement>() || ancestor.is::<SVGSymbolElement>() {
+                return Some(DomRoot::from_ref(svg_element));
+            }
+        }
+        None
     }
 
     /// <https://html.spec.whatwg.org/multipage/#the-style-attribute>
@@ -329,8 +381,7 @@ impl<'dom> LayoutDom<'dom, SVGElement> {
             }
         }
         let url_data = UrlExtraData(document.url_for_layout().get_arc());
-        let parsing_mode =
-            ParsingMode::ALLOW_UNITLESS_LENGTH | ParsingMode::ALLOW_ALL_NUMERIC_VALUES;
+        let parsing_mode = ParsingMode::ALLOW_UNITLESS_LENGTH;
         let parser_context = ParserContext::new(
             Origin::Author,
             &url_data,
@@ -412,6 +463,112 @@ impl<'dom> LayoutDom<'dom, SVGElement> {
         );
         self.parse_svg_attribute(
             &parser_context,
+            "stop-color",
+            longhands::stop_color::parse_declared,
+            push,
+        );
+        self.parse_svg_attribute(
+            &parser_context,
+            "stop-opacity",
+            longhands::stop_opacity::parse_declared,
+            push,
+        );
+        self.parse_svg_attribute(
+            &parser_context,
+            "flood-color",
+            longhands::flood_color::parse_declared,
+            push,
+        );
+        self.parse_svg_attribute(
+            &parser_context,
+            "flood-opacity",
+            longhands::flood_opacity::parse_declared,
+            push,
+        );
+        self.parse_svg_attribute(
+            &parser_context,
+            "lighting-color",
+            longhands::lighting_color::parse_declared,
+            push,
+        );
+        self.parse_svg_attribute(
+            &parser_context,
+            "vector-effect",
+            longhands::vector_effect::parse_declared,
+            push,
+        );
+        self.parse_svg_attribute(
+            &parser_context,
+            "clip-rule",
+            longhands::clip_rule::parse_declared,
+            push,
+        );
+        self.parse_svg_attribute(
+            &parser_context,
+            "paint-order",
+            longhands::paint_order::parse_declared,
+            push,
+        );
+        self.parse_svg_attribute(
+            &parser_context,
+            "text-anchor",
+            longhands::text_anchor::parse_declared,
+            push,
+        );
+        self.parse_svg_attribute(
+            &parser_context,
+            "shape-rendering",
+            longhands::shape_rendering::parse_declared,
+            push,
+        );
+        self.parse_svg_attribute(
+            &parser_context,
+            "color-interpolation",
+            longhands::color_interpolation::parse_declared,
+            push,
+        );
+        self.parse_svg_attribute(
+            &parser_context,
+            "color-interpolation-filters",
+            longhands::color_interpolation_filters::parse_declared,
+            push,
+        );
+        self.parse_svg_attribute(
+            &parser_context,
+            "marker-start",
+            longhands::marker_start::parse_declared,
+            push,
+        );
+        self.parse_svg_attribute(
+            &parser_context,
+            "marker-mid",
+            longhands::marker_mid::parse_declared,
+            push,
+        );
+        self.parse_svg_attribute(
+            &parser_context,
+            "marker-end",
+            longhands::marker_end::parse_declared,
+            push,
+        );
+        self.parse_svg_attribute(
+            &parser_context,
+            "clip-path",
+            longhands::clip_path::parse_declared,
+            push,
+        );
+        // Only map `mask` on SVG descendants; mapping it on outer `<svg>` causes CSS
+        // layout masking to treat internal `url(#id)` references as external CSS images.
+        if !element.is::<SVGSVGElement>() {
+            self.parse_svg_attribute(
+                &parser_context,
+                "mask",
+                longhands::mask_image::parse_declared,
+                push,
+            );
+        }
+        self.parse_svg_attribute(
+            &parser_context,
             "display",
             longhands::display::parse_declared,
             push,
@@ -463,7 +620,10 @@ impl<'dom> LayoutDom<'dom, SVGElement> {
             self.parse_svg_attribute(&parser_context, "ry", longhands::ry::parse_declared, push);
         }
         // <image>: https://svgwg.org/svg2-draft/embedded.html#ImageElement
-        if element.downcast::<SVGImageElement>().is_some() {
+        // <use>: https://svgwg.org/svg2-draft/struct.html#UseElement
+        if element.downcast::<SVGImageElement>().is_some() ||
+            element.downcast::<SVGUseElement>().is_some()
+        {
             self.parse_svg_attribute(&parser_context, "x", longhands::x::parse_declared, push);
             self.parse_svg_attribute(&parser_context, "y", longhands::y::parse_declared, push);
             self.parse_svg_attribute(
@@ -493,7 +653,9 @@ impl<'dom> LayoutDom<'dom, SVGElement> {
                         push(property);
                     }
                 } else {
-                    let wrapped = format!("path(\"{}\")", value);
+                    let mut wrapped = String::from("path(");
+                    let _ = cssparser::serialize_string(value, &mut wrapped);
+                    wrapped.push(')');
                     let mut parser = cssparser::Parser::new(&wrapped);
                     if let Ok(property) = parser.parse_entirely(|parse_input| {
                         longhands::d::parse_declared(&parser_context, parse_input)

@@ -8,6 +8,7 @@ use std::cell::{Cell, OnceCell, RefCell};
 use std::collections::HashMap;
 use std::fmt::Debug;
 use std::rc::Rc;
+use std::sync::atomic::Ordering;
 use std::sync::{Arc, LazyLock};
 
 use accesskit::{ActionRequest, Node};
@@ -17,31 +18,34 @@ use embedder_traits::{
     EmbedderMsg, ScriptToEmbedderChan, Theme, UntrustedNodeAddress, ViewportDetails,
 };
 use encoding_rs::ISO_8859_8;
-use euclid::{Point2D, Rect, Scale, Size2D};
+use euclid::default::Size2D as UntypedSize2D;
+use euclid::{Point2D, Rect, Scale, SideOffsets2D, Size2D};
 use fonts::{FontContext, FontContextWebFontMethods};
 use fonts_traits::{StylesheetWebFontLoadFinishedCallback, WebFontSetDifference};
 use icu_locale_core::subtags::Language;
 use layout_api::{
     AccessibilityActionRequest, AccessibilityDamage, AxesOverflow, BoxAreaType, CSSPixelRectVec,
-    ContainerTimingRecord, DangerousStyleNode, HitTestFlags, HitTestResult, IFrameSizes, Layout,
-    LayoutConfig, LayoutDamage, LayoutElement, LayoutFactory, LayoutNode, NodeRenderingType,
-    OffsetParentResponse, PhysicalSides, QueryMsg, ReflowGoal, ReflowPhasesRun, ReflowRequest,
-    ReflowRequestAccessibility, ReflowRequestRestyle, ReflowResult, ReflowStatistics,
-    ScrollContainerQueryFlags, ScrollContainerResponse, SegmentGranularity, TrustedNodeAddress,
-    with_layout_state,
+    ContainerTimingRecord, DangerousStyleNode, FragmentType, HitTestFlags, HitTestResult,
+    IFrameSizes, Layout, LayoutConfig, LayoutDamage, LayoutElement, LayoutFactory, LayoutNode,
+    NodeRenderingType, OffsetParentResponse, PhysicalSides, QueryMsg, ReflowGoal, ReflowPhasesRun,
+    ReflowRequest, ReflowRequestAccessibility, ReflowRequestRestyle, ReflowResult,
+    ReflowStatistics, ScrollContainerQueryFlags, ScrollContainerResponse, SegmentGranularity,
+    TrustedNodeAddress, combine_id_with_fragment_type, with_layout_state,
 };
 use log::{debug, warn};
 use malloc_size_of::{MallocConditionalSizeOf, MallocSizeOf, MallocSizeOfOps};
 use net_traits::image_cache::ImageCache;
 use paint_api::CrossProcessPaintApi;
-use paint_api::display_list::{AxesScrollSensitivity, PaintDisplayListInfo, ScrollType};
+use paint_api::display_list::{
+    AxesScrollSensitivity, PaintDisplayListInfo, ScrollType, SnapScrollIntent,
+};
 use parking_lot::{Mutex, RwLock};
 use profile_traits::mem::{Report, ReportKind};
 use profile_traits::time::{
     self as profile_time, TimerMetadata, TimerMetadataFrameType, TimerMetadataReflowType,
 };
 use profile_traits::{path, time_profile};
-use rustc_hash::FxHashMap;
+use rustc_hash::{FxHashMap, FxHashSet};
 use script::layout_dom::{
     ServoDangerousStyleDocument, ServoDangerousStyleElement, ServoLayoutElement, ServoLayoutNode,
 };
@@ -56,6 +60,7 @@ use servo_url::ServoUrl;
 use style::animation::DocumentAnimationSet;
 use style::context::{
     QuirksMode, RegisteredSpeculativePainter, RegisteredSpeculativePainters, SharedStyleContext,
+    StyleContext, ThreadLocalStyleContext,
 };
 use style::device::Device;
 use style::device::servo::{FontMetricsProvider, MediaData};
@@ -72,8 +77,8 @@ use style::selector_parser::{PseudoElement, SnapshotMap};
 use style::servo::media_features::PointerCapabilities;
 use style::shared_lock::{SharedRwLock, StylesheetGuards};
 use style::stylesheets::{DocumentStyleSheet, Origin, Stylesheet};
-use style::stylist::Stylist;
-use style::traversal::DomTraversal;
+use style::stylist::{RuleInclusion, Stylist};
+use style::traversal::{DomTraversal, UndisplayedStyleCache, resolve_style};
 use style::traversal_flags::TraversalFlags;
 use style::values::computed::font::GenericFontFamily;
 use style::values::computed::{CSSPixelLength, FontSize, Length, NonNegativeLength};
@@ -83,24 +88,34 @@ use style_traits::{CSSPixel, SpeculativePainter};
 use stylo_atoms::Atom;
 use url::Url;
 use webrender_api::ExternalScrollId;
-use webrender_api::units::{DevicePixel, LayoutVector2D};
+use webrender_api::units::{DevicePixel, LayoutPixel, LayoutVector2D};
 
 use crate::accessibility::{AccessibilityContext, AccessibilityDamageMap, AccessibilityTree};
 use crate::context::{CachedImageOrError, ImageResolver, LayoutContext};
 use crate::display_list::{DisplayListBuilder, HitTest, PaintTimingHandler, StackingContextTree};
 use crate::dom::NodeExt;
+use crate::fragment_tree::{BoxFragment, Fragment};
 use crate::query::{
     BoxAreaInclusion, find_character_offset_in_fragment_descendants, get_the_text_steps,
     process_box_area_request, process_box_areas_request, process_client_rect_request,
     process_containing_block_descendant_query, process_containing_block_query,
     process_current_css_zoom_query, process_effective_overflow_query,
-    process_node_scroll_area_request, process_offset_parent_query, process_padding_request,
+    process_node_scroll_area_request, process_node_to_root_transform_query,
+    process_offset_parent_query, process_padding_request,
     process_resolved_font_style_query, process_resolved_style_request,
     process_scroll_container_query,
 };
 use crate::selection::PositionInInlineFormattingContext;
+use crate::style_ext::ComputedValuesExt;
 use crate::traversal::{RecalcStyle, compute_damage_and_rebuild_box_tree};
 use crate::{BoxTree, FragmentTree};
+
+const MAX_CONTAINER_QUERY_PASSES: usize = 4;
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+struct ContainerQueryGeometry {
+    size: UntypedSize2D<Option<Au>>,
+}
 
 // This mutex is necessary due to syncronisation issues between two different types of thread-local storage
 // which manifest themselves when the layout thread tries to layout iframes in parallel with the main page
@@ -259,6 +274,12 @@ pub struct LayoutThread {
 
     /// A callback to run whenever a web font from a `@font-face` rule finishes loading.
     web_font_finished_loading_callback: StylesheetWebFontLoadFinishedCallback,
+
+    /// Whether any styled element or container in the document currently uses size containment.
+    has_size_containers: Cell<bool>,
+
+    /// Last laid-out query geometry snapshot per eligible container (`OpaqueNode::0`).
+    container_query_states: RefCell<FxHashMap<usize, ContainerQueryGeometry>>,
 }
 
 pub struct LayoutFactoryImpl();
@@ -451,6 +472,20 @@ impl Layout for LayoutThread {
         })
     }
 
+    #[servo_tracing::instrument(skip_all)]
+    fn query_node_to_root_transform(&self, node: TrustedNodeAddress) -> Option<[f32; 16]> {
+        with_layout_state(|| {
+            if self.fragment_tree.borrow().is_none() {
+                return None;
+            }
+
+            let node = unsafe { ServoLayoutNode::new(&node) };
+            let stacking_context_tree = self.stacking_context_tree.borrow();
+            let stacking_context_tree = stacking_context_tree.as_ref()?;
+            process_node_to_root_transform_query(stacking_context_tree, node)
+        })
+    }
+
     /// Get a `Vec` of bounding boxes of this node's `Fragment`s specific area in the coordinate space of
     /// the Document. This is used to implement `getClientRects()`.
     ///
@@ -520,7 +555,12 @@ impl Layout for LayoutThread {
         with_layout_state(|| {
             let node = unsafe { node.as_ref().map(|node| ServoLayoutNode::new(node)) };
             let viewport_overflow = self.box_tree.borrow().as_ref()?.viewport_overflow;
-            process_scroll_container_query(node, flags, viewport_overflow)
+            process_scroll_container_query(
+                node,
+                flags,
+                viewport_overflow,
+                self.stylist.quirks_mode(),
+            )
         })
     }
 
@@ -563,6 +603,96 @@ impl Layout for LayoutThread {
                 &pseudo,
                 &property_id,
             )
+        })
+    }
+
+    #[servo_tracing::instrument(skip_all)]
+    fn query_computed_style(
+        &self,
+        node: TrustedNodeAddress,
+        animations: DocumentAnimationSet,
+        animation_timeline_value: f64,
+    ) -> Option<ServoArc<ComputedValues>> {
+        self.query_computed_styles(
+            std::slice::from_ref(&node),
+            animations,
+            animation_timeline_value,
+        )
+        .into_iter()
+        .next()
+        .flatten()
+    }
+
+    #[servo_tracing::instrument(skip_all)]
+    fn query_computed_styles(
+        &self,
+        nodes: &[TrustedNodeAddress],
+        animations: DocumentAnimationSet,
+        animation_timeline_value: f64,
+    ) -> Vec<Option<ServoArc<ComputedValues>>> {
+        if nodes.is_empty() || !self.have_added_user_agent_stylesheets {
+            return vec![None; nodes.len()];
+        }
+        with_layout_state(|| {
+            let mut results = vec![None; nodes.len()];
+            let mut unstyled_indices = Vec::new();
+            for (idx, addr) in nodes.iter().enumerate() {
+                let node = unsafe { ServoLayoutNode::new(addr) };
+                let Some(element) = node.as_element() else {
+                    continue;
+                };
+                if let Some(primary) = element
+                    .style_data()
+                    .and_then(|_| element.element_data().styles.get_primary().cloned())
+                {
+                    results[idx] = Some(primary);
+                } else {
+                    unstyled_indices.push((idx, element));
+                }
+            }
+            if unstyled_indices.is_empty() {
+                return results;
+            }
+
+            let first_node = unstyled_indices[0].1.as_node();
+            let document = unsafe { first_node.dangerous_style_node() }.owner_doc();
+            let shared_locks = document.shared_style_locks();
+            let guards = StylesheetGuards {
+                author: &shared_locks.author.read(),
+                ua_or_user: &shared_locks.ua_or_user.read(),
+            };
+            let snapshot_map = SnapshotMap::new();
+            let shared_style_context = self.build_shared_style_context(
+                guards,
+                &snapshot_map,
+                animation_timeline_value,
+                &animations,
+                TraversalFlags::empty(),
+            );
+            let mut tlc = ThreadLocalStyleContext::new();
+            let mut context = StyleContext {
+                shared: &shared_style_context,
+                thread_local: &mut tlc,
+            };
+            let mut undisplayed_style_cache = UndisplayedStyleCache::default();
+            for (idx, element) in unstyled_indices {
+                let style_el = unsafe { element.dangerous_style_element() };
+                if let Some(cached) =
+                    undisplayed_style_cache.get(&selectors::Element::opaque(&style_el))
+                {
+                    results[idx] = Some(cached.clone());
+                    continue;
+                }
+                let styles = resolve_style(
+                    &mut context,
+                    style_el,
+                    RuleInclusion::All,
+                    None,
+                    Some(&mut undisplayed_style_cache),
+                );
+                results[idx] = styles.get_primary().cloned();
+            }
+            results
         })
     }
 
@@ -799,6 +929,77 @@ impl Layout for LayoutThread {
             .and_then(|tree| tree.paint_info.scroll_tree.scroll_offset(id))
     }
 
+    fn compute_snapped_scroll_offset(
+        &self,
+        id: ExternalScrollId,
+        target_offset: LayoutVector2D,
+        intent: SnapScrollIntent,
+    ) -> LayoutVector2D {
+        self.stacking_context_tree
+            .borrow()
+            .as_ref()
+            .map_or(target_offset, |tree| {
+                tree.paint_info.scroll_tree.compute_snapped_offset_for_node(
+                    id,
+                    target_offset,
+                    intent,
+                )
+            })
+    }
+
+    fn query_scroll_padding(
+        &self,
+        node: Option<TrustedNodeAddress>,
+    ) -> SideOffsets2D<f32, LayoutPixel> {
+        with_layout_state(|| {
+            let stacking_context_tree = self.stacking_context_tree.borrow();
+            let Some(stacking_context_tree) = stacking_context_tree.as_ref() else {
+                return SideOffsets2D::zero();
+            };
+            let external_scroll_id = match node {
+                None => ExternalScrollId(0, self.id.into()),
+                Some(address) => {
+                    let layout_node = unsafe { ServoLayoutNode::new(&address) };
+                    ExternalScrollId(
+                        combine_id_with_fragment_type(
+                            layout_node.opaque().id(),
+                            FragmentType::FragmentBody,
+                        ),
+                        self.id.into(),
+                    )
+                },
+            };
+            stacking_context_tree
+                .paint_info
+                .scroll_tree
+                .scroll_padding_for_node(external_scroll_id)
+        })
+    }
+
+    fn query_scroll_margin(&self, node: TrustedNodeAddress) -> PhysicalSides<Au> {
+        with_layout_state(|| {
+            let node = unsafe { ServoLayoutNode::new(&node) };
+            let Some(layout_data) = node.inner_layout_data() else {
+                return PhysicalSides::zero();
+            };
+            let layout_box = layout_data.self_box.borrow();
+            let Some(layout_box) = layout_box.as_ref() else {
+                return PhysicalSides::zero();
+            };
+            layout_box
+                .with_base(|base| {
+                    let margin = base.style.get_margin();
+                    PhysicalSides::new(
+                        Au::from_f32_px(margin.scroll_margin_top.px()),
+                        Au::from_f32_px(margin.scroll_margin_right.px()),
+                        Au::from_f32_px(margin.scroll_margin_bottom.px()),
+                        Au::from_f32_px(margin.scroll_margin_left.px()),
+                    )
+                })
+                .unwrap_or_else(PhysicalSides::zero)
+        })
+    }
+
     fn needs_new_display_list(&self) -> bool {
         self.need_new_display_list.get()
     }
@@ -936,6 +1137,8 @@ impl LayoutThread {
             pending_accessibility_actions: RefCell::new(vec![]),
             web_font_finished_loading_callback: Arc::new(web_font_finished_loading_callback)
                 as StylesheetWebFontLoadFinishedCallback,
+            has_size_containers: Cell::new(false),
+            container_query_states: Default::default(),
         }
     }
 
@@ -1033,9 +1236,10 @@ impl LayoutThread {
     /// Checks whether we need to update the scroll node, and report whether the
     /// node is scrolled. We need to update the scroll node whenever it is requested.
     fn handle_update_scroll_node_request(&self, reflow_request: &ReflowRequest) -> bool {
-        if let ReflowGoal::UpdateScrollNode(external_scroll_id, offset) = reflow_request.reflow_goal
+        if let ReflowGoal::UpdateScrollNode(external_scroll_id, offset, intent) =
+            reflow_request.reflow_goal
         {
-            self.set_scroll_offset_from_script(external_scroll_id, offset)
+            self.set_scroll_offset_from_script(external_scroll_id, offset, intent)
         } else {
             false
         }
@@ -1161,6 +1365,14 @@ impl LayoutThread {
                 .map(|accessibility| std::mem::take(&mut accessibility.damage)),
         );
 
+        let pre_reflow_scroll_offset = if let ReflowGoal::UpdateScrollNode(external_scroll_id, ..) =
+            reflow_request.reflow_goal
+        {
+            self.scroll_offset(external_scroll_id)
+        } else {
+            None
+        };
+
         let (mut reflow_phases_run, iframe_sizes, changed_web_fonts) = self
             .restyle_and_build_trees(
                 &mut reflow_request,
@@ -1176,7 +1388,15 @@ impl LayoutThread {
         if self.build_display_list(&reflow_request, &image_resolver, &mut reflow_statistics) {
             reflow_phases_run.insert(ReflowPhasesRun::BuiltDisplayList);
         }
-        if self.handle_update_scroll_node_request(&reflow_request) {
+        let scroll_node_updated = self.handle_update_scroll_node_request(&reflow_request) ||
+            match reflow_request.reflow_goal {
+                ReflowGoal::UpdateScrollNode(external_scroll_id, ..) => {
+                    pre_reflow_scroll_offset.is_some() &&
+                        self.scroll_offset(external_scroll_id) != pre_reflow_scroll_offset
+                },
+                _ => false,
+            };
+        if scroll_node_updated {
             reflow_phases_run.insert(ReflowPhasesRun::UpdatedScrollNodeOffset);
         }
         let mut pending_accessibility_actions = vec![];
@@ -1312,22 +1532,18 @@ impl LayoutThread {
         let needs_layout =
             ReflowPhases::necessary(&reflow_request.reflow_goal).contains(ReflowPhases::Layout);
         let has_deferred_layout = self.need_box_tree_and_layout.get();
-        if reflow_request.restyle.is_none() && !(needs_layout && has_deferred_layout) {
+        if reflow_request.restyle.is_none() &&
+            !(needs_layout && has_deferred_layout) &&
+            !self.device_has_changed
+        {
             return Default::default();
         }
 
         let mut snapshot_map = SnapshotMap::new();
-        let _snapshot_setter = reflow_request
+        let snapshot_setter = reflow_request
             .restyle
             .as_mut()
             .map(|restyle| SnapshotSetter::new(restyle, &mut snapshot_map));
-
-        let shared_locks = document.shared_style_locks();
-        let user_agent_stylesheets = get_ua_stylesheets(&shared_locks.ua_or_user);
-        let guards = StylesheetGuards {
-            author: &shared_locks.author.read(),
-            ua_or_user: &shared_locks.ua_or_user.read(),
-        };
 
         let rayon_pool = STYLE_THREAD_POOL.lock();
         let rayon_pool = rayon_pool.pool();
@@ -1335,9 +1551,17 @@ impl LayoutThread {
 
         let device_has_changed = std::mem::replace(&mut self.device_has_changed, false);
         let dangerous_root_element = unsafe { root_element.dangerous_style_element() };
+        let root_node = root_element.as_node();
+        let shared_locks = document.shared_style_locks();
+        let user_agent_stylesheets = get_ua_stylesheets(&shared_locks.ua_or_user);
+
         if device_has_changed {
             self.need_new_stacking_context_tree.set(true);
             self.need_new_display_list.set(true);
+            let guards = StylesheetGuards {
+                author: &shared_locks.author.read(),
+                ua_or_user: &shared_locks.ua_or_user.read(),
+            };
             let sheet_origins_affected_by_device_change = self
                 .stylist
                 .media_features_change_changed_style(&guards, self.device());
@@ -1353,6 +1577,10 @@ impl LayoutThread {
             !self.have_added_user_agent_stylesheets ||
             device_has_changed
         {
+            let guards = StylesheetGuards {
+                author: &shared_locks.author.read(),
+                ua_or_user: &shared_locks.ua_or_user.read(),
+            };
             let stylist_update = self.prepare_stylist_for_reflow(
                 reflow_request,
                 document,
@@ -1373,118 +1601,377 @@ impl LayoutThread {
             self.need_new_display_list.set(true);
         }
 
-        let layout_context = LayoutContext {
-            style_context: self.build_shared_style_context(
-                guards,
-                &snapshot_map,
-                reflow_request.animation_timeline_value,
-                &reflow_request.animations,
-                match reflow_request.stylesheets_changed() {
-                    true => TraversalFlags::ForCSSRuleChanges,
-                    false => TraversalFlags::empty(),
-                },
-            ),
-            font_context: self.font_context.clone(),
-            iframe_sizes: Mutex::default(),
-            allow_parallel_layout: rayon_pool.is_some(),
-            image_resolver: image_resolver.clone(),
-            painter_id: self.webview_id.into(),
-            parallelism_job_count_minimum: pref!(layout_parallelism_job_count_minimum) as usize,
-            parallelism_job_size_minimum: pref!(layout_parallelism_job_size_minimum) as usize,
-            device_size: reflow_request.viewport_details.device_size.cast_unit(),
-        };
-
-        let mut dirty_root = dangerous_root_element.as_node();
-        let mut traversed_style = false;
-        if let Some(restyle) = reflow_request.restyle.as_ref() {
-            let _span = profile_traits::trace_span!("Styling").entered();
-
-            let original_dirty_root = if device_has_changed {
-                dangerous_root_element
-            } else {
-                unsafe {
-                    ServoLayoutNode::new(&restyle.dirty_root.unwrap())
-                        .as_element()
-                        .unwrap()
-                        .dangerous_style_element()
-                }
+        let container_queries_enabled = pref!(layout_css_container_queries_enabled);
+        let (early_return, mut iframe_sizes) = {
+            let guards = StylesheetGuards {
+                author: &shared_locks.author.read(),
+                ua_or_user: &shared_locks.ua_or_user.read(),
             };
-            dirty_root = original_dirty_root.as_node();
-
-            let recalc_style_traversal = RecalcStyle::new(&layout_context);
-            let token = {
-                let shared = DomTraversal::<ServoDangerousStyleElement>::shared_context(
-                    &recalc_style_traversal,
-                );
-                RecalcStyle::pre_traverse(original_dirty_root, shared)
+            let layout_context = LayoutContext {
+                style_context: self.build_shared_style_context(
+                    guards,
+                    &snapshot_map,
+                    reflow_request.animation_timeline_value,
+                    &reflow_request.animations,
+                    match reflow_request.stylesheets_changed() {
+                        true => TraversalFlags::ForCSSRuleChanges,
+                        false => TraversalFlags::empty(),
+                    },
+                ),
+                font_context: self.font_context.clone(),
+                iframe_sizes: Mutex::default(),
+                allow_parallel_layout: rayon_pool.is_some(),
+                image_resolver: image_resolver.clone(),
+                painter_id: self.webview_id.into(),
+                parallelism_job_count_minimum: pref!(layout_parallelism_job_count_minimum)
+                    as usize,
+                parallelism_job_size_minimum: pref!(layout_parallelism_job_size_minimum) as usize,
+                device_size: reflow_request.viewport_details.device_size.cast_unit(),
+                has_size_containers: std::sync::atomic::AtomicBool::new(false),
             };
 
-            if token.should_traverse() {
-                dirty_root =
-                    driver::traverse_dom(&recalc_style_traversal, token, rayon_pool).as_node();
-                traversed_style = true;
-            }
-        }
-
-        if !needs_layout {
+            let mut dirty_root = dangerous_root_element.as_node();
+            let mut traversed_style = false;
             if reflow_request.restyle.is_some() || device_has_changed {
-                let force_recurse = device_has_changed || reflow_request.stylesheets_changed();
-                let transfer_root = if force_recurse {
+                let _span = profile_traits::trace_span!("Styling").entered();
+
+                let restyle_dirty_root = reflow_request
+                    .restyle
+                    .as_ref()
+                    .and_then(|restyle| restyle.dirty_root)
+                    .map(|addr| unsafe {
+                        ServoLayoutNode::new(&addr)
+                            .as_element()
+                            .unwrap()
+                            .dangerous_style_element()
+                    });
+                let original_dirty_root =
+                    if device_has_changed || dangerous_root_element.has_dirty_descendants() {
+                        if let Some(restyle_dirty_root) = restyle_dirty_root
+                            && restyle_dirty_root != dangerous_root_element
+                        {
+                            propagate_dirty_descendants_to_root(
+                                restyle_dirty_root.as_node().layout_node(),
+                                root_element.as_node(),
+                            );
+                        }
+                        dangerous_root_element
+                    } else {
+                        restyle_dirty_root.unwrap_or(dangerous_root_element)
+                    };
+                dirty_root = original_dirty_root.as_node();
+
+                let recalc_style_traversal = RecalcStyle::new(&layout_context);
+                let token = {
+                    let shared = DomTraversal::<ServoDangerousStyleElement>::shared_context(
+                        &recalc_style_traversal,
+                    );
+                    RecalcStyle::pre_traverse(original_dirty_root, shared)
+                };
+
+                if token.should_traverse() {
+                    dirty_root =
+                        driver::traverse_dom(&recalc_style_traversal, token, rayon_pool).as_node();
+                    traversed_style = true;
+                }
+            }
+
+            if layout_context.has_size_containers.load(Ordering::Relaxed) {
+                self.has_size_containers.set(true);
+            }
+
+            // Stylo skips style invalidation below `display: none` (`svg > *` in `servo.css`).
+            // Queue outermost `<svg>` elements affected by CSS/media changes or element snapshots
+            // so `serialize_and_cache_subtree` can re-resolve nested SVG styles without reflow loops.
+            if device_has_changed || reflow_request.stylesheets_changed() {
+                let mut visited = FxHashSet::default();
+                let mut queued = FxHashSet::default();
+                queue_outermost_svgs_in_subtree(
+                    root_element.as_node(),
+                    image_resolver,
+                    false,
+                    &mut visited,
+                    &mut queued,
+                );
+            } else if let Some(snapshot_setter) = snapshot_setter.as_ref() &&
+                !snapshot_setter.elements_with_snapshot.is_empty()
+            {
+                let mut visited = FxHashSet::default();
+                let mut queued = FxHashSet::default();
+                for &snapshot_el in &snapshot_setter.elements_with_snapshot {
+                    let snap_node = snapshot_el.as_node();
+                    let mut enclosing_svg = None;
+                    let mut current = Some(snap_node);
+                    while let Some(node) = current {
+                        if node.as_svg().is_some() {
+                            enclosing_svg = Some(node);
+                        }
+                        current = unsafe { node.dangerous_flat_tree_parent() };
+                    }
+                    if let Some(svg_node) = enclosing_svg &&
+                        svg_node.opaque() != snap_node.opaque()
+                    {
+                        if !svg_node
+                            .as_element()
+                            .is_some_and(is_element_unstyled_or_display_none) &&
+                            svg_has_element_grandchildren(svg_node) &&
+                            queued.insert(svg_node.opaque())
+                        {
+                            image_resolver.queue_svg_element_for_serialization(svg_node);
+                        }
+                        continue;
+                    }
+
+                    if is_element_unstyled_or_display_none(snapshot_el) {
+                        continue;
+                    }
+
+                    queue_outermost_svgs_in_subtree(
+                        snap_node,
+                        image_resolver,
+                        true,
+                        &mut visited,
+                        &mut queued,
+                    );
+                    if let Some(parent) = unsafe { snap_node.dangerous_flat_tree_parent() } {
+                        let mut following_elem_siblings = Vec::new();
+                        for sibling in parent
+                            .flat_tree_children()
+                            .skip_while(|child| child.opaque() != snap_node.opaque())
+                            .skip(1)
+                        {
+                            if sibling.as_element().is_some() {
+                                following_elem_siblings.push(sibling);
+                                if following_elem_siblings.len() > 32 {
+                                    break;
+                                }
+                            }
+                        }
+                        if following_elem_siblings.len() <= 32 {
+                            for sibling in following_elem_siblings {
+                                queue_outermost_svgs_in_subtree(
+                                    sibling,
+                                    image_resolver,
+                                    true,
+                                    &mut visited,
+                                    &mut queued,
+                                );
+                            }
+                        }
+                    }
+                }
+            }
+
+            let has_container_work = container_queries_enabled &&
+                (self.stylist.has_container_rules() ||
+                    self.device().used_container_queries() ||
+                    self.has_size_containers.get() ||
+                    self.device().has_container_sizes());
+            let effective_needs_layout = needs_layout ||
+                (has_container_work &&
+                    (traversed_style || device_has_changed || has_deferred_layout));
+
+            if !effective_needs_layout {
+                if reflow_request.restyle.is_some() || device_has_changed {
+                    let force_recurse = device_has_changed || reflow_request.stylesheets_changed();
+                    let transfer_root = if force_recurse {
+                        dangerous_root_element.as_node()
+                    } else {
+                        dirty_root
+                    };
+                    let transfer_layout_node = transfer_root.layout_node();
+                    transfer_dirty_descendants_to_layout(transfer_layout_node, force_recurse);
+                    let mut maybe_ancestor =
+                        unsafe { transfer_layout_node.dangerous_flat_tree_parent() };
+                    while let Some(ancestor) = maybe_ancestor {
+                        if let Some(el) = ancestor.as_element() {
+                            let style_el = unsafe { el.dangerous_style_element() };
+                            if style_el.has_dirty_descendants() {
+                                unsafe { style_el.unset_dirty_descendants() };
+                            }
+                            if traversed_style || device_has_changed || el.style_data().is_some() {
+                                el.set_has_dirty_layout_descendants();
+                            }
+                        }
+                        maybe_ancestor = unsafe { ancestor.dangerous_flat_tree_parent() };
+                    }
+                    if traversed_style || device_has_changed {
+                        self.need_box_tree_and_layout.set(true);
+                        if device_has_changed {
+                            self.pending_device_has_changed_for_layout.set(true);
+                        }
+                    }
+                }
+                (Some(ReflowPhasesRun::empty()), IFrameSizes::default())
+            } else if !traversed_style && !device_has_changed && !has_deferred_layout {
+                (Some(ReflowPhasesRun::empty()), IFrameSizes::default())
+            } else {
+                let effective_device_changed =
+                    device_has_changed || self.pending_device_has_changed_for_layout.replace(false);
+                self.need_box_tree_and_layout.set(false);
+                let effective_dirty_root = if has_deferred_layout || effective_device_changed {
+                    if dirty_root != dangerous_root_element.as_node() {
+                        propagate_dirty_descendants_to_root(
+                            dirty_root.layout_node(),
+                            root_element.as_node(),
+                        );
+                    }
                     dangerous_root_element.as_node()
                 } else {
                     dirty_root
                 };
-                let transfer_layout_node = transfer_root.layout_node();
-                transfer_dirty_descendants_to_layout(transfer_layout_node, force_recurse);
-                let mut maybe_ancestor = unsafe { transfer_layout_node.dangerous_flat_tree_parent() };
-                while let Some(ancestor) = maybe_ancestor {
-                    if let Some(el) = ancestor.as_element() {
-                        let style_el = unsafe { el.dangerous_style_element() };
-                        if style_el.has_dirty_descendants() {
-                            unsafe { style_el.unset_dirty_descendants() };
-                        }
-                        if traversed_style || device_has_changed || el.style_data().is_some() {
-                            el.set_has_dirty_layout_descendants();
-                        }
-                    }
-                    maybe_ancestor = unsafe { ancestor.dangerous_flat_tree_parent() };
-                }
-                if traversed_style || device_has_changed {
-                    self.need_box_tree_and_layout.set(true);
-                    if device_has_changed {
-                        self.pending_device_has_changed_for_layout.set(true);
-                    }
+                let damage_from_environment = if effective_device_changed {
+                    LayoutDamage::Relayout
+                } else {
+                    LayoutDamage::empty()
+                };
+
+                let ran_layout = self.run_box_damage_and_layout(
+                    &layout_context,
+                    effective_dirty_root.layout_node(),
+                    root_node,
+                    damage_from_environment,
+                    effective_device_changed,
+                    rayon_pool,
+                    accessibility_damage.as_mut().map(|map| &mut **map),
+                );
+                if !ran_layout {
+                    (Some(ReflowPhasesRun::empty()), IFrameSizes::default())
+                } else {
+                    let sizes = std::mem::take(&mut *layout_context.iframe_sizes.lock());
+                    (None, sizes)
                 }
             }
-            layout_context.style_context.stylist.rule_tree().maybe_gc();
-            return (
-                ReflowPhasesRun::empty(),
-                IFrameSizes::default(),
-                changed_web_fonts,
+        };
+
+        if let Some(early_phases) = early_return {
+            self.stylist.rule_tree().maybe_gc();
+            return (early_phases, iframe_sizes, changed_web_fonts);
+        }
+
+        let cq_active = container_queries_enabled &&
+            (self.stylist.has_container_rules() ||
+                self.device().used_container_queries() ||
+                self.has_size_containers.get() ||
+                self.device().has_container_sizes());
+        if cq_active {
+            let mut seen_snapshots: Vec<FxHashMap<usize, ContainerQueryGeometry>> =
+                Vec::with_capacity(MAX_CONTAINER_QUERY_PASSES + 1);
+            for pass in 0..=MAX_CONTAINER_QUERY_PASSES {
+                let (raw_sizes, new_states) =
+                    collect_container_query_geometry(self.fragment_tree.borrow().as_deref());
+                self.has_size_containers.set(!new_states.is_empty());
+                let changed_ids =
+                    diff_container_query_states(&self.container_query_states.borrow(), &new_states);
+                self.stylist.device().set_container_sizes(raw_sizes);
+                *self.container_query_states.borrow_mut() = new_states.clone();
+
+                if changed_ids.is_empty() || pass == MAX_CONTAINER_QUERY_PASSES {
+                    break;
+                }
+                if !self.stylist.has_container_rules() && !self.device().used_container_queries() {
+                    break;
+                }
+                if seen_snapshots.iter().any(|prev| prev == &new_states) {
+                    break;
+                }
+                seen_snapshots.push(new_states);
+
+                if !mark_container_subtrees_for_restyle(root_node, &changed_ids) {
+                    break;
+                }
+
+                let pass_snapshot_map = SnapshotMap::new();
+                let pass_guards = StylesheetGuards {
+                    author: &shared_locks.author.read(),
+                    ua_or_user: &shared_locks.ua_or_user.read(),
+                };
+                let pass_context = LayoutContext {
+                    style_context: self.build_shared_style_context(
+                        pass_guards,
+                        &pass_snapshot_map,
+                        reflow_request.animation_timeline_value,
+                        &reflow_request.animations,
+                        TraversalFlags::empty(),
+                    ),
+                    font_context: self.font_context.clone(),
+                    iframe_sizes: Mutex::default(),
+                    allow_parallel_layout: rayon_pool.is_some(),
+                    image_resolver: image_resolver.clone(),
+                    painter_id: self.webview_id.into(),
+                    parallelism_job_count_minimum: pref!(layout_parallelism_job_count_minimum)
+                        as usize,
+                    parallelism_job_size_minimum: pref!(layout_parallelism_job_size_minimum)
+                        as usize,
+                    device_size: reflow_request.viewport_details.device_size.cast_unit(),
+                    has_size_containers: std::sync::atomic::AtomicBool::new(false),
+                };
+
+                let pass_dirty_root = {
+                    let recalc_style_traversal = RecalcStyle::new(&pass_context);
+                    let token = {
+                        let shared = DomTraversal::<ServoDangerousStyleElement>::shared_context(
+                            &recalc_style_traversal,
+                        );
+                        RecalcStyle::pre_traverse(dangerous_root_element, shared)
+                    };
+                    if !token.should_traverse() {
+                        break;
+                    }
+                    driver::traverse_dom(&recalc_style_traversal, token, rayon_pool).as_node()
+                };
+
+                if pass_context.has_size_containers.load(Ordering::Relaxed) {
+                    self.has_size_containers.set(true);
+                }
+
+                let pass_ran_layout = self.run_box_damage_and_layout(
+                    &pass_context,
+                    pass_dirty_root.layout_node(),
+                    root_node,
+                    LayoutDamage::empty(),
+                    false,
+                    rayon_pool,
+                    accessibility_damage.as_mut().map(|map| &mut **map),
+                );
+                iframe_sizes.extend(std::mem::take(&mut *pass_context.iframe_sizes.lock()));
+                if !pass_ran_layout {
+                    break;
+                }
+            }
+        }
+
+        if self.debug.is_enabled(DiagnosticsLoggingOption::StyleTree) {
+            println!(
+                "{:?}",
+                ShowSubtreeDataAndPrimaryValues(dangerous_root_element.as_node())
             );
         }
-
-        if !traversed_style && !device_has_changed && !has_deferred_layout {
-            layout_context.style_context.stylist.rule_tree().maybe_gc();
-            return Default::default();
+        if self.debug.is_enabled(DiagnosticsLoggingOption::RuleTree) {
+            let guards = StylesheetGuards {
+                author: &shared_locks.author.read(),
+                ua_or_user: &shared_locks.ua_or_user.read(),
+            };
+            self.stylist.rule_tree().dump_stdout(&guards);
         }
 
-        let effective_device_changed =
-            device_has_changed || self.pending_device_has_changed_for_layout.replace(false);
-        self.need_box_tree_and_layout.set(false);
-        let effective_dirty_root = if has_deferred_layout || effective_device_changed {
-            dangerous_root_element.as_node()
-        } else {
-            dirty_root
-        };
+        // GC the rule tree if some heuristics are met.
+        self.stylist.rule_tree().maybe_gc();
 
-        let root_node = root_element.as_node();
-        let damage_from_environment = if effective_device_changed {
-            LayoutDamage::Relayout
-        } else {
-            LayoutDamage::empty()
-        };
+        (ReflowPhasesRun::RanLayout, iframe_sizes, changed_web_fonts)
+    }
 
+    #[expect(clippy::too_many_arguments)]
+    fn run_box_damage_and_layout<'dom>(
+        &self,
+        layout_context: &LayoutContext<'_>,
+        dirty_root: ServoLayoutNode<'dom>,
+        root_node: ServoLayoutNode<'dom>,
+        damage_from_environment: LayoutDamage,
+        effective_device_changed: bool,
+        rayon_pool: Option<&rayon::ThreadPool>,
+        mut accessibility_damage: Option<&mut AccessibilityDamageMap<'dom>>,
+    ) -> bool {
         let mut box_tree = self.box_tree.borrow_mut();
         let mut layout_roots = Vec::new();
         let damage = {
@@ -1492,8 +1979,8 @@ impl LayoutThread {
             let mut compute_damage_and_build_box_tree = || {
                 compute_damage_and_rebuild_box_tree(
                     box_tree,
-                    &layout_context,
-                    effective_dirty_root.layout_node(),
+                    layout_context,
+                    dirty_root,
                     root_node,
                     damage_from_environment,
                     &mut layout_roots,
@@ -1543,12 +2030,7 @@ impl LayoutThread {
             }
 
             if !damage.contains(LayoutDamage::DescendantCollectedAsLayoutRoot) {
-                layout_context.style_context.stylist.rule_tree().maybe_gc();
-                return (
-                    ReflowPhasesRun::empty(),
-                    IFrameSizes::default(),
-                    changed_web_fonts,
-                );
+                return false;
             }
 
             debug_assert!(!layout_roots.is_empty());
@@ -1559,13 +2041,9 @@ impl LayoutThread {
 
             if layout_roots
                 .iter()
-                .all(|layout_root| layout_root.try_layout(&layout_context))
+                .all(|layout_root| layout_root.try_layout(layout_context))
             {
-                return (
-                    ReflowPhasesRun::RanLayout,
-                    std::mem::take(&mut *layout_context.iframe_sizes.lock()),
-                    changed_web_fonts,
-                );
+                return true;
             }
 
             // LayoutRoot layout has failed and now the layout root and descendants may have
@@ -1585,7 +2063,7 @@ impl LayoutThread {
             box_tree
                 .as_ref()
                 .unwrap()
-                .layout(&layout_context, viewport_size)
+                .layout(layout_context, viewport_size)
         };
         let fragment_tree = Rc::new(if let Some(pool) = rayon_pool {
             pool.install(run_layout)
@@ -1594,30 +2072,7 @@ impl LayoutThread {
         });
 
         *self.fragment_tree.borrow_mut() = Some(fragment_tree);
-
-        if self.debug.is_enabled(DiagnosticsLoggingOption::StyleTree) {
-            println!(
-                "{:?}",
-                ShowSubtreeDataAndPrimaryValues(dangerous_root_element.as_node())
-            );
-        }
-        if self.debug.is_enabled(DiagnosticsLoggingOption::RuleTree) {
-            layout_context
-                .style_context
-                .stylist
-                .rule_tree()
-                .dump_stdout(&layout_context.style_context.guards);
-        }
-
-        // GC the rule tree if some heuristics are met.
-        layout_context.style_context.stylist.rule_tree().maybe_gc();
-
-        let mut iframe_sizes = layout_context.iframe_sizes.lock();
-        (
-            ReflowPhasesRun::RanLayout,
-            std::mem::take(&mut *iframe_sizes),
-            changed_web_fonts,
-        )
+        true
     }
 
     fn build_stacking_context_tree_for_reflow(&self, reflow_request: &ReflowRequest) -> bool {
@@ -1666,6 +2121,25 @@ impl LayoutThread {
                 .paint_info
                 .scroll_tree
                 .set_all_scroll_offsets(&old_scroll_offsets);
+        }
+
+        let snapped_updates = new_stacking_context_tree
+            .paint_info
+            .scroll_tree
+            .snap_mandatory_nodes();
+        for (external_scroll_id, offset) in snapped_updates {
+            self.paint_api.scroll_node_by_delta(
+                self.webview_id,
+                self.id.into(),
+                offset,
+                external_scroll_id,
+            );
+            if self.accessibility_active() &&
+                let Some(accessibility_tree) = self.accessibility_tree.borrow_mut().as_mut()
+            {
+                accessibility_tree.add_pending_scroll_update(external_scroll_id, offset);
+                self.set_force_accessibility_update_if_active();
+            }
         }
 
         if self.debug.is_enabled(DiagnosticsLoggingOption::ScrollTree) {
@@ -1790,18 +2264,24 @@ impl LayoutThread {
         &self,
         external_scroll_id: ExternalScrollId,
         offset: LayoutVector2D,
+        intent: SnapScrollIntent,
     ) -> bool {
         let mut stacking_context_tree = self.stacking_context_tree.borrow_mut();
         let Some(stacking_context_tree) = stacking_context_tree.as_mut() else {
             return false;
         };
 
+        let snapped_offset = stacking_context_tree
+            .paint_info
+            .scroll_tree
+            .compute_snapped_offset_for_node(external_scroll_id, offset, intent);
+
         if let Some(offset) = stacking_context_tree
             .paint_info
             .scroll_tree
             .set_scroll_offset_for_node_with_external_scroll_id(
                 external_scroll_id,
-                offset,
+                snapped_offset,
                 ScrollType::Script,
             )
         {
@@ -2118,27 +2598,228 @@ impl Debug for LayoutFontMetricsProvider {
     }
 }
 
+fn propagate_dirty_descendants_to_root(
+    node: ServoLayoutNode<'_>,
+    root_node: ServoLayoutNode<'_>,
+) {
+    let mut ancestors = Vec::new();
+    let mut current = Some(node);
+    let mut reached_root = false;
+    while let Some(n) = current {
+        ancestors.push(n);
+        if n == root_node {
+            reached_root = true;
+            break;
+        }
+        current = unsafe { n.dangerous_flat_tree_parent() };
+    }
+    if reached_root {
+        for ancestor in ancestors {
+            if let Some(el) = ancestor.as_element() {
+                let style_el = unsafe { el.dangerous_style_element() };
+                if !style_el.has_dirty_descendants() {
+                    unsafe { style_el.set_dirty_descendants() };
+                }
+            }
+        }
+    }
+}
+
+fn collect_container_query_geometry(
+    fragment_tree: Option<&FragmentTree>,
+) -> (
+    style::FxHashMap<usize, UntypedSize2D<Au>>,
+    FxHashMap<usize, ContainerQueryGeometry>,
+) {
+    fn visit_box_fragment(
+        box_fragment: &BoxFragment,
+        raw_sizes: &mut style::FxHashMap<usize, UntypedSize2D<Au>>,
+        states: &mut FxHashMap<usize, ContainerQueryGeometry>,
+    ) {
+        if let Some(tag) = box_fragment.base.tag &&
+            tag.pseudo_element_chain.is_empty()
+        {
+            let flags = box_fragment.base.flags;
+            let style = box_fragment.style();
+            if style.contains_inline_size(flags) {
+                let size = box_fragment.content_rect().size;
+                let constrained = if style.contains_block_size(flags) {
+                    UntypedSize2D::new(Some(size.width), Some(size.height))
+                } else if style.writing_mode.is_horizontal() {
+                    UntypedSize2D::new(Some(size.width), None)
+                } else {
+                    UntypedSize2D::new(None, Some(size.height))
+                };
+                raw_sizes
+                    .entry(tag.node.0)
+                    .or_insert_with(|| UntypedSize2D::new(size.width, size.height));
+                states
+                    .entry(tag.node.0)
+                    .or_insert(ContainerQueryGeometry { size: constrained });
+            }
+        }
+        for child in &box_fragment.children {
+            visit_fragment(child, raw_sizes, states);
+        }
+    }
+
+    fn visit_fragment(
+        fragment: &Fragment,
+        raw_sizes: &mut style::FxHashMap<usize, UntypedSize2D<Au>>,
+        states: &mut FxHashMap<usize, ContainerQueryGeometry>,
+    ) {
+        match fragment {
+            Fragment::Box(box_fragment) | Fragment::Float(box_fragment) => {
+                visit_box_fragment(box_fragment, raw_sizes, states);
+            },
+            Fragment::LayoutRoot(layout_root) => {
+                let box_fragment = layout_root.inner_box_fragment();
+                visit_box_fragment(&box_fragment, raw_sizes, states);
+            },
+            Fragment::Positioning(positioning) => {
+                for child in &positioning.children {
+                    visit_fragment(child, raw_sizes, states);
+                }
+            },
+            Fragment::AbsoluteOrFixedPositionedPlaceholder(_) |
+            Fragment::Text(_) |
+            Fragment::Image(_) |
+            Fragment::IFrame(_) => {},
+        }
+    }
+
+    let mut raw_sizes = style::FxHashMap::default();
+    let mut states = FxHashMap::default();
+    if let Some(tree) = fragment_tree {
+        for fragment in &tree.root_fragments {
+            visit_fragment(fragment, &mut raw_sizes, &mut states);
+        }
+    }
+    (raw_sizes, states)
+}
+
+fn diff_container_query_states(
+    previous: &FxHashMap<usize, ContainerQueryGeometry>,
+    current: &FxHashMap<usize, ContainerQueryGeometry>,
+) -> FxHashSet<usize> {
+    let mut changed = FxHashSet::default();
+    for (&id, state) in current {
+        if previous.get(&id) != Some(state) {
+            changed.insert(id);
+        }
+    }
+    for &id in previous.keys() {
+        if !current.contains_key(&id) {
+            changed.insert(id);
+        }
+    }
+    changed
+}
+
+fn mark_container_subtrees_for_restyle<'dom>(
+    root_node: ServoLayoutNode<'dom>,
+    changed_ids: &FxHashSet<usize>,
+) -> bool {
+    if changed_ids.is_empty() {
+        return false;
+    }
+    let mut stack = vec![root_node];
+    let mut remaining = changed_ids.len();
+    let mut any_marked = false;
+    while let Some(node) = stack.pop() {
+        if changed_ids.contains(&node.opaque().0) {
+            if let Some(el) = node.as_element() {
+                let style_el = unsafe { el.dangerous_style_element() };
+                if let Some(mut data) = style_el.mutate_data() {
+                    data.hint
+                        .insert(RestyleHint::RESTYLE_DESCENDANTS | RestyleHint::RESTYLE_PSEUDOS);
+                    any_marked = true;
+                }
+                propagate_dirty_descendants_to_root(node, root_node);
+            }
+            remaining -= 1;
+            if remaining == 0 {
+                break;
+            }
+        }
+        stack.extend(node.flat_tree_children());
+    }
+    any_marked
+}
+
 fn transfer_dirty_descendants_to_layout(node: ServoLayoutNode<'_>, force_recurse: bool) {
-    let Some(element) = node.as_element() else {
-        return;
-    };
-    let style_el = unsafe { element.dangerous_style_element() };
-    let had_dirty_descendants = style_el.has_dirty_descendants();
-    let has_damage = element
-        .style_data()
-        .is_some_and(|d| !d.element_data.borrow().damage.is_empty());
-    if !force_recurse && !had_dirty_descendants && !has_damage {
-        return;
+    let mut stack = vec![node];
+    while let Some(current) = stack.pop() {
+        let Some(element) = current.as_element() else {
+            continue;
+        };
+        let style_el = unsafe { element.dangerous_style_element() };
+        let had_dirty_descendants = style_el.has_dirty_descendants();
+        let has_damage = element
+            .style_data()
+            .is_some_and(|d| !d.element_data.borrow().damage.is_empty());
+        if !force_recurse && !had_dirty_descendants && !has_damage {
+            continue;
+        }
+        if had_dirty_descendants {
+            unsafe { style_el.unset_dirty_descendants() };
+        }
+        if element.style_data().is_some() {
+            element.set_has_dirty_layout_descendants();
+        }
+        for child in current.flat_tree_children() {
+            if child.as_element().is_some() {
+                stack.push(child);
+            }
+        }
     }
-    if had_dirty_descendants {
-        unsafe { style_el.unset_dirty_descendants() };
-    }
-    if element.style_data().is_some() {
-        element.set_has_dirty_layout_descendants();
-    }
-    for child in node.flat_tree_children() {
-        if child.as_element().is_some() {
-            transfer_dirty_descendants_to_layout(child, force_recurse);
+}
+
+fn is_element_unstyled_or_display_none(element: ServoLayoutElement<'_>) -> bool {
+    element.style_data().is_none() || element.element_data().styles.is_display_none()
+}
+
+fn svg_has_element_grandchildren(svg_node: ServoLayoutNode<'_>) -> bool {
+    svg_node
+        .flat_tree_children()
+        .filter(|child| child.as_element().is_some())
+        .any(|child| {
+            child
+                .flat_tree_children()
+                .any(|grandchild| grandchild.as_element().is_some())
+        })
+}
+
+fn queue_outermost_svgs_in_subtree<'dom>(
+    root: ServoLayoutNode<'dom>,
+    image_resolver: &ImageResolver,
+    only_with_grandchildren: bool,
+    visited: &mut FxHashSet<OpaqueNode>,
+    queued: &mut FxHashSet<OpaqueNode>,
+) {
+    let mut stack = vec![root];
+    while let Some(node) = stack.pop() {
+        if !visited.insert(node.opaque()) {
+            continue;
+        }
+        if node
+            .as_element()
+            .is_some_and(is_element_unstyled_or_display_none)
+        {
+            continue;
+        }
+        if node.as_svg().is_some() {
+            if (!only_with_grandchildren || svg_has_element_grandchildren(node)) &&
+                queued.insert(node.opaque())
+            {
+                image_resolver.queue_svg_element_for_serialization(node);
+            }
+            continue;
+        }
+        for child in node.flat_tree_children() {
+            if child.as_element().is_some() {
+                stack.push(child);
+            }
         }
     }
 }

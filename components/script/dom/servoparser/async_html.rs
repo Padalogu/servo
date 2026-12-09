@@ -36,7 +36,7 @@ use crate::dom::document::Document;
 use crate::dom::documenttype::DocumentType;
 use crate::dom::element::{Element, ElementCreator};
 use crate::dom::html::htmlformelement::{FormControlElementHelpers, HTMLFormElement};
-use crate::dom::html::htmlscriptelement::HTMLScriptElement;
+use crate::dom::html::htmlscriptelement::RootedScriptElement;
 use crate::dom::html::htmltemplateelement::HTMLTemplateElement;
 use crate::dom::node::Node;
 use crate::dom::node::virtualmethods::vtable_for;
@@ -297,7 +297,7 @@ impl Tokenizer {
         &self,
         input: &BufferQueue,
         cx: &mut js::context::JSContext,
-    ) -> TokenizerResult<DomRoot<HTMLScriptElement>> {
+    ) -> TokenizerResult<RootedScriptElement> {
         let mut send_tendrils = VecDeque::new();
         while let Some(str) = input.pop_front() {
             send_tendrils.push_back(SendTendril::from(str));
@@ -340,7 +340,9 @@ impl Tokenizer {
                     let buffer_queue = create_buffer_queue(updated_input);
                     input.replace_with(buffer_queue);
                     let script = self.get_node(&script.id);
-                    return TokenizerResult::Script(DomRoot::from_ref(script.downcast().unwrap()));
+                    return TokenizerResult::Script(
+                        RootedScriptElement::from_node(&script).unwrap(),
+                    );
                 },
                 FromParserThreadMsg::EncodingIndicator { updated_input, .. } => {
                     // We don't handle encoding indicators yet, so just tell the
@@ -557,9 +559,8 @@ impl Tokenizer {
             },
             ParseOperation::MarkScriptAlreadyStarted { node } => {
                 let node = self.get_node(&node);
-                let script = node.downcast::<HTMLScriptElement>();
-                if let Some(script) = script {
-                    script.set_already_started(true)
+                if let Some(script) = RootedScriptElement::from_node(&node) {
+                    script.as_script_element().set_already_started(true);
                 }
             },
             ParseOperation::ReparentChildren { parent, new_parent } => {

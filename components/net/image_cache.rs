@@ -6,10 +6,15 @@ use std::cell::{Cell, OnceCell};
 use std::cmp::min;
 use std::collections::hash_map::Entry::{Occupied, Vacant};
 use std::collections::{HashMap, HashSet, VecDeque};
+use std::io::Cursor;
 use std::panic::AssertUnwindSafe;
-use std::sync::Arc;
+use std::pin::pin;
+use std::sync::{Arc, LazyLock, Weak};
+use std::task::{Context, Poll, Waker};
 use std::{mem, thread_local};
 
+use async_compression::tokio::bufread::GzipDecoder;
+use data_url::DataUrl;
 use imsz::imsz_from_reader;
 use log::{debug, error, warn};
 use malloc_size_of::{MallocConditionalSizeOf, MallocSizeOf as MallocSizeOfTrait, MallocSizeOfOps};
@@ -19,13 +24,16 @@ use net_traits::image_cache::{
     FontResolver, Image, ImageCache, ImageCacheFactory, ImageCacheResponseCallback,
     ImageCacheResponseMessage, ImageCacheResult, ImageLoadListener, ImageOrMetadataAvailable,
     ImageResponse, MaskImageMode, PendingImageId, RasterizationCompleteResponse,
-    RasterizationResult, VectorImage,
+    RasterizationResult, VectorImage, VectorIntrinsicSize,
 };
 use net_traits::request::CorsSettings;
 use net_traits::{FetchResponseMsg, Metadata, NetworkError};
 use paint_api::{CrossProcessPaintApi, ImageUpdate, SerializableImageData};
 use parking_lot::Mutex;
-use pixels::{CorsStatus, ImageFrame, ImageMetadata, PixelFormat, RasterImage, load_from_memory};
+use pixels::{
+    CorsStatus, ImageFrame, ImageMetadata, PixelFormat, RasterImage, SnapshotColorSpace,
+    load_from_memory,
+};
 use profile_traits::mem::{Report, ReportKind};
 use profile_traits::path;
 use resvg::tiny_skia;
@@ -89,15 +97,172 @@ const MAX_SYNTHETIC_R8_MASK_CACHE_ENTRIES: usize = 64;
 // Helper functions.
 // ======================================================================
 
+fn split_svg_number_and_unit(s: &str) -> Option<(&str, &str)> {
+    let bytes = s.as_bytes();
+    let mut i = 0;
+    if i < bytes.len() && matches!(bytes[i], b'+' | b'-') {
+        i += 1;
+    }
+    let mut saw_digit = false;
+    while i < bytes.len() && bytes[i].is_ascii_digit() {
+        saw_digit = true;
+        i += 1;
+    }
+    if i < bytes.len() && bytes[i] == b'.' {
+        i += 1;
+        while i < bytes.len() && bytes[i].is_ascii_digit() {
+            saw_digit = true;
+            i += 1;
+        }
+    }
+    if !saw_digit {
+        return None;
+    }
+    if i < bytes.len() && matches!(bytes[i], b'e' | b'E') {
+        let exp_start = i;
+        let mut j = i + 1;
+        if j < bytes.len() && matches!(bytes[j], b'+' | b'-') {
+            j += 1;
+        }
+        if j < bytes.len() && bytes[j].is_ascii_digit() {
+            while j < bytes.len() && bytes[j].is_ascii_digit() {
+                j += 1;
+            }
+            i = j;
+        } else {
+            i = exp_start;
+        }
+    }
+    Some(s.split_at(i))
+}
+
+fn parse_svg_length_px(raw: &str) -> Option<f32> {
+    let s = raw.trim();
+    if s.is_empty() || s.ends_with('%') {
+        return None;
+    }
+    let (num_str, unit) = split_svg_number_and_unit(s)?;
+    let val: f32 = num_str.parse().ok()?;
+    if !val.is_finite() || val < 0.0 {
+        return None;
+    }
+    let factor = match unit.trim().to_ascii_lowercase().as_str() {
+        "" | "px" => 1.0,
+        "in" => 96.0,
+        "cm" => 96.0 / 2.54,
+        "mm" => 96.0 / 25.4,
+        "q" => 96.0 / 101.6,
+        "pt" => 96.0 / 72.0,
+        "pc" => 16.0,
+        _ => return None,
+    };
+    Some(val * factor)
+}
+
+fn parse_svg_view_box_ratio(raw: &str) -> Option<f32> {
+    let mut nums = raw
+        .split(|c: char| c.is_ascii_whitespace() || c == ',')
+        .filter(|s| !s.is_empty());
+    let _min_x: f32 = nums.next()?.parse().ok()?;
+    let _min_y: f32 = nums.next()?.parse().ok()?;
+    let w: f32 = nums.next()?.parse().ok()?;
+    let h: f32 = nums.next()?.parse().ok()?;
+    if nums.next().is_some() || !w.is_finite() || !h.is_finite() || w <= 0.0 || h <= 0.0 {
+        return None;
+    }
+    Some(w / h)
+}
+
+fn extract_svg_intrinsic_size(root: &usvg::roxmltree::Node<'_, '_>) -> VectorIntrinsicSize {
+    let width = root.attribute("width").and_then(parse_svg_length_px);
+    let height = root.attribute("height").and_then(parse_svg_length_px);
+    let view_box_ratio = root.attribute("viewBox").and_then(parse_svg_view_box_ratio);
+    let aspect_ratio = match (width, height) {
+        (Some(w), Some(h)) if w > 0.0 && h > 0.0 => Some(w / h),
+        _ => view_box_ratio,
+    };
+    VectorIntrinsicSize {
+        width,
+        height,
+        aspect_ratio,
+    }
+}
+
+fn decompress_gzip_svg(bytes: &[u8]) -> Option<Vec<u8>> {
+    use tokio::io::{AsyncRead, ReadBuf};
+
+    let mut decoder = pin!(GzipDecoder::new(Cursor::new(bytes)));
+    let mut cx = Context::from_waker(Waker::noop());
+    let mut out = Vec::new();
+    let mut chunk = [0u8; 8192];
+    loop {
+        let mut read_buf = ReadBuf::new(&mut chunk);
+        match decoder.as_mut().poll_read(&mut cx, &mut read_buf) {
+            Poll::Ready(Ok(())) => {
+                let filled = read_buf.filled();
+                if filled.is_empty() {
+                    return Some(out);
+                }
+                out.extend_from_slice(filled);
+            },
+            Poll::Ready(Err(_)) | Poll::Pending => return None,
+        }
+    }
+}
+
 fn parse_svg_document_in_memory(
     bytes: &[u8],
     usvg_options: Arc<usvg::Options>,
-) -> Result<usvg::Tree, &'static str> {
-    usvg::Tree::from_data(bytes, &usvg_options)
-        .inspect_err(|error| {
+) -> Result<(Option<Arc<usvg::Tree>>, VectorIntrinsicSize), &'static str> {
+    let decompressed;
+    let xml_bytes = if bytes.starts_with(&[0x1f, 0x8b]) {
+        decompressed = decompress_gzip_svg(bytes).ok_or("Not a valid SVG document")?;
+        decompressed.as_slice()
+    } else {
+        bytes
+    };
+    let Ok(text) = std::str::from_utf8(xml_bytes) else {
+        return Err("Not a valid SVG document");
+    };
+    let xml_opt = usvg::roxmltree::ParsingOptions {
+        allow_dtd: true,
+        ..Default::default()
+    };
+    let doc = usvg::roxmltree::Document::parse_with_options(text, xml_opt).map_err(|error| {
+        warn!("Error when parsing SVG XML: {error}");
+        "Not a valid SVG document"
+    })?;
+    let root = doc.root_element();
+    if !root.tag_name().name().eq_ignore_ascii_case("svg") {
+        return Err("Not a valid SVG document");
+    }
+    let intrinsic_size = extract_svg_intrinsic_size(&root);
+    let sanitized_xml = sanitize_cyclic_svg_templates(text, &doc);
+    let doc_for_usvg;
+    let usvg_doc = if let Some(ref sanitized) = sanitized_xml {
+        doc_for_usvg = usvg::roxmltree::Document::parse_with_options(
+            sanitized,
+            usvg::roxmltree::ParsingOptions {
+                allow_dtd: true,
+                ..Default::default()
+            },
+        )
+        .map_err(|error| {
+            warn!("Error when parsing sanitized SVG XML: {error}");
+            "Not a valid SVG document"
+        })?;
+        &doc_for_usvg
+    } else {
+        &doc
+    };
+    match usvg::Tree::from_xmltree(usvg_doc, &usvg_options) {
+        Ok(tree) => Ok((Some(Arc::new(tree)), intrinsic_size)),
+        Err(usvg::Error::InvalidSize) => Ok((None, intrinsic_size)),
+        Err(error) => {
             warn!("Error when parsing SVG data: {error}");
-        })
-        .map_err(|_| "Not a valid SVG document")
+            Err("Not a valid SVG document")
+        },
+    }
 }
 
 fn decode_bytes_sync(
@@ -108,19 +273,18 @@ fn decode_bytes_sync(
     usvg_options: Arc<usvg::Options>,
 ) -> DecoderMsg {
     let is_svg_document = content_type.is_some_and(|content_type| {
-        (
-            content_type.type_(),
-            content_type.subtype(),
-            content_type.suffix(),
-        ) == (mime::IMAGE, mime::SVG, Some(mime::XML))
+        content_type.type_() == mime::IMAGE &&
+            content_type.subtype() == mime::SVG &&
+            matches!(content_type.suffix(), Some(mime::XML) | None)
     });
 
     let image = if is_svg_document {
         parse_svg_document_in_memory(bytes, usvg_options)
             .ok()
-            .map(|svg_tree| {
+            .map(|(svg_tree, intrinsic_size)| {
                 DecodedImage::Vector(VectorImageData {
-                    svg_tree: Arc::new(svg_tree),
+                    svg_tree,
+                    intrinsic_size,
                     cors_status: cors,
                 })
             })
@@ -207,7 +371,8 @@ fn extract_r8_mask_bytes(image: &RasterImage, mode: MaskImageMode) -> Option<Vec
                 let mut out = Vec::with_capacity(pixel_count);
                 for px in bytes[..pixel_count * 4].chunks_exact(4) {
                     // Stored pixels are already premultiplied by alpha, matching CSS Masking 1 §7.7.
-                    let lum = (54 * px[0] as u32 + 183 * px[1] as u32 + 19 * px[2] as u32 + 128) >> 8;
+                    let lum =
+                        (54 * px[0] as u32 + 183 * px[1] as u32 + 19 * px[2] as u32 + 128) >> 8;
                     out.push(lum.min(255) as u8);
                 }
                 Some(out)
@@ -218,7 +383,8 @@ fn extract_r8_mask_bytes(image: &RasterImage, mode: MaskImageMode) -> Option<Vec
                 }
                 let mut out = Vec::with_capacity(pixel_count);
                 for px in bytes[..pixel_count * 4].chunks_exact(4) {
-                    let lum = (54 * px[2] as u32 + 183 * px[1] as u32 + 19 * px[0] as u32 + 128) >> 8;
+                    let lum =
+                        (54 * px[2] as u32 + 183 * px[1] as u32 + 19 * px[0] as u32 + 128) >> 8;
                     out.push(lum.min(255) as u8);
                 }
                 Some(out)
@@ -229,7 +395,8 @@ fn extract_r8_mask_bytes(image: &RasterImage, mode: MaskImageMode) -> Option<Vec
                 }
                 let mut out = Vec::with_capacity(pixel_count);
                 for px in bytes[..pixel_count * 3].chunks_exact(3) {
-                    let lum = (54 * px[0] as u32 + 183 * px[1] as u32 + 19 * px[2] as u32 + 128) >> 8;
+                    let lum =
+                        (54 * px[0] as u32 + 183 * px[1] as u32 + 19 * px[2] as u32 + 128) >> 8;
                     out.push(lum.min(255) as u8);
                 }
                 Some(out)
@@ -310,6 +477,18 @@ impl AllPendingLoads {
         })
     }
 
+    fn remove_by_url(
+        &mut self,
+        url: &ServoUrl,
+        origin: &ImmutableOrigin,
+        cors_setting: &Option<CorsSettings>,
+    ) -> Option<PendingLoad> {
+        let key = self
+            .url_to_load_key
+            .remove(&(url.clone(), origin.clone(), *cors_setting))?;
+        self.loads.remove(&key)
+    }
+
     fn get_cached(
         &mut self,
         url: ServoUrl,
@@ -338,6 +517,36 @@ impl AllPendingLoads {
                 }
             },
         }
+    }
+}
+
+type RasterizationListeners = Vec<(PipelineId, ImageCacheResponseCallback)>;
+
+fn notify_rasterization_complete_listeners(
+    image_id: PendingImageId,
+    requested_size: DeviceIntSize,
+    listeners: RasterizationListeners,
+) {
+    for (pipeline_id, callback) in listeners {
+        callback(ImageCacheResponseMessage::VectorImageRasterizationComplete(
+            RasterizationCompleteResponse {
+                pipeline_id,
+                image_id,
+                requested_size,
+            },
+        ));
+    }
+}
+
+fn notify_evicted_listeners(
+    pending_raster: Vec<(PendingImageId, DeviceIntSize, RasterizationListeners)>,
+    pending_load_listeners: Vec<ImageLoadListener>,
+) {
+    for (image_id, requested_size, listeners) in pending_raster {
+        notify_rasterization_complete_listeners(image_id, requested_size, listeners);
+    }
+    for listener in pending_load_listeners {
+        listener.respond(ImageResponse::FailedToLoadOrDecode);
     }
 }
 
@@ -380,7 +589,8 @@ impl CompletedLoad {
 #[derive(Clone, MallocSizeOf)]
 struct VectorImageData {
     #[conditional_malloc_size_of]
-    svg_tree: Arc<usvg::Tree>,
+    svg_tree: Option<Arc<usvg::Tree>>,
+    intrinsic_size: VectorIntrinsicSize,
     cors_status: CorsStatus,
 }
 
@@ -632,6 +842,10 @@ impl SvgRasterizationTaskStore {
     fn remove_all_for_id(&mut self, pending_image_id: PendingImageId) {
         self.0.retain(|(id, _size)| *id != pending_image_id);
     }
+
+    fn has_pending_for_id(&self, pending_image_id: PendingImageId) -> bool {
+        self.0.iter().any(|(id, _size)| *id == pending_image_id)
+    }
 }
 
 #[derive(Clone, Copy, MallocSizeOf)]
@@ -665,8 +879,20 @@ struct ImageCacheStore {
     /// Maps an `SVGSVGElement` uuid to its latest completed `PendingImageId`
     svg_id_image_id_map: FxHashMap<Uuid, PendingImageId>,
 
-    /// Maps in-flight SVG rasterization `PendingImageId`s back to their `SVGSVGElement` uuid
-    pending_svg_ids: FxHashMap<PendingImageId, Uuid>,
+    /// Maps in-flight SVG rasterization `PendingImageId`s back to `(svg_id, seq)`
+    pending_svg_ids: FxHashMap<PendingImageId, (Uuid, u64)>,
+
+    /// Monotonic sequence numbers allocated per `SVGSVGElement` uuid for SVG rasterizations
+    svg_next_seq: FxHashMap<Uuid, u64>,
+
+    /// Highest queued sequence number per `SVGSVGElement` uuid (used to coalesce stale queued jobs)
+    svg_latest_queued_seq: FxHashMap<Uuid, u64>,
+
+    /// Highest completed sequence number per `SVGSVGElement` uuid (used to ignore out-of-order jobs)
+    svg_latest_completed_seq: FxHashMap<Uuid, u64>,
+
+    /// Rasterization tasks skipped due to supersession before a listener was attached
+    superseded_rasterization_tasks: FxHashSet<(PendingImageId, DeviceIntSize)>,
 
     /// Maps `(source_image_key, mask_mode)` to its cached single-channel `R8` WebRender mask key.
     mask_image_keys: FxHashMap<(WebRenderImageKey, MaskImageMode), WebRenderImageKey>,
@@ -844,32 +1070,34 @@ impl ImageCacheStore {
                     _ => None,
                 }
             })
-            .chain(self.rasterized_vector_images.iter().filter_map(
-                |(&(image_id, size), task)| {
-                    if task.decoded_bytes == 0 {
-                        return None;
-                    }
-                    if matches!(
-                        protected,
-                        Some(ProtectedLruEntry::RasterizedSvg(pid, psize))
-                            if pid == image_id && psize == size
-                    ) {
-                        return None;
-                    }
-                    if task
-                        .result
-                        .as_ref()
-                        .is_some_and(|image| !image.should_animate())
-                    {
-                        Some((
-                            task.last_used_seq,
-                            LruEvictionCandidate::RasterizedSvg(image_id, size),
-                        ))
-                    } else {
-                        None
-                    }
-                },
-            ))
+            .chain(
+                self.rasterized_vector_images
+                    .iter()
+                    .filter_map(|(&(image_id, size), task)| {
+                        if task.decoded_bytes == 0 {
+                            return None;
+                        }
+                        if matches!(
+                            protected,
+                            Some(ProtectedLruEntry::RasterizedSvg(pid, psize))
+                                if pid == image_id && psize == size
+                        ) {
+                            return None;
+                        }
+                        if task
+                            .result
+                            .as_ref()
+                            .is_some_and(|image| !image.should_animate())
+                        {
+                            Some((
+                                task.last_used_seq,
+                                LruEvictionCandidate::RasterizedSvg(image_id, size),
+                            ))
+                        } else {
+                            None
+                        }
+                    }),
+            )
             .collect();
 
         candidates.sort_unstable_by_key(|(seq, _)| *seq);
@@ -880,10 +1108,15 @@ impl ImageCacheStore {
             }
             match candidate {
                 LruEvictionCandidate::Completed((url, origin, cors_setting)) => {
-                    self.remove_loaded_image(&url, &origin, &cors_setting);
+                    for (image_id, size, listeners) in
+                        self.remove_loaded_image(&url, &origin, &cors_setting)
+                    {
+                        notify_rasterization_complete_listeners(image_id, size, listeners);
+                    }
                 },
                 LruEvictionCandidate::RasterizedSvg(image_id, size) => {
-                    self.remove_rasterized_vector_image(&image_id, &size);
+                    let listeners = self.remove_rasterized_vector_image(&image_id, &size);
+                    notify_rasterization_complete_listeners(image_id, size, listeners);
                 },
             }
         }
@@ -929,32 +1162,27 @@ impl ImageCacheStore {
             self.delete_mask_images_for_source(wr_key);
         }
 
-        for (pipeline_id, callback) in listeners {
-            callback(ImageCacheResponseMessage::VectorImageRasterizationComplete(
-                RasterizationCompleteResponse {
-                    pipeline_id,
-                    image_id: pending_image_id,
-                    requested_size,
-                },
-            ));
-        }
+        notify_rasterization_complete_listeners(pending_image_id, requested_size, listeners);
 
-        if let Some(svg_id) = self.pending_svg_ids.remove(&pending_image_id) {
-            if let Some(old_mapped_image_id) =
-                self.svg_id_image_id_map.insert(svg_id, pending_image_id) &&
-                old_mapped_image_id != pending_image_id
-            {
-                self.vector_images.remove(&old_mapped_image_id);
-                let old_sizes: Vec<DeviceIntSize> = self
-                    .rasterized_vector_images
-                    .keys()
-                    .filter_map(|(id, size)| (*id == old_mapped_image_id).then_some(*size))
-                    .collect();
-                for size in old_sizes {
-                    self.remove_rasterized_vector_image(&old_mapped_image_id, &size);
-                }
+        if let Some((svg_id, seq)) = self.pending_svg_ids.remove(&pending_image_id) {
+            let latest_completed = self
+                .svg_latest_completed_seq
+                .get(&svg_id)
+                .copied()
+                .unwrap_or(0);
+            if seq >= latest_completed {
+                self.svg_latest_completed_seq.insert(svg_id, seq);
+                self.svg_id_image_id_map.insert(svg_id, pending_image_id);
+            } else {
+                let listeners =
+                    self.remove_rasterized_vector_image(&pending_image_id, &requested_size);
+                notify_rasterization_complete_listeners(
+                    pending_image_id,
+                    requested_size,
+                    listeners,
+                );
                 self.svg_rasterization_task_store
-                    .remove_all_for_id(old_mapped_image_id);
+                    .remove_being_rasterized(pending_image_id, requested_size);
             }
         }
 
@@ -980,16 +1208,34 @@ impl ImageCacheStore {
             },
             LoadResult::LoadedVectorImage(vector_image) => {
                 self.vector_images.insert(key, vector_image.clone());
-                let natural_dimensions = vector_image.svg_tree.size().to_int_size();
-                let metadata = ImageMetadata {
-                    width: natural_dimensions.width(),
-                    height: natural_dimensions.height(),
+                let metadata = if let Some(ref svg_tree) = vector_image.svg_tree {
+                    let natural_dimensions = svg_tree.size().to_int_size();
+                    ImageMetadata {
+                        width: natural_dimensions.width(),
+                        height: natural_dimensions.height(),
+                    }
+                } else {
+                    ImageMetadata {
+                        width: vector_image
+                            .intrinsic_size
+                            .width
+                            .unwrap_or(0.0)
+                            .round()
+                            .clamp(0.0, u32::MAX as f32) as u32,
+                        height: vector_image
+                            .intrinsic_size
+                            .height
+                            .unwrap_or(0.0)
+                            .round()
+                            .clamp(0.0, u32::MAX as f32) as u32,
+                    }
                 };
 
                 let vector_image = VectorImage {
                     id: key,
                     svg_id: None,
                     metadata,
+                    intrinsic_size: vector_image.intrinsic_size,
                     cors_status: vector_image.cors_status,
                     load_time: pending_load.response_end,
                 };
@@ -1049,7 +1295,8 @@ impl ImageCacheStore {
         url: &ServoUrl,
         origin: &ImmutableOrigin,
         cors_setting: &Option<CorsSettings>,
-    ) {
+    ) -> Vec<(PendingImageId, DeviceIntSize, RasterizationListeners)> {
+        let mut pending_raster = Vec::new();
         if let Some(loaded_image) =
             self.completed_loads
                 .remove(&(url.clone(), origin.clone(), *cors_setting))
@@ -1057,30 +1304,65 @@ impl ImageCacheStore {
             self.total_decoded_bytes = self
                 .total_decoded_bytes
                 .saturating_sub(loaded_image.decoded_bytes);
-            if let ImageResponse::Loaded(Image::Raster(image), _) = loaded_image.image_response &&
-                let Some(id) = image.id
-            {
-                self.paint_api.update_images(
-                    self.webview_id.into(),
-                    vec![ImageUpdate::DeleteImage(id)].into(),
-                );
-                self.delete_mask_images_for_source(id);
+            match loaded_image.image_response {
+                ImageResponse::Loaded(Image::Raster(image), _) => {
+                    if let Some(id) = image.id {
+                        self.paint_api.update_images(
+                            self.webview_id.into(),
+                            vec![ImageUpdate::DeleteImage(id)].into(),
+                        );
+                        self.delete_mask_images_for_source(id);
+                    }
+                },
+                ImageResponse::Loaded(Image::Vector(vector_image), _) => {
+                    let still_referenced = self.completed_loads.values().any(|load| {
+                        matches!(
+                            &load.image_response,
+                            ImageResponse::Loaded(Image::Vector(v), _) if v.id == vector_image.id
+                        )
+                    });
+                    if !still_referenced {
+                        self.vector_images.remove(&vector_image.id);
+                        self.superseded_rasterization_tasks
+                            .retain(|(id, _)| *id != vector_image.id);
+                        let is_active_fallback = self
+                            .svg_id_image_id_map
+                            .values()
+                            .any(|&mapped| mapped == vector_image.id);
+                        if !is_active_fallback {
+                            let old_sizes: Vec<DeviceIntSize> = self
+                                .rasterized_vector_images
+                                .keys()
+                                .filter_map(|(id, size)| (*id == vector_image.id).then_some(*size))
+                                .collect();
+                            for size in old_sizes {
+                                let listeners =
+                                    self.remove_rasterized_vector_image(&vector_image.id, &size);
+                                if !listeners.is_empty() {
+                                    pending_raster.push((vector_image.id, size, listeners));
+                                }
+                            }
+                            self.svg_rasterization_task_store
+                                .remove_all_for_id(vector_image.id);
+                        }
+                    }
+                },
+                _ => {},
             }
         }
+        pending_raster
     }
 
     fn remove_rasterized_vector_image(
         &mut self,
         image_id: &PendingImageId,
         device_size: &DeviceIntSize,
-    ) {
+    ) -> RasterizationListeners {
         if let Some(entry) = self
             .rasterized_vector_images
             .remove(&(*image_id, *device_size))
         {
-            self.total_decoded_bytes = self
-                .total_decoded_bytes
-                .saturating_sub(entry.decoded_bytes);
+            self.total_decoded_bytes = self.total_decoded_bytes.saturating_sub(entry.decoded_bytes);
             if let Some(result) = entry.result {
                 if let Some(image_id) = result.id {
                     self.paint_api.update_images(
@@ -1089,12 +1371,14 @@ impl ImageCacheStore {
                     );
                     self.delete_mask_images_for_source(image_id);
                 }
+                Vec::new()
             } else {
                 // If there is no corresponding rasterized_vector_image result,
                 // then the vector image is either being rasterized or is in
                 // self.store.key_cache.pending_image_keys. Either way, we need to notify the
                 // KeyCache that it was evicted.
                 self.evict_image_from_keycache(image_id, device_size);
+                entry.listeners
             }
         } else {
             // If there is no corresponding rasterized_vector_image result,
@@ -1102,6 +1386,7 @@ impl ImageCacheStore {
             // self.store.key_cache.pending_image_keys. Either way, we need to notify the
             // KeyCache that it was evicted.
             self.evict_image_from_keycache(image_id, device_size);
+            Vec::new()
         }
     }
 
@@ -1113,9 +1398,7 @@ impl ImageCacheStore {
         origin: ImmutableOrigin,
         cors_setting: Option<CorsSettings>,
     ) -> Option<Result<(Image, ServoUrl), ()>> {
-        let completed_load = self
-            .completed_loads
-            .get_mut(&(url, origin, cors_setting))?;
+        let completed_load = self.completed_loads.get_mut(&(url, origin, cors_setting))?;
         self.lru_seq_counter = self.lru_seq_counter.wrapping_add(1);
         completed_load.last_used_seq = self.lru_seq_counter;
         Some(match &completed_load.image_response {
@@ -1139,6 +1422,55 @@ impl ImageCacheStore {
         };
         self.complete_load(msg.key, image);
     }
+}
+
+type SharedFontDb = Arc<Mutex<Arc<fontdb::Database>>>;
+type SharedFontDbEntry = (Weak<dyn FontResolver>, SharedFontDb);
+
+static SHARED_SVG_FONTDBS: LazyLock<Mutex<Vec<SharedFontDbEntry>>> =
+    LazyLock::new(|| Mutex::new(Vec::new()));
+
+fn shared_fontdb_for_resolver(font_resolver: &Arc<dyn FontResolver>) -> SharedFontDb {
+    let mut registry = SHARED_SVG_FONTDBS.lock();
+    registry.retain(|(weak, _)| weak.strong_count() > 0);
+    let target_ptr = Arc::as_ptr(font_resolver).cast::<()>();
+    if let Some((_, db)) = registry
+        .iter()
+        .find(|(weak, _)| std::ptr::eq(weak.as_ptr().cast::<()>(), target_ptr))
+    {
+        return db.clone();
+    }
+    let db = Arc::new(Mutex::new(Arc::new(fontdb::Database::new())));
+    registry.push((Arc::downgrade(font_resolver), db.clone()));
+    db
+}
+
+fn sniff_svg_embedded_image_mime(data: &[u8]) -> Option<&'static str> {
+    if data.starts_with(b"\x89PNG\r\n\x1a\n") {
+        return Some("image/png");
+    }
+    if data.starts_with(b"\xff\xd8\xff") {
+        return Some("image/jpeg");
+    }
+    if data.starts_with(b"GIF87a") || data.starts_with(b"GIF89a") {
+        return Some("image/gif");
+    }
+    if data.len() >= 12 && data.starts_with(b"RIFF") && &data[8..12] == b"WEBP" {
+        return Some("image/webp");
+    }
+    let trimmed = data.strip_prefix(b"\xEF\xBB\xBF").unwrap_or(data);
+    let trimmed = trimmed.trim_ascii_start();
+    if trimmed
+        .get(..4)
+        .is_some_and(|prefix| prefix.eq_ignore_ascii_case(b"<svg")) ||
+        trimmed.starts_with(b"<?xml") ||
+        trimmed
+            .get(..9)
+            .is_some_and(|prefix| prefix.eq_ignore_ascii_case(b"<!doctype"))
+    {
+        return Some("image/svg+xml");
+    }
+    None
 }
 
 pub struct ImageCacheFactoryImpl {
@@ -1185,26 +1517,82 @@ impl ImageCacheFactoryImpl {
         paint_api: &CrossProcessPaintApi,
         font_resolver: Arc<dyn FontResolver>,
     ) -> Arc<ImageCacheImpl> {
-        let image_string_href_resolver = Box::new(move |_: &str, _: &usvg::Options| {
-            // Do not try to load `href` in <image> as local file path.
+        let shared_fontdb = shared_fontdb_for_resolver(&font_resolver);
+        let default_data_resolver = usvg::ImageHrefResolver::default_data_resolver();
+        let resolve_data =
+            Box::new(move |mime: &str, data: Arc<Vec<u8>>, opts: &usvg::Options| {
+                let mime_lower = mime.to_ascii_lowercase();
+                if let Some(kind) = default_data_resolver(mime_lower.as_str(), data.clone(), opts)
+                {
+                    return Some(kind);
+                }
+                match mime_lower.as_str() {
+                    "image/x-png" => Some(usvg::ImageKind::PNG(data)),
+                    "image/svg" | "application/svg+xml" | "text/xml" | "application/xml" => {
+                        default_data_resolver("image/svg+xml", data, opts)
+                    },
+                    "application/octet-stream" => sniff_svg_embedded_image_mime(&data)
+                        .and_then(|sniffed| default_data_resolver(sniffed, data, opts)),
+                    _ => None,
+                }
+            });
+        let image_string_href_resolver = Box::new(move |href: &str, opts: &usvg::Options| {
+            // Do not try to load `href` in <image> as local file path, but handle
+            // whitespace-padded `data:` URIs that `usvg` routed to `resolve_string`.
+            let trimmed = href.trim();
+            if trimmed != href &&
+                trimmed
+                    .get(..5)
+                    .is_some_and(|prefix| prefix.eq_ignore_ascii_case("data:"))
+            {
+                if let Ok(url) = DataUrl::process(trimmed) {
+                    if let Ok((data, _)) = url.decode_to_vec() {
+                        let mime = format!(
+                            "{}/{}",
+                            url.mime_type().type_.as_str(),
+                            url.mime_type().subtype.as_str()
+                        );
+                        return (opts.image_href_resolver.resolve_data)(
+                            &mime,
+                            Arc::new(data),
+                            opts,
+                        );
+                    }
+                }
+            }
             None
         });
         let font_resolver2 = font_resolver.clone();
         let font_resolver3 = font_resolver.clone();
+        let shared_fontdb_select = shared_fontdb.clone();
+        let shared_fontdb_fallback = shared_fontdb.clone();
         let usvg_font_resolver = usvg::FontResolver {
-            select_font: Box::new(move |font, database| font_resolver2.resolve(font, database)),
+            select_font: Box::new(move |font, database| {
+                let mut guard = shared_fontdb_select.lock();
+                let id = font_resolver2.resolve(font, &mut *guard).or_else(|| {
+                    // `usvg` skips the entire span when `select_font` returns `None`
+                    // (e.g. default `"Times New Roman"` on Linux). Seed a Latin fallback
+                    // face so layout proceeds and `select_fallback` runs per character.
+                    font_resolver2.resolve_fallback('A', &[], &mut *guard)
+                });
+                *database = Arc::clone(&*guard);
+                id
+            }),
             select_fallback: Box::new(move |char, ids, database| {
-                font_resolver3.resolve_fallback(char, ids, database)
+                let mut guard = shared_fontdb_fallback.lock();
+                let id = font_resolver3.resolve_fallback(char, ids, &mut *guard);
+                *database = Arc::clone(&*guard);
+                id
             }),
         };
 
         let opt = usvg::Options {
             image_href_resolver: usvg::ImageHrefResolver {
-                resolve_data: usvg::ImageHrefResolver::default_data_resolver(),
+                resolve_data,
                 resolve_string: image_string_href_resolver,
             },
             font_resolver: usvg_font_resolver,
-            fontdb: Arc::new(fontdb::Database::new()),
+            fontdb: Arc::clone(&*shared_fontdb.lock()),
             ..usvg::Options::default()
         };
 
@@ -1222,6 +1610,10 @@ impl ImageCacheFactoryImpl {
                 svg_rasterization_task_store: SvgRasterizationTaskStore::default(),
                 svg_id_image_id_map: FxHashMap::default(),
                 pending_svg_ids: FxHashMap::default(),
+                svg_next_seq: FxHashMap::default(),
+                svg_latest_queued_seq: FxHashMap::default(),
+                svg_latest_completed_seq: FxHashMap::default(),
+                superseded_rasterization_tasks: FxHashSet::default(),
                 mask_image_keys: FxHashMap::default(),
                 r8_mask_image_keys: FxHashMap::default(),
                 max_decoded_bytes: self.max_decoded_bytes,
@@ -1391,20 +1783,19 @@ impl ImageCache for ImageCacheImpl {
         {
             let mut store = self.store.lock();
             let key = (image_id, requested_size);
-            if !store.vector_images.contains_key(&image_id) {
+            if store.superseded_rasterization_tasks.remove(&key) {
+                // Task was skipped because a newer animation frame superseded it before execution;
+                // notify immediately so pending rasterization tracking is cleared.
+            } else if !store.vector_images.contains_key(&image_id) {
                 warn!("Unknown image requested for rasterization for key {key:?}");
-                return;
-            };
-
-            let Some(task) = store.rasterized_vector_images.get_mut(&key) else {
+            } else if let Some(task) = store.rasterized_vector_images.get_mut(&key) {
+                // If `result` is `None`, the task is still pending.
+                if task.result.is_none() {
+                    task.listeners.push((pipeline_id, callback));
+                    return;
+                }
+            } else {
                 warn!("Image rasterization task not found in the cache for key {key:?}");
-                return;
-            };
-
-            // If `result` is `None`, the task is still pending.
-            if task.result.is_none() {
-                task.listeners.push((pipeline_id, callback));
-                return;
             }
         }
 
@@ -1441,31 +1832,25 @@ impl ImageCache for ImageCacheImpl {
             entry.last_used_seq = next_seq;
             let image = result.clone();
             store.lru_seq_counter = next_seq;
-            if let Some(svg_id) = svg_id &&
-                let Some(old_mapped_image_id) = store.svg_id_image_id_map.insert(svg_id, image_id) &&
-                old_mapped_image_id != image_id
-            {
-                store.vector_images.remove(&old_mapped_image_id);
-                let old_sizes: Vec<DeviceIntSize> = store
-                    .rasterized_vector_images
-                    .keys()
-                    .filter_map(|(id, size)| (*id == old_mapped_image_id).then_some(*size))
-                    .collect();
-                for size in old_sizes {
-                    store.remove_rasterized_vector_image(&old_mapped_image_id, &size);
-                }
-                store
-                    .svg_rasterization_task_store
-                    .remove_all_for_id(old_mapped_image_id);
+            if let Some(svg_id) = svg_id {
+                let seq = *store
+                    .svg_next_seq
+                    .entry(svg_id)
+                    .and_modify(|s| *s = s.wrapping_add(1))
+                    .or_insert(1);
+                store.svg_latest_queued_seq.insert(svg_id, seq);
+                store.svg_latest_completed_seq.insert(svg_id, seq);
+                store.svg_id_image_id_map.insert(svg_id, image_id);
             }
             return RasterizationResult::Image(image);
         }
 
-        if let Some(svg_id) = svg_id {
-            store.pending_svg_ids.insert(image_id, svg_id);
-        }
+        let Some(svg_tree) = vector_image.svg_tree else {
+            debug!("SVG image {image_id:?} has zero-sized viewport; skipping rasterization");
+            return RasterizationResult::InvalidSvgParameters;
+        };
 
-        let natural_size = vector_image.svg_tree.size().to_int_size();
+        let natural_size = svg_tree.size().to_int_size();
         let natural_tinyskia_size = {
             let width = natural_size.width().min(MAX_SVG_PIXMAP_DIMENSION);
             let height = natural_size.height().min(MAX_SVG_PIXMAP_DIMENSION);
@@ -1504,11 +1889,70 @@ impl ImageCache for ImageCacheImpl {
             return RasterizationResult::PendingRasterization;
         }
 
+        let task_seq = svg_id.map(|svg_id| {
+            let seq = *store
+                .svg_next_seq
+                .entry(svg_id)
+                .and_modify(|s| *s = s.wrapping_add(1))
+                .or_insert(1);
+            store.svg_latest_queued_seq.insert(svg_id, seq);
+            store.pending_svg_ids.insert(image_id, (svg_id, seq));
+            seq
+        });
+
         let store = self.store.clone();
         self.thread_pool.spawn(move || {
+            if let (Some(svg_id), Some(my_seq)) = (svg_id, task_seq) {
+                let mut guard = store.lock();
+                let is_superseded = guard
+                    .svg_latest_queued_seq
+                    .get(&svg_id)
+                    .is_some_and(|&latest| my_seq < latest) ||
+                    !guard.vector_images.contains_key(&image_id);
+                if is_superseded {
+                    guard
+                        .svg_rasterization_task_store
+                        .remove_being_rasterized(image_id, requested_size);
+                    let listeners = if let Some(mut task) = guard
+                        .rasterized_vector_images
+                        .remove(&(image_id, requested_size))
+                    {
+                        guard.total_decoded_bytes = guard
+                            .total_decoded_bytes
+                            .saturating_sub(task.decoded_bytes);
+                        std::mem::take(&mut task.listeners)
+                    } else {
+                        Vec::new()
+                    };
+                    if listeners.is_empty() {
+                        guard
+                            .superseded_rasterization_tasks
+                            .insert((image_id, requested_size));
+                    }
+                    if !guard
+                        .svg_rasterization_task_store
+                        .has_pending_for_id(image_id)
+                    {
+                        guard.pending_svg_ids.remove(&image_id);
+                    }
+                    drop(guard);
+                    for (pipeline_id, callback) in listeners {
+                        callback(ImageCacheResponseMessage::VectorImageRasterizationComplete(
+                            RasterizationCompleteResponse {
+                                pipeline_id,
+                                image_id,
+                                requested_size,
+                            },
+                        ));
+                    }
+                    return;
+                }
+            }
+
+            let tree_size = svg_tree.size();
             let transform = tiny_skia::Transform::from_scale(
-                tinyskia_requested_size.width() as f32 / natural_size.width() as f32,
-                tinyskia_requested_size.height() as f32 / natural_size.height() as f32,
+                tinyskia_requested_size.width() as f32 / tree_size.width(),
+                tinyskia_requested_size.height() as f32 / tree_size.height(),
             );
             let mut pixmap = tiny_skia::Pixmap::new(
                 tinyskia_requested_size.width(),
@@ -1530,7 +1974,7 @@ impl ImageCache for ImageCacheImpl {
             // doesn't use internal global state that could become invalid after the panic.
             SUPPRESS_ABORT_IN_PANIC_HOOK.set(true);
             let resvg_result = std::panic::catch_unwind(AssertUnwindSafe(|| {
-                resvg::render(&vector_image.svg_tree, transform, &mut pixmap.as_mut());
+                resvg::render(&svg_tree, transform, &mut pixmap.as_mut());
 
                 let bytes = pixmap.take();
                 let frame = ImageFrame {
@@ -1553,6 +1997,7 @@ impl ImageCache for ImageCacheImpl {
                     load_time: None,
                     is_opaque: false,
                     loop_count: None,
+                    color_space: SnapshotColorSpace::Srgb,
                 }
             }));
             SUPPRESS_ABORT_IN_PANIC_HOOK.set(false);
@@ -1568,27 +2013,38 @@ impl ImageCache for ImageCacheImpl {
                 },
                 Err(_) => {
                     warn!("resvg panicked while rasterizing SVG image {image_id:?} at {requested_size:?}");
-                    let mut store = store.lock();
-                    // Clean up data for this rasterization request.
-                    store
-                        .svg_rasterization_task_store
-                        .remove_being_rasterized(image_id, requested_size);
-                    store.pending_svg_ids.remove(&image_id);
-                    if let Some(removed) = store
-                        .rasterized_vector_images
-                        .remove(&(image_id, requested_size))
-                    {
-                        store.total_decoded_bytes = store
-                            .total_decoded_bytes
-                            .saturating_sub(removed.decoded_bytes);
-                    }
+                    let panic_listeners = {
+                        let mut store = store.lock();
+                        // Clean up data for this rasterization request.
+                        store
+                            .svg_rasterization_task_store
+                            .remove_being_rasterized(image_id, requested_size);
+                        store.pending_svg_ids.remove(&image_id);
+                        let panic_listeners = if let Some(removed) = store
+                            .rasterized_vector_images
+                            .remove(&(image_id, requested_size))
+                        {
+                            store.total_decoded_bytes = store
+                                .total_decoded_bytes
+                                .saturating_sub(removed.decoded_bytes);
+                            removed.listeners
+                        } else {
+                            Vec::new()
+                        };
 
-                    // Remove the `image_id` from `vector_images` so the check at the top of this
-                    // method will fail for subsequent calls and won't trigger rasterization
-                    // again. Note, however, this means subsequent rasterization requests for
-                    // a different `requested_size` will also fail, but the panics in resvg so far
-                    // seem indepenent of the size, so this should be good enough.
-                    store.vector_images.remove(&image_id);
+                        // Remove the `image_id` from `vector_images` so the check at the top of this
+                        // method will fail for subsequent calls and won't trigger rasterization
+                        // again. Note, however, this means subsequent rasterization requests for
+                        // a different `requested_size` will also fail, but the panics in resvg so far
+                        // seem indepenent of the size, so this should be good enough.
+                        store.vector_images.remove(&image_id);
+                        panic_listeners
+                    };
+                    notify_rasterization_complete_listeners(
+                        image_id,
+                        requested_size,
+                        panic_listeners,
+                    );
                 },
             }
         });
@@ -1608,42 +2064,68 @@ impl ImageCache for ImageCacheImpl {
         origin: &ImmutableOrigin,
         cors_setting: &Option<CorsSettings>,
     ) {
-        let mut store = self.store.lock();
-        store.remove_loaded_image(url, origin, cors_setting);
+        let (pending_raster, pending_load_listeners) = {
+            let mut store = self.store.lock();
+            let pending_raster = store.remove_loaded_image(url, origin, cors_setting);
+            let pending_load_listeners = store
+                .pending_loads
+                .remove_by_url(url, origin, cors_setting)
+                .map(|load| load.listeners)
+                .unwrap_or_default();
+            (pending_raster, pending_load_listeners)
+        };
+        notify_evicted_listeners(pending_raster, pending_load_listeners);
     }
 
     fn evict_rasterized_image(&self, svg_id: &Uuid) {
-        let mut store = self.store.lock();
-        let mut evicted_ids: Vec<PendingImageId> = Vec::new();
-        if let Some(mapped_image_id) = store.svg_id_image_id_map.remove(svg_id) {
-            evicted_ids.push(mapped_image_id);
-        }
-        store.pending_svg_ids.retain(|id, pending_svg_id| {
-            if pending_svg_id == svg_id {
-                if !evicted_ids.contains(id) {
-                    evicted_ids.push(*id);
+        let (pending_raster, pending_load_listeners) = {
+            let mut store = self.store.lock();
+            let mut evicted_ids: Vec<PendingImageId> = Vec::new();
+            if let Some(mapped_image_id) = store.svg_id_image_id_map.remove(svg_id) {
+                evicted_ids.push(mapped_image_id);
+            }
+            store.svg_next_seq.remove(svg_id);
+            store.svg_latest_queued_seq.remove(svg_id);
+            store.svg_latest_completed_seq.remove(svg_id);
+            store.pending_svg_ids.retain(|id, (pending_svg_id, _)| {
+                if pending_svg_id == svg_id {
+                    if !evicted_ids.contains(id) {
+                        evicted_ids.push(*id);
+                    }
+                    false
+                } else {
+                    true
                 }
-                false
-            } else {
-                true
+            });
+            let mut pending_raster = Vec::new();
+            let mut pending_load_listeners = Vec::new();
+            for mapped_image_id in evicted_ids {
+                if let Some(pending_load) = store.pending_loads.remove(&mapped_image_id) {
+                    pending_load_listeners.extend(pending_load.listeners);
+                }
+                store.vector_images.remove(&mapped_image_id);
+                store
+                    .superseded_rasterization_tasks
+                    .retain(|(id, _)| *id != mapped_image_id);
+                let images_to_remove = store
+                    .rasterized_vector_images
+                    .keys()
+                    .filter(|(id, _size)| *id == mapped_image_id)
+                    .cloned()
+                    .collect::<Vec<_>>();
+                for (id, requested_size) in images_to_remove {
+                    let listeners = store.remove_rasterized_vector_image(&id, &requested_size);
+                    if !listeners.is_empty() {
+                        pending_raster.push((id, requested_size, listeners));
+                    }
+                }
+                store
+                    .svg_rasterization_task_store
+                    .remove_all_for_id(mapped_image_id);
             }
-        });
-        for mapped_image_id in evicted_ids {
-            store.pending_loads.remove(&mapped_image_id);
-            store.vector_images.remove(&mapped_image_id);
-            let images_to_remove = store
-                .rasterized_vector_images
-                .keys()
-                .filter(|(id, _size)| *id == mapped_image_id)
-                .cloned()
-                .collect::<Vec<_>>();
-            for (id, requested_size) in images_to_remove {
-                store.remove_rasterized_vector_image(&id, &requested_size);
-            }
-            store
-                .svg_rasterization_task_store
-                .remove_all_for_id(mapped_image_id);
-        }
+            (pending_raster, pending_load_listeners)
+        };
+        notify_evicted_listeners(pending_raster, pending_load_listeners);
     }
 
     fn get_last_rasterized_svg_image(
@@ -1656,7 +2138,9 @@ impl ImageCache for ImageCacheImpl {
         let next_seq = store.next_lru_seq();
         if requested_size.width > 0 &&
             requested_size.height > 0 &&
-            let Some(entry) = store.rasterized_vector_images.get_mut(&(old_id, requested_size)) &&
+            let Some(entry) = store
+                .rasterized_vector_images
+                .get_mut(&(old_id, requested_size)) &&
             let Some(result) = entry.result.as_ref()
         {
             entry.last_used_seq = next_seq;
@@ -1666,7 +2150,9 @@ impl ImageCache for ImageCacheImpl {
             .rasterized_vector_images
             .iter_mut()
             .find_map(|((id, _), entry)| {
-                if *id == old_id && let Some(result) = entry.result.as_ref() {
+                if *id == old_id &&
+                    let Some(result) = entry.result.as_ref()
+                {
                     entry.last_used_seq = next_seq;
                     Some(result.clone())
                 } else {
@@ -1733,7 +2219,7 @@ impl ImageCache for ImageCacheImpl {
                 debug!("Received EOF for {:?}", key);
                 match result {
                     Ok(_) => {
-                        let (bytes, cors_status, content_type) = {
+                        let (bytes, cors_status, content_type, is_sync_data_svg) = {
                             let mut store = self.store.lock();
                             if let Some(pending_load) = store.pending_loads.get_by_key_mut(&id) {
                                 pending_load.result = Some(Ok(()));
@@ -1741,10 +2227,17 @@ impl ImageCache for ImageCacheImpl {
                                     timing.response_end.unwrap_or_else(CrossProcessInstant::now),
                                 );
                                 debug!("Async decoding {} ({:?})", pending_load.url, key);
+                                let is_sync_data_svg = pending_load.url.scheme() == "data" &&
+                                    pending_load.content_type.as_ref().is_some_and(|ct| {
+                                        ct.type_() == mime::IMAGE &&
+                                            ct.subtype() == mime::SVG &&
+                                            matches!(ct.suffix(), Some(mime::XML) | None)
+                                    });
                                 (
                                     pending_load.bytes.mark_complete(),
                                     pending_load.cors_status,
                                     pending_load.content_type.clone(),
+                                    is_sync_data_svg,
                                 )
                             } else {
                                 debug!("Pending load for id {:?} already evicted from cache", id);
@@ -1752,18 +2245,29 @@ impl ImageCache for ImageCacheImpl {
                             }
                         };
 
-                        let local_store = self.store.clone();
-                        let usvg_options = self.usvg_options.clone();
-                        self.thread_pool.spawn(move || {
+                        if is_sync_data_svg {
                             let msg = decode_bytes_sync(
                                 key,
                                 &bytes,
                                 cors_status,
                                 content_type,
-                                usvg_options,
+                                self.usvg_options.clone(),
                             );
-                            local_store.lock().handle_decoder(msg);
-                        });
+                            self.store.lock().handle_decoder(msg);
+                        } else {
+                            let local_store = self.store.clone();
+                            let usvg_options = self.usvg_options.clone();
+                            self.thread_pool.spawn(move || {
+                                let msg = decode_bytes_sync(
+                                    key,
+                                    &bytes,
+                                    cors_status,
+                                    content_type,
+                                    usvg_options,
+                                );
+                                local_store.lock().handle_decoder(msg);
+                            });
+                        }
                     },
                     Err(error) => {
                         debug!("Processing error for {key:?}: {error:?}");
@@ -1942,13 +2446,10 @@ impl ImageCacheStore {
                     Some(image_key)
                 } else {
                     self.fetch_more_image_keys();
-                    self.paint_api
-                        .generate_image_key_blocking(self.webview_id)
+                    self.paint_api.generate_image_key_blocking(self.webview_id)
                 }
             },
-            _ => self
-                .paint_api
-                .generate_image_key_blocking(self.webview_id),
+            _ => self.paint_api.generate_image_key_blocking(self.webview_id),
         }
     }
 
@@ -2001,6 +2502,10 @@ impl ImageCacheStore {
         self.svg_rasterization_task_store = Default::default();
         self.svg_id_image_id_map = Default::default();
         self.pending_svg_ids = Default::default();
+        self.svg_next_seq = Default::default();
+        self.svg_latest_queued_seq = Default::default();
+        self.svg_latest_completed_seq = Default::default();
+        self.superseded_rasterization_tasks = Default::default();
         self.mask_image_keys = Default::default();
         self.r8_mask_image_keys = Default::default();
         self.pending_loads = Default::default();
@@ -2048,5 +2553,327 @@ impl ImageCacheImpl {
             return;
         }
         warn!("Couldn't find cached entry for listener {:?}", id);
+        listener.respond(ImageResponse::FailedToLoadOrDecode);
+    }
+}
+
+fn is_svg_cycle_template_tag(tag: &str) -> bool {
+    matches!(
+        tag,
+        "clipPath"
+            | "mask"
+            | "pattern"
+            | "filter"
+            | "linearGradient"
+            | "radialGradient"
+            | "marker"
+    )
+}
+
+fn is_svg_isolated_definition_tag(tag: &str) -> bool {
+    is_svg_cycle_template_tag(tag) || matches!(tag, "defs" | "symbol" | "style" | "script")
+}
+
+fn collect_svg_url_refs<'a>(value: &'a str, out: &mut Vec<&'a str>) {
+    let bytes = value.as_bytes();
+    let mut i = 0;
+    while i + 4 <= bytes.len() {
+        // ASCII `url(` bytes (< 0x80) only match on UTF-8 char boundaries.
+        if bytes[i..i + 4].eq_ignore_ascii_case(b"url(") {
+            let rest = &value[i + 4..];
+            let Some(close_rel) = rest.find(')') else {
+                break;
+            };
+            let inner = rest[..close_rel].trim();
+            let inner = inner
+                .strip_prefix('"')
+                .and_then(|s| s.strip_suffix('"'))
+                .or_else(|| inner.strip_prefix('\'').and_then(|s| s.strip_suffix('\'')))
+                .unwrap_or(inner)
+                .trim();
+            if let Some(frag) = inner.strip_prefix('#').filter(|s| !s.is_empty()) {
+                out.push(frag);
+            }
+            i += 4 + close_rel + 1;
+        } else {
+            i += 1;
+        }
+    }
+}
+
+fn collect_svg_element_refs<'a>(node: usvg::roxmltree::Node<'a, '_>, out: &mut Vec<&'a str>) {
+    for attr in node.attributes() {
+        match attr.name() {
+            "clip-path" | "mask" | "fill" | "stroke" | "filter" | "marker" | "marker-start"
+            | "marker-mid" | "marker-end" | "style" => {
+                collect_svg_url_refs(attr.value(), out);
+            },
+            "href" => {
+                if let Some(frag) = attr.value().trim().strip_prefix('#').filter(|s| !s.is_empty())
+                {
+                    out.push(frag);
+                }
+            },
+            _ => {},
+        }
+    }
+}
+
+fn find_svg_cycle_nodes(adj: &[Vec<usize>]) -> Vec<bool> {
+    let n = adj.len();
+    let mut index_counter = 0usize;
+    let mut indices = vec![None; n];
+    let mut lowlink = vec![0usize; n];
+    let mut on_scc_stack = vec![false; n];
+    let mut scc_stack = Vec::new();
+    let mut call_stack: Vec<(usize, usize)> = Vec::new();
+    let mut in_cycle = vec![false; n];
+
+    // Iterative Tarjan SCC detects length >= 1 cycles (including length 3+
+    // missed by usvg::svgtree) without recursion stack overflow.
+    for start in 0..n {
+        if indices[start].is_some() {
+            continue;
+        }
+        indices[start] = Some(index_counter);
+        lowlink[start] = index_counter;
+        index_counter += 1;
+        scc_stack.push(start);
+        on_scc_stack[start] = true;
+        call_stack.push((start, 0));
+
+        while let Some(&(u, edge_idx)) = call_stack.last() {
+            if edge_idx < adj[u].len() {
+                call_stack.last_mut().unwrap().1 += 1;
+                let v = adj[u][edge_idx];
+                if u == v {
+                    in_cycle[u] = true;
+                } else if indices[v].is_none() {
+                    indices[v] = Some(index_counter);
+                    lowlink[v] = index_counter;
+                    index_counter += 1;
+                    scc_stack.push(v);
+                    on_scc_stack[v] = true;
+                    call_stack.push((v, 0));
+                } else if on_scc_stack[v] {
+                    lowlink[u] = lowlink[u].min(indices[v].unwrap());
+                }
+            } else {
+                call_stack.pop();
+                if let Some(&(parent, _)) = call_stack.last() {
+                    lowlink[parent] = lowlink[parent].min(lowlink[u]);
+                }
+                if lowlink[u] == indices[u].unwrap() {
+                    let mut component = Vec::new();
+                    while let Some(w) = scc_stack.pop() {
+                        on_scc_stack[w] = false;
+                        component.push(w);
+                        if w == u {
+                            break;
+                        }
+                    }
+                    if component.len() > 1 {
+                        for w in component {
+                            in_cycle[w] = true;
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    in_cycle
+}
+
+fn escape_xml_attr(value: &str) -> String {
+    let mut escaped = String::with_capacity(value.len());
+    for ch in value.chars() {
+        match ch {
+            '&' => escaped.push_str("&amp;"),
+            '"' => escaped.push_str("&quot;"),
+            '<' => escaped.push_str("&lt;"),
+            '>' => escaped.push_str("&gt;"),
+            _ => escaped.push(ch),
+        }
+    }
+    escaped
+}
+
+fn sanitize_cyclic_svg_templates(
+    text: &str,
+    doc: &usvg::roxmltree::Document<'_>,
+) -> Option<String> {
+    let mut id_nodes = Vec::new();
+    let mut has_template = false;
+    for node in doc.descendants().filter(|n| n.is_element()) {
+        if let Some(id) = node.attribute("id").filter(|id| !id.is_empty()) {
+            if is_svg_cycle_template_tag(node.tag_name().name()) {
+                has_template = true;
+            }
+            id_nodes.push((node, id));
+        }
+    }
+    if !has_template || id_nodes.is_empty() {
+        return None;
+    }
+
+    let mut id_to_index = FxHashMap::default();
+    for (idx, &(_, id)) in id_nodes.iter().enumerate() {
+        id_to_index.entry(id).or_insert(idx);
+    }
+
+    let mut adj = vec![Vec::new(); id_nodes.len()];
+    let mut walk_stack = Vec::new();
+    let mut refs = Vec::new();
+    for (idx, &(start_node, _)) in id_nodes.iter().enumerate() {
+        walk_stack.clear();
+        refs.clear();
+        walk_stack.push(start_node);
+        while let Some(cur) = walk_stack.pop() {
+            collect_svg_element_refs(cur, &mut refs);
+            for child in cur.children().filter(|c| c.is_element()) {
+                if !is_svg_isolated_definition_tag(child.tag_name().name()) {
+                    walk_stack.push(child);
+                }
+            }
+        }
+        let edges = &mut adj[idx];
+        for target_id in &refs {
+            if let Some(&target_idx) = id_to_index.get(target_id) {
+                edges.push(target_idx);
+            }
+        }
+        edges.sort_unstable();
+        edges.dedup();
+    }
+
+    if adj.iter().all(Vec::is_empty) {
+        return None;
+    }
+
+    let in_cycle = find_svg_cycle_nodes(&adj);
+    let mut replacements: Vec<(std::ops::Range<usize>, String)> = Vec::new();
+    for (idx, &(node, id)) in id_nodes.iter().enumerate() {
+        if !in_cycle[idx] || !is_svg_cycle_template_tag(node.tag_name().name()) {
+            continue;
+        }
+        let range = node.range();
+        let Some(raw) = text.get(range.clone()) else {
+            continue;
+        };
+        let Some(qname) = raw
+            .strip_prefix('<')
+            .and_then(|s| {
+                s.split(|c: char| c.is_ascii_whitespace() || c == '>' || c == '/')
+                    .next()
+            })
+            .filter(|s| !s.is_empty())
+        else {
+            continue;
+        };
+        replacements.push((range, format!("<{qname} id=\"{}\"/>", escape_xml_attr(id))));
+    }
+
+    if replacements.is_empty() {
+        return None;
+    }
+
+    replacements.sort_unstable_by(|a, b| a.0.start.cmp(&b.0.start).then(b.0.end.cmp(&a.0.end)));
+
+    let mut out = String::with_capacity(text.len());
+    let mut cursor = 0usize;
+    for (range, replacement) in replacements {
+        if range.start < cursor {
+            continue;
+        }
+        let Some(prefix) = text.get(cursor..range.start) else {
+            continue;
+        };
+        out.push_str(prefix);
+        out.push_str(&replacement);
+        cursor = range.end;
+    }
+    out.push_str(text.get(cursor..)?);
+    Some(out)
+}
+
+#[cfg(test)]
+mod svg_cycle_tests {
+    use super::sanitize_cyclic_svg_templates;
+
+    fn parse_sanitized_and_build_usvg(xml: &str) -> Option<String> {
+        let opt = usvg::roxmltree::ParsingOptions {
+            allow_dtd: true,
+            ..Default::default()
+        };
+        let doc = usvg::roxmltree::Document::parse_with_options(xml, opt).expect("valid xml");
+        let sanitized = sanitize_cyclic_svg_templates(xml, &doc);
+        let xml_for_usvg = sanitized.as_deref().unwrap_or(xml);
+        let usvg_doc = usvg::roxmltree::Document::parse_with_options(
+            xml_for_usvg,
+            usvg::roxmltree::ParsingOptions {
+                allow_dtd: true,
+                ..Default::default()
+            },
+        )
+        .expect("sanitized xml");
+        usvg::Tree::from_xmltree(&usvg_doc, &usvg::Options::default()).expect("usvg parse");
+        sanitized
+    }
+
+    #[test]
+    fn breaks_length_3_clip_path_cycle_without_stack_overflow() {
+        let svg = r##"<svg xmlns="http://www.w3.org/2000/svg" width="200" height="200">
+  <defs>
+    <clipPath id="clip" clip-path="url(#clip2)">
+      <rect x="0" y="0" width="200" height="200"/>
+    </clipPath>
+    <clipPath id="clip2" clip-path="url(#clip0)">
+      <rect x="0" y="0" width="200" height="200"/>
+    </clipPath>
+    <clipPath id="clip0" clip-path="url(#clip)">
+      <rect x="0" y="0" width="200" height="200"/>
+    </clipPath>
+    <mask id="mask1">
+      <rect x="0" y="0" width="200" height="200" fill="white" clip-path="url(#clip)"/>
+    </mask>
+  </defs>
+  <circle cx="100" cy="100" r="100" fill="blue" mask="url(#mask1)"/>
+</svg>"##;
+        let sanitized = parse_sanitized_and_build_usvg(svg).expect("should sanitize cycle");
+        assert!(sanitized.contains(r#"<clipPath id="clip"/>"#));
+        assert!(sanitized.contains(r#"<clipPath id="clip2"/>"#));
+        assert!(sanitized.contains(r#"<clipPath id="clip0"/>"#));
+        assert!(sanitized.contains(r#"<mask id="mask1">"#));
+        assert!(sanitized.contains(r#"<circle"#));
+        let doc2 = usvg::roxmltree::Document::parse(&sanitized).expect("reparse");
+        assert!(sanitize_cyclic_svg_templates(&sanitized, &doc2).is_none());
+    }
+
+    #[test]
+    fn breaks_indirect_cycle_via_style_use_and_unicode_and_skips_dag() {
+        let cyclic = r##"<svg xmlns="http://www.w3.org/2000/svg" width="50" height="50">
+  <defs>
+    <g id="grupo"><!-- café -->
+      <rect style="clip-path: URL(' #c1 ')" width="10" height="10"/>
+    </g>
+    <clipPath id="c1"><use xlink:href="#m1" xmlns:xlink="http://www.w3.org/1999/xlink"/></clipPath>
+    <mask id="m1"><use href="#grupo"/></mask>
+  </defs>
+  <rect width="50" height="50" mask="url(#m1)"/>
+</svg>"##;
+        let sanitized = parse_sanitized_and_build_usvg(cyclic).expect("should sanitize mixed cycle");
+        assert!(sanitized.contains(r#"<clipPath id="c1"/>"#));
+        assert!(sanitized.contains(r#"<mask id="m1"/>"#));
+        assert!(sanitized.contains(r#"<g id="grupo">"#));
+
+        let acyclic = r##"<svg xmlns="http://www.w3.org/2000/svg" width="50" height="50">
+  <defs>
+    <clipPath id="a"><rect width="20" height="20"/></clipPath>
+    <clipPath id="b" clip-path="url(#a)"><rect width="20" height="20"/></clipPath>
+  </defs>
+  <rect width="50" height="50" clip-path="url(#b)"/>
+</svg>"##;
+        assert!(parse_sanitized_and_build_usvg(acyclic).is_none());
     }
 }

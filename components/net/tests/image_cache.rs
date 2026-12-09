@@ -797,8 +797,8 @@ fn create_test_image_cache_with_cap(
 ) {
     let (key_req_sender, key_req_receiver) = unbounded();
     let (delete_sender, delete_receiver) = unbounded();
-    let paint_api = CrossProcessPaintApi::dummy_with_callback(Some(Box::new(move |msg| {
-        match msg {
+    let paint_api =
+        CrossProcessPaintApi::dummy_with_callback(Some(Box::new(move |msg| match msg {
             PaintMessage::GenerateImageKeysForPipeline(_, pipeline_id) => {
                 let _ = key_req_sender.send(pipeline_id);
             },
@@ -810,8 +810,7 @@ fn create_test_image_cache_with_cap(
                 }
             },
             _ => {},
-        }
-    })));
+        })));
     let dummy_resolver = Arc::new(DummyFontResolver);
     let factory = ImageCacheFactoryImpl::new(vec![]).with_max_decoded_bytes(max_decoded_bytes);
     let cache = factory.create_store_cache_for_test(
@@ -865,7 +864,9 @@ fn load_jpeg_into_cache(
         .expect("Loaded JPEG should be RasterImage");
     (
         raster.bytes.len(),
-        raster.id.expect("Loaded JPEG should have a WebRenderImageKey"),
+        raster
+            .id
+            .expect("Loaded JPEG should have a WebRenderImageKey"),
     )
 }
 
@@ -887,7 +888,11 @@ fn test_lru_decoded_byte_cap_evicts_oldest_and_emits_delete_image() {
     assert_eq!(cache.decoded_bytes(), single_bytes * 2);
 
     // Touch url1 so url2 becomes the least-recently-used entry.
-    assert!(cache.get_image(url1.clone(), origin.clone(), None).is_some());
+    assert!(
+        cache
+            .get_image(url1.clone(), origin.clone(), None)
+            .is_some()
+    );
 
     let _img3 = load_jpeg_into_cache(&cache_dyn, &key_receiver, &url3, &origin);
 
@@ -899,7 +904,11 @@ fn test_lru_decoded_byte_cap_evicts_oldest_and_emits_delete_image() {
 
     assert_eq!(cache.decoded_bytes(), single_bytes * 2);
     assert!(cache.decoded_bytes() <= cache.max_decoded_bytes());
-    assert!(cache.get_image(url2.clone(), origin.clone(), None).is_none());
+    assert!(
+        cache
+            .get_image(url2.clone(), origin.clone(), None)
+            .is_none()
+    );
     assert!(matches!(
         cache.get_cached_image_status(url2, &origin, None),
         ImageCacheResult::ReadyForRequest(_)
@@ -969,9 +978,9 @@ fn test_lru_svg_rasterization_byte_cap_evicts_oldest_and_rerasterizes() {
             std::thread::sleep(Duration::from_millis(10));
         }
         match cache.rasterize_vector_image(vec_img.id, size, None) {
-            RasterizationResult::Image(img) => {
-                img.id.expect("rasterized SVG should have a WebRenderImageKey")
-            },
+            RasterizationResult::Image(img) => img
+                .id
+                .expect("rasterized SVG should have a WebRenderImageKey"),
             other => panic!("Expected RasterizationResult::Image for {size:?}, got {other:?}"),
         }
     };
@@ -1147,14 +1156,21 @@ fn test_svg_double_buffered_last_rasterized_image_and_eviction() {
     );
 
     cache.evict_rasterized_image(&svg_id);
-    assert!(cache.get_last_rasterized_svg_image(&svg_id, size_100).is_none());
+    assert!(
+        cache
+            .get_last_rasterized_svg_image(&svg_id, size_100)
+            .is_none()
+    );
 }
 
 #[test]
 fn test_r8_mask_image_key_alpha_luminance_cache_and_clear() {
     use std::sync::atomic::{AtomicU32, Ordering};
+
     use paint_api::SerializableImageData;
-    use pixels::{CorsStatus, ImageFrame, ImageMetadata, PixelFormat, RasterImage};
+    use pixels::{
+        CorsStatus, ImageFrame, ImageMetadata, PixelFormat, RasterImage, SnapshotColorSpace,
+    };
     use webrender_api::{ImageDescriptor, ImageFormat};
 
     let (add_sender, add_receiver) = unbounded::<(ImageKey, ImageDescriptor, Vec<u8>)>();
@@ -1162,8 +1178,8 @@ fn test_r8_mask_image_key_alpha_luminance_cache_and_clear() {
     let next_id = Arc::new(AtomicU32::new(1));
     let next_id_clone = next_id.clone();
 
-    let paint_api = CrossProcessPaintApi::dummy_with_callback(Some(Box::new(move |msg| {
-        match msg {
+    let paint_api =
+        CrossProcessPaintApi::dummy_with_callback(Some(Box::new(move |msg| match msg {
             PaintMessage::GenerateImageKey(_webview_id, sender) => {
                 let id = next_id_clone.fetch_add(1, Ordering::Relaxed);
                 let _ = sender.send(ImageKey::new(webrender_api::IdNamespace(42), id));
@@ -1171,7 +1187,12 @@ fn test_r8_mask_image_key_alpha_luminance_cache_and_clear() {
             PaintMessage::UpdateImages(_, updates) => {
                 for update in updates {
                     match update {
-                        ImageUpdate::AddImage(key, descriptor, SerializableImageData::Raw(shm), _) => {
+                        ImageUpdate::AddImage(
+                            key,
+                            descriptor,
+                            SerializableImageData::Raw(shm),
+                            _,
+                        ) => {
                             let _ = add_sender.send((key, descriptor, shm.to_vec()));
                         },
                         ImageUpdate::DeleteImage(key) => {
@@ -1182,8 +1203,7 @@ fn test_r8_mask_image_key_alpha_luminance_cache_and_clear() {
                 }
             },
             _ => {},
-        }
-    })));
+        })));
     let factory = ImageCacheFactoryImpl::new(vec![]);
     let cache = factory.create(
         TEST_WEBVIEW_ID,
@@ -1201,7 +1221,10 @@ fn test_r8_mask_image_key_alpha_luminance_cache_and_clear() {
     ];
     let source_key = ImageKey::new(webrender_api::IdNamespace(42), 999);
     let black_image = RasterImage {
-        metadata: ImageMetadata { width: 2, height: 2 },
+        metadata: ImageMetadata {
+            width: 2,
+            height: 2,
+        },
         format: PixelFormat::RGBA8,
         frames: vec![ImageFrame {
             delay: None,
@@ -1215,6 +1238,7 @@ fn test_r8_mask_image_key_alpha_luminance_cache_and_clear() {
         load_time: None,
         is_opaque: false,
         loop_count: None,
+        color_space: SnapshotColorSpace::Srgb,
     };
 
     let alpha_key = cache
@@ -1225,7 +1249,10 @@ fn test_r8_mask_image_key_alpha_luminance_cache_and_clear() {
         .expect("Expected R8 AddImage upload");
     assert_eq!(uploaded_key, alpha_key);
     assert_eq!(descriptor.format, ImageFormat::R8);
-    assert_eq!(descriptor.size, webrender_api::units::DeviceIntSize::new(2, 2));
+    assert_eq!(
+        descriptor.size,
+        webrender_api::units::DeviceIntSize::new(2, 2)
+    );
     assert_eq!(uploaded_bytes, vec![0, 128, 255, 64]);
 
     // Second lookup must reuse cached key without uploading again.
@@ -1238,13 +1265,16 @@ fn test_r8_mask_image_key_alpha_luminance_cache_and_clear() {
     // Luminance mode on premultiplied RGBA8 (white, red, green, black).
     let color_rgba_bytes = vec![
         255, 255, 255, 255, // white -> 255
-        255, 0, 0, 255,     // red -> 54
-        0, 255, 0, 255,     // green -> 183
-        0, 0, 0, 255,       // black -> 0
+        255, 0, 0, 255, // red -> 54
+        0, 255, 0, 255, // green -> 183
+        0, 0, 0, 255, // black -> 0
     ];
     let color_key = ImageKey::new(webrender_api::IdNamespace(42), 1000);
     let color_image = RasterImage {
-        metadata: ImageMetadata { width: 2, height: 2 },
+        metadata: ImageMetadata {
+            width: 2,
+            height: 2,
+        },
         format: PixelFormat::RGBA8,
         frames: vec![ImageFrame {
             delay: None,
@@ -1258,6 +1288,7 @@ fn test_r8_mask_image_key_alpha_luminance_cache_and_clear() {
         load_time: None,
         is_opaque: true,
         loop_count: None,
+        color_space: SnapshotColorSpace::Srgb,
     };
 
     let lum_key = cache
@@ -1283,6 +1314,7 @@ fn test_r8_mask_image_key_alpha_luminance_cache_and_clear() {
 #[test]
 fn test_synthetic_r8_mask_cache_hit_lru_eviction_and_clear() {
     use std::sync::atomic::{AtomicU32, Ordering};
+
     use paint_api::SerializableImageData;
     use webrender_api::units::DeviceIntSize;
     use webrender_api::{ImageDescriptor, ImageDescriptorFlags, ImageFormat};
@@ -1292,8 +1324,8 @@ fn test_synthetic_r8_mask_cache_hit_lru_eviction_and_clear() {
     let next_id = Arc::new(AtomicU32::new(1));
     let next_id_clone = next_id.clone();
 
-    let paint_api = CrossProcessPaintApi::dummy_with_callback(Some(Box::new(move |msg| {
-        match msg {
+    let paint_api =
+        CrossProcessPaintApi::dummy_with_callback(Some(Box::new(move |msg| match msg {
             PaintMessage::GenerateImageKey(_webview_id, sender) => {
                 let id = next_id_clone.fetch_add(1, Ordering::Relaxed);
                 let _ = sender.send(ImageKey::new(webrender_api::IdNamespace(42), id));
@@ -1301,7 +1333,12 @@ fn test_synthetic_r8_mask_cache_hit_lru_eviction_and_clear() {
             PaintMessage::UpdateImages(_, updates) => {
                 for update in updates {
                     match update {
-                        ImageUpdate::AddImage(key, descriptor, SerializableImageData::Raw(shm), _) => {
+                        ImageUpdate::AddImage(
+                            key,
+                            descriptor,
+                            SerializableImageData::Raw(shm),
+                            _,
+                        ) => {
                             let _ = add_sender.send((key, descriptor, shm.to_vec()));
                         },
                         ImageUpdate::DeleteImage(key) => {
@@ -1312,8 +1349,7 @@ fn test_synthetic_r8_mask_cache_hit_lru_eviction_and_clear() {
                 }
             },
             _ => {},
-        }
-    })));
+        })));
     let factory = ImageCacheFactoryImpl::new(vec![]);
     let cache = factory.create(
         TEST_WEBVIEW_ID,
@@ -1402,4 +1438,92 @@ fn test_synthetic_r8_mask_cache_hit_lru_eviction_and_clear() {
     assert!(deleted.contains(&key_64));
     assert!(cache.get_r8_mask_image_key(100).is_none());
     assert!(cache.get_r8_mask_image_key(64).is_none());
+}
+
+#[test]
+fn test_svg_intrinsic_size_and_zero_dimension_load() {
+    let cases = [
+        (
+            "http://example.com/100x0-vb.svg",
+            br#"<svg xmlns="http://www.w3.org/2000/svg" width="100" height="0" viewBox="0 0 1 1"></svg>"#.as_slice(),
+            net_traits::image_cache::VectorIntrinsicSize {
+                width: Some(100.0),
+                height: Some(0.0),
+                aspect_ratio: Some(1.0),
+            },
+        ),
+        (
+            "http://example.com/100x0.svg",
+            br#"<svg xmlns="http://www.w3.org/2000/svg" width="100" height="0"></svg>"#.as_slice(),
+            net_traits::image_cache::VectorIntrinsicSize {
+                width: Some(100.0),
+                height: Some(0.0),
+                aspect_ratio: None,
+            },
+        ),
+        (
+            "http://example.com/0x0-vb.svg",
+            br#"<svg xmlns="http://www.w3.org/2000/svg" width="0" height="0" viewBox="0 0 2 1"></svg>"#.as_slice(),
+            net_traits::image_cache::VectorIntrinsicSize {
+                width: Some(0.0),
+                height: Some(0.0),
+                aspect_ratio: Some(2.0),
+            },
+        ),
+        (
+            "http://example.com/vb-only.svg",
+            br#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 20 10"><rect width="20" height="10"/></svg>"#.as_slice(),
+            net_traits::image_cache::VectorIntrinsicSize {
+                width: None,
+                height: None,
+                aspect_ratio: Some(2.0),
+            },
+        ),
+    ];
+
+    for (url_str, svg_bytes, expected) in cases {
+        let (cache, key_receiver) = create_test_image_cache();
+        let url = ServoUrl::parse(url_str).unwrap();
+        let origin = mock_origin();
+        let id = match cache.get_cached_image_status(url.clone(), &origin, None) {
+            ImageCacheResult::ReadyForRequest(id) => id,
+            _ => panic!("Expected ReadyForRequest for {url_str}"),
+        };
+        cache.notify_pending_response(
+            id,
+            FetchResponseMsg::ProcessResponse(
+                create_request_id(),
+                Ok(create_test_metadata(Some(mime::IMAGE_SVG))),
+            ),
+        );
+        cache.notify_pending_response(
+            id,
+            FetchResponseMsg::ProcessResponseChunk(create_request_id(), svg_bytes.to_vec().into()),
+        );
+        cache.notify_pending_response(
+            id,
+            FetchResponseMsg::ProcessResponseEOF(create_request_id(), Ok(()), create_timing()),
+        );
+
+        let vec_img = loop {
+            handle_pending_key_requests(&cache, &key_receiver);
+            std::thread::sleep(std::time::Duration::from_millis(10));
+            let result = cache.get_cached_image_status(url.clone(), &origin, None);
+            match result {
+                ImageCacheResult::Available(ImageOrMetadataAvailable::ImageAvailable {
+                    image,
+                    ..
+                }) => match image {
+                    net_traits::image_cache::Image::Vector(vec_img) => break vec_img,
+                    other => panic!("Expected vector image for {url_str}, got {other:?}"),
+                },
+                ImageCacheResult::FailedToLoadOrDecode => {
+                    panic!("SVG unexpectedly failed to load: {url_str}");
+                },
+                _ => continue,
+            }
+        };
+
+        assert_eq!(vec_img.intrinsic_size, expected, "url={url_str}");
+    }
 }

@@ -137,10 +137,10 @@ partial interface Window {
 // WebDriver extensions
 partial interface Window {
   // Shouldn't be public, but just to make things work for now
-  Element? webdriverElement(DOMString id);
-  WindowProxy? webdriverFrame(DOMString id);
-  WindowProxy webdriverWindow(DOMString id);
-  ShadowRoot? webdriverShadowRoot(DOMString id);
+  [Pref="dom_webdriver_enabled"] Element? webdriverElement(DOMString id);
+  [Pref="dom_webdriver_enabled"] WindowProxy? webdriverFrame(DOMString id);
+  [Pref="dom_webdriver_enabled"] WindowProxy? webdriverWindow(DOMString id);
+  [Pref="dom_webdriver_enabled"] ShadowRoot? webdriverShadowRoot(DOMString id);
 };
 
 // https://html.spec.whatwg.org/multipage/#dom-sessionstorage

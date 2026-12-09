@@ -51,7 +51,18 @@ impl ImageData {
         global: &GlobalScope,
         width: u32,
         height: u32,
+        data: Option<Vec<u8>>,
+    ) -> Fallible<DomRoot<ImageData>> {
+        Self::new_with_color_space(cx, global, width, height, data, PredefinedColorSpace::Srgb)
+    }
+
+    pub(crate) fn new_with_color_space(
+        cx: &mut JSContext,
+        global: &GlobalScope,
+        width: u32,
+        height: u32,
         mut data: Option<Vec<u8>>,
+        color_space: PredefinedColorSpace,
     ) -> Fallible<DomRoot<ImageData>> {
         let len =
             pixels::compute_rgba8_byte_length_if_within_limit(width as usize, height as usize)
@@ -60,7 +71,7 @@ impl ImageData {
                 ))?;
 
         let settings = ImageDataSettings {
-            colorSpace: Some(PredefinedColorSpace::Srgb),
+            colorSpace: Some(color_space),
             pixelFormat: ImageDataPixelFormat::Rgba_unorm8,
         };
 
@@ -122,6 +133,7 @@ impl ImageData {
                 // and must have a zero byte offset and byte length equal to the length of its storage, in bytes.
                 // The storage ArrayBuffer must have a length of 8 × rows × pixelsPerRow bytes.
                 // not implemented yet
+                ImageDataPixelFormat::Rgba_float16 => return Err(Error::InvalidState(None)),
             }
         };
         // 3. Initialize the width attribute of imageData to pixelsPerRow.
@@ -304,6 +316,7 @@ impl ImageDataMethods<crate::DomTypeHolder> for ImageData {
         // 1. Let bytesPerPixel be 4 if settings["pixelFormat"] is "rgba-unorm8"; otherwise 8.
         let bytes_per_pixel = match settings.pixelFormat {
             ImageDataPixelFormat::Rgba_unorm8 => 4,
+            ImageDataPixelFormat::Rgba_float16 => 8,
         };
         // 2. Let length be the buffer source byte length of data.
         let length = data.len();

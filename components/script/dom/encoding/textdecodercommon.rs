@@ -5,10 +5,7 @@
 use std::cell::RefCell;
 
 use encoding_rs::{Decoder, DecoderResult, Encoding};
-use js::context::NoGC;
 
-use crate::dom::bindings::buffer_source::get_buffer_source_slice;
-use crate::dom::bindings::codegen::UnionTypes::ArrayBufferViewOrArrayBuffer;
 use crate::dom::bindings::error::{Error, Fallible};
 
 /// The shared part of `TextDecoder` and `TextDecoderStream`
@@ -92,12 +89,7 @@ impl TextDecoderCommon {
     ///
     /// <https://encoding.spec.whatwg.org/#dom-textdecoder-decode>
     /// <https://encoding.spec.whatwg.org/#decode-and-enqueue-a-chunk>
-    pub(crate) fn decode(
-        &self,
-        no_gc: &NoGC,
-        input: Option<&ArrayBufferViewOrArrayBuffer>,
-        last: bool,
-    ) -> Fallible<String> {
+    pub(crate) fn decode(&self, input: Option<&[u8]>, last: bool) -> Fallible<String> {
         // <https://encoding.spec.whatwg.org/#dom-textdecoder-decode>
         // Step 3. If input is given, then push a copy of input to this’s I/O queue.
         //
@@ -107,8 +99,7 @@ impl TextDecoderCommon {
         // NOTE: try to avoid this copy unless there are bytes left
         let mut io_queue = self.io_queue.borrow_mut();
         let input = match input {
-            Some(input) => {
-                let slice = get_buffer_source_slice(input, no_gc);
+            Some(slice) => {
                 if io_queue.is_empty() {
                     slice
                 } else {

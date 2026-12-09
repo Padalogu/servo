@@ -20,6 +20,12 @@ interface CredentialsContainer {
   [Throws] Promise<undefined> preventSilentAccess();
 };
 
+// https://w3c.github.io/webappsec-federated-credential-management/#dictdef-federatedcredentialrequestoptions
+dictionary FederatedCredentialRequestOptions {
+  sequence<USVString> providers;
+  sequence<USVString> protocols;
+};
+
 // https://www.w3.org/TR/credential-management-1/#credentialrequestoptions-dictionary
 dictionary CredentialRequestOptions {
   CredentialMediationRequirement mediation = "optional";
@@ -27,8 +33,10 @@ dictionary CredentialRequestOptions {
    // FIXME: This should be part of a partial dictionary, but that is not implemented yet
    // From PasswordCredential.webidl
    boolean password = false;
+   // From FederatedCredential.webidl
+   FederatedCredentialRequestOptions federated;
    // From WebAuthn PublicKeyCredential.webidl
-   object publicKey;
+   PublicKeyCredentialRequestOptions publicKey;
 };
 
 // https://www.w3.org/TR/credential-management-1/#dictdef-credentialcreationoptions
@@ -38,8 +46,10 @@ dictionary CredentialCreationOptions {
   // FIXME: This should be part of a partial dictionary, but that is not implemented yet
   // From PasswordCredential.webidl
   PasswordCredentialInit password;
+  // From FederatedCredential.webidl
+  FederatedCredentialInit federated;
   // From WebAuthn PublicKeyCredential.webidl
-  object publicKey;
+  PublicKeyCredentialCreationOptions publicKey;
 };
 
 // https://www.w3.org/TR/credential-management-1/#dictdef-credentialdata

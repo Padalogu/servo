@@ -6,4 +6,5 @@
 [Exposed=Window]
 interface AnimationTimeline {
   readonly attribute double? currentTime;
+  readonly attribute double? duration;
 };

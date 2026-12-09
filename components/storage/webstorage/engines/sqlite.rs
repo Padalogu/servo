@@ -15,10 +15,12 @@ use crate::webstorage::engines::WebStorageEngine;
 
 pub struct SqliteEngine {
     connection: Connection,
+    is_persistent: bool,
 }
 
 impl SqliteEngine {
     pub fn new(db_dir: &Option<PathBuf>, _pool: Arc<ThreadPool>) -> rusqlite::Result<Self> {
+        let is_persistent = db_dir.is_some();
         let connection = match db_dir {
             Some(path) => {
                 let path = path.join("webstorage.sqlite");
@@ -26,7 +28,10 @@ impl SqliteEngine {
             },
             None => Self::init_db(None)?,
         };
-        Ok(SqliteEngine { connection })
+        Ok(SqliteEngine {
+            connection,
+            is_persistent,
+        })
     }
 
     pub fn init_db(db_path: Option<&PathBuf>) -> rusqlite::Result<Connection> {
@@ -56,6 +61,10 @@ impl SqliteEngine {
             conn
         };
         connection.execute("CREATE TABLE IF NOT EXISTS data (id INTEGER PRIMARY KEY AUTOINCREMENT, key TEXT, value TEXT);", [])?;
+        connection.execute(
+            "CREATE INDEX IF NOT EXISTS idx_data_key ON data(key);",
+            [],
+        )?;
         Ok(connection)
     }
 }
@@ -80,31 +89,63 @@ impl WebStorageEngine for SqliteEngine {
     }
 
     fn clear(&mut self) -> Result<(), Self::Error> {
-        self.connection.execute("DELETE FROM data;", [])?;
+        if !self.is_persistent {
+            return Ok(());
+        }
+        let mut stmt = self.connection.prepare_cached("DELETE FROM data;")?;
+        stmt.execute([])?;
         Ok(())
     }
 
     fn delete(&mut self, key: &str) -> Result<(), Self::Error> {
-        self.connection
-            .execute("DELETE FROM data WHERE key = ?;", [key])?;
+        if !self.is_persistent {
+            return Ok(());
+        }
+        let mut stmt = self
+            .connection
+            .prepare_cached("DELETE FROM data WHERE key = ?;")?;
+        stmt.execute([key])?;
+        Ok(())
+    }
+
+    fn insert_new(&mut self, key: &str, value: &str) -> Result<(), Self::Error> {
+        if !self.is_persistent {
+            return Ok(());
+        }
+        let mut stmt = self
+            .connection
+            .prepare_cached("INSERT INTO data (key, value) VALUES (?, ?)")?;
+        stmt.execute([key, value])?;
         Ok(())
     }
 
     fn set(&mut self, key: &str, value: &str) -> Result<(), Self::Error> {
+        if !self.is_persistent {
+            return Ok(());
+        }
         // update or insert
         //
         // TODO: Replace this with an UPSERT once the schema guarantees a
         // UNIQUE/PRIMARY KEY constraint on `key`.
-        let tx = self.connection.transaction()?;
-        let rows = tx.execute("UPDATE data SET value = ? WHERE key = ?", [value, key])?;
+        let rows = {
+            let mut update = self
+                .connection
+                .prepare_cached("UPDATE data SET value = ? WHERE key = ?")?;
+            update.execute([value, key])?
+        };
         if rows == 0 {
-            tx.execute("INSERT INTO data (key, value) VALUES (?, ?)", [key, value])?;
+            let mut insert = self
+                .connection
+                .prepare_cached("INSERT INTO data (key, value) VALUES (?, ?)")?;
+            insert.execute([key, value])?;
         }
-        tx.commit()?;
         Ok(())
     }
 
     fn save(&mut self, data: &OriginEntry) {
+        if !self.is_persistent {
+            return;
+        }
         fn save_inner(conn: &mut Connection, data: &OriginEntry) -> rusqlite::Result<()> {
             let tx = conn.transaction()?;
             tx.execute("DELETE FROM data;", [])?;

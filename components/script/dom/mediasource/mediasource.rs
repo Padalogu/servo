@@ -13,7 +13,7 @@ use mime::Mime;
 use script_bindings::cell::DomRefCell;
 use script_bindings::cformat;
 use script_bindings::reflector::reflect_dom_object_with_proto;
-use servo_media::player::{MseEndOfStreamError, MseTrackDescriptor, Player};
+use servo_media::player::{MseEndOfStreamError, MseTrackDescriptor, MseTrackKind, Player};
 use servo_media::{ServoMedia, SupportsMediaType};
 use stylo_atoms::Atom;
 
@@ -97,6 +97,10 @@ impl MediaSource {
 
     pub(crate) fn current_duration(&self) -> f64 {
         self.duration.get()
+    }
+
+    pub(crate) fn tracks_committed(&self) -> bool {
+        self.tracks_committed.get()
     }
 
     pub(crate) fn set_duration_from_media(&self, duration: f64) {
@@ -248,9 +252,74 @@ impl MediaSource {
         }
     }
 
+    pub(crate) fn all_source_buffers_have_init_segment(&self) -> bool {
+        let buffers = self.source_buffers.snapshot();
+        !buffers.is_empty() && buffers.iter().all(|sb| sb.has_init_segment())
+    }
+
+    pub(crate) fn has_audio_track(&self) -> bool {
+        self.source_buffers
+            .snapshot()
+            .iter()
+            .any(|sb| sb.is_audio_buffer())
+    }
+
+    pub(crate) fn track_counts(&self) -> (usize, usize) {
+        let mut audio_count = 0usize;
+        let mut video_count = 0usize;
+        for sb in self.source_buffers.snapshot() {
+            if sb.is_removed() {
+                continue;
+            }
+            let mut sb_audio = 0usize;
+            for desc in sb.track_descriptors() {
+                match desc.kind {
+                    MseTrackKind::Audio => sb_audio += 1,
+                    MseTrackKind::Video => video_count += 1,
+                    MseTrackKind::Text => {},
+                }
+            }
+            if sb_audio == 0 && sb.is_audio_buffer() {
+                sb_audio = 1;
+            }
+            audio_count += sb_audio;
+        }
+        (audio_count, video_count)
+    }
+
     pub(crate) fn notify_buffers_updated(&self, cx: &mut JSContext) {
+        self.sync_active_source_buffers();
+        if self.all_source_buffers_have_init_segment() && self.duration.get().is_nan() {
+            let init_duration = self
+                .source_buffers
+                .snapshot()
+                .iter()
+                .filter_map(|sb| sb.init_segment_duration())
+                .filter(|d| d.is_finite() && *d > 0.0)
+                .fold(None, |acc: Option<f64>, d| {
+                    Some(acc.map_or(d, |cur| cur.max(d)))
+                })
+                .unwrap_or(f64::INFINITY);
+            self.set_duration_from_media(init_duration);
+            if let Some(element) = self.attached_media_element() {
+                element.on_mse_duration_changed(init_duration);
+            }
+        }
         if let Some(element) = self.attached_media_element() {
             element.on_mse_buffers_updated(cx);
+        }
+    }
+
+    fn sync_active_source_buffers(&self) {
+        let mut active_idx = 0usize;
+        for sb in self.source_buffers.snapshot() {
+            if !sb.has_init_segment() {
+                continue;
+            }
+            if !self.active_source_buffers.contains(&sb) {
+                self.active_source_buffers.insert_at(active_idx, &sb);
+            }
+            active_idx += 1;
         }
     }
 
@@ -576,6 +645,26 @@ impl MediaSource {
             );
         }
 
+        let has_any_buffered = self
+            .source_buffers
+            .snapshot()
+            .iter()
+            .any(|sb| !sb.buffered_ranges().is_empty());
+
+        let mut sourceended_queued = false;
+        let mut cx = cx;
+        if mapped_error.is_none() && !has_any_buffered {
+            if let (Some(element), Some(cx_mut)) =
+                (self.attached_media_element(), cx.as_deref_mut())
+            {
+                self.queue_event(Atom::from("sourceended"));
+                sourceended_queued = true;
+                if element.on_mse_empty_end_of_stream(cx_mut) {
+                    return Ok(());
+                }
+            }
+        }
+
         if let Some(ref player) = player {
             let _ = player.lock().unwrap().mse_end_of_stream(mapped_error);
         }
@@ -592,7 +681,9 @@ impl MediaSource {
             }
         }
 
-        self.queue_event(Atom::from("sourceended"));
+        if !sourceended_queued {
+            self.queue_event(Atom::from("sourceended"));
+        }
         Ok(())
     }
 }
@@ -725,7 +816,6 @@ impl MediaSourceMethods<crate::DomTypeHolder> for MediaSource {
             }
         }
         self.source_buffers.add(&sb);
-        self.active_source_buffers.add(&sb);
         Ok(sb)
     }
 

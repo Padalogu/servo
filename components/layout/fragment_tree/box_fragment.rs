@@ -25,9 +25,7 @@ use crate::SharedStyle;
 use crate::display_list::{ClipId, ToWebRender};
 use crate::formatting_contexts::Baselines;
 use crate::fragment_tree::CumulativeContentRectCalculation;
-use crate::geom::{
-    AuOrAuto, PhysicalPoint, PhysicalRect, PhysicalSides, SyncPhysicalRectAu, ToLogical,
-};
+use crate::geom::{PhysicalPoint, PhysicalRect, PhysicalSides, SyncPhysicalRectAu, ToLogical};
 use crate::style_ext::ComputedValuesExt;
 use crate::table::SpecificTableGridInfo;
 use crate::taffy::SpecificTaffyGridInfo;
@@ -75,11 +73,6 @@ pub(crate) struct BlockLevelLayoutInfo {
 
 #[derive(Clone, Default, MallocSizeOf)]
 pub(crate) struct BoxFragmentRareData {
-    /// The resolved box insets if this box is `position: sticky`. These are calculated
-    /// during `StackingContextTree` construction because they rely on the size of the
-    /// scroll container.
-    pub(crate) resolved_sticky_insets: Option<Box<PhysicalSides<AuOrAuto>>>,
-
     /// Information that is specific to a layout system (e.g., grid, table, etc.).
     pub specific_layout_info: Option<SpecificLayoutInfo>,
 
@@ -99,7 +92,6 @@ impl BoxFragmentRareData {
         specific_layout_info
             .map(|info| {
                 OnceBox::with_value(Box::new(AtomicRefCell::new(BoxFragmentRareData {
-                    resolved_sticky_insets: None,
                     specific_layout_info: Some(info),
                     generated_clip_id: None,
                     generated_scroll_tree_node_id: None,
@@ -262,22 +254,7 @@ impl BoxFragment {
             let mut rare_data = rare_data.borrow_mut();
             rare_data.generated_clip_id = None;
             rare_data.generated_scroll_tree_node_id = None;
-            rare_data.resolved_sticky_insets = None;
         }
-    }
-
-    pub(crate) fn resolved_sticky_insets(
-        &self,
-    ) -> Option<AtomicRef<'_, Box<PhysicalSides<AuOrAuto>>>> {
-        let rare_data = self.rare_data.get()?.borrow();
-
-        AtomicRef::filter_map(rare_data, |rare_data| {
-            rare_data.resolved_sticky_insets.as_ref()
-        })
-    }
-
-    pub(crate) fn set_resolved_sticky_insets(&self, sticky_insets: PhysicalSides<AuOrAuto>) {
-        self.ensure_rare_data().resolved_sticky_insets = Some(sticky_insets.into());
     }
 
     pub(crate) fn generated_clip_id(&self) -> Option<ClipId> {
@@ -687,9 +664,16 @@ impl<'a> BoxFragmentWithStyle<'a> {
         //
         // TODO: For input elements, we also disable the padding in the inline direction, as we
         // do not have a way to scroll the textual input element in inline direction yet.
+        let establishes_scroll_container =
+            self.style().establishes_scroll_container(self.base.flags);
+        // Table wrapper boxes mirror table padding on their box for sizing, while the
+        // inner table grid fragment is negatively offset into that area and already owns
+        // the table's padding overflow.
         let should_include_additional_padding =
-            self.style().establishes_scroll_container(self.base.flags) &&
-                !self.base.flags.intersects(FragmentFlags::IS_INPUT_ELEMENT);
+            !self.base.flags.intersects(FragmentFlags::IS_INPUT_ELEMENT) &&
+                !self.is_inline_box() &&
+                !self.is_table_wrapper() &&
+                (establishes_scroll_container || self.padding != PhysicalSides::zero());
 
         if should_include_additional_padding {
             scrollable_overflow = self
@@ -702,9 +686,27 @@ impl<'a> BoxFragmentWithStyle<'a> {
                         return acc;
                     };
 
-                    let padding_contribution = padding_contribution
+                    let mut padding_contribution = padding_contribution
                         .translate(content_origin)
                         .outer_rect(self.padding);
+
+                    if !establishes_scroll_container {
+                        let mut box2d = padding_contribution.to_box2d();
+                        let acc_box2d = acc.to_box2d();
+                        if self.padding.left.is_zero() {
+                            box2d.min.x = box2d.min.x.max(acc_box2d.min.x);
+                        }
+                        if self.padding.right.is_zero() {
+                            box2d.max.x = box2d.max.x.min(acc_box2d.max.x);
+                        }
+                        if self.padding.top.is_zero() {
+                            box2d.min.y = box2d.min.y.max(acc_box2d.min.y);
+                        }
+                        if self.padding.bottom.is_zero() {
+                            box2d.max.y = box2d.max.y.min(acc_box2d.max.y);
+                        }
+                        padding_contribution = box2d.to_rect();
+                    }
 
                     // Applying padding could also cause the rectangle to overflow to
                     // the wholly unreachable scrollable overflow, clipping the overflow

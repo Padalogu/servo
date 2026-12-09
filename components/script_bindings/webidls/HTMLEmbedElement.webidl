@@ -24,8 +24,8 @@ interface HTMLEmbedElement : HTMLElement {
 partial interface HTMLEmbedElement {
   // [CEReactions]
   //         attribute DOMString align;
-  // [CEReactions]
-  //         attribute DOMString name;
+  [CEReactions]
+          attribute DOMString name;
   [CEReactions] attribute unsigned long hspace;
   [CEReactions] attribute unsigned long vspace;
 };

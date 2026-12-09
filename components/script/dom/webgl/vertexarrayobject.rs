@@ -231,25 +231,33 @@ impl VertexArrayObject {
                 continue;
             };
             has_active_attrib = true;
-            let attrib = &attribs[location as usize];
-            if attrib.divisor == 0 {
-                has_divisor_0 = true;
-            }
-            if !attrib.enabled_as_array {
-                continue;
-            }
-            // https://www.khronos.org/registry/webgl/specs/latest/1.0/#6.6
-            if required_len > 0 && instance_count > 0 {
-                let max_vertices = attrib.max_vertices();
+            let columns = matrix_attribute_columns(active_info.type_);
+            for column in 0..columns {
+                let Some(slot) = location.checked_add(column) else {
+                    return Err(WebGLError::InvalidOperation);
+                };
+                let Some(attrib) = attribs.get(slot as usize) else {
+                    return Err(WebGLError::InvalidOperation);
+                };
                 if attrib.divisor == 0 {
-                    if max_vertices < required_len {
+                    has_divisor_0 = true;
+                }
+                if !attrib.enabled_as_array {
+                    continue;
+                }
+                // https://www.khronos.org/registry/webgl/specs/latest/1.0/#6.6
+                if required_len > 0 && instance_count > 0 {
+                    let max_vertices = attrib.max_vertices();
+                    if attrib.divisor == 0 {
+                        if max_vertices < required_len {
+                            return Err(WebGLError::InvalidOperation);
+                        }
+                    } else if max_vertices
+                        .checked_mul(attrib.divisor)
+                        .is_some_and(|v| v < instance_count)
+                    {
                         return Err(WebGLError::InvalidOperation);
                     }
-                } else if max_vertices
-                    .checked_mul(attrib.divisor)
-                    .is_some_and(|v| v < instance_count)
-                {
-                    return Err(WebGLError::InvalidOperation);
                 }
             }
         }
@@ -257,6 +265,17 @@ impl VertexArrayObject {
             return Err(WebGLError::InvalidOperation);
         }
         Ok(())
+    }
+}
+
+/// Returns the number of consecutive attribute location slots occupied by a GLSL
+/// vertex attribute of type `attrib_type` per WebGL2 §3.7.8.
+pub(crate) fn matrix_attribute_columns(attrib_type: u32) -> u32 {
+    match attrib_type {
+        constants::FLOAT_MAT2 | constants2::FLOAT_MAT2x3 | constants2::FLOAT_MAT2x4 => 2,
+        constants::FLOAT_MAT3 | constants2::FLOAT_MAT3x2 | constants2::FLOAT_MAT3x4 => 3,
+        constants::FLOAT_MAT4 | constants2::FLOAT_MAT4x2 | constants2::FLOAT_MAT4x3 => 4,
+        _ => 1,
     }
 }
 

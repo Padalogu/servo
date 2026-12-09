@@ -88,6 +88,11 @@ pub(crate) fn throw_dom_exception(cx: &mut JSContext, global: &GlobalScope, resu
         },
 
         Err(JsEngineError::JSFailed) => {
+            // Uncatchable termination interrupts (ScriptThread shutdown or Worker::terminate)
+            // cause SpiderMonkey API calls to return false with no pending exception.
+            if !JS_IsExceptionPending(cx) && !global.can_continue_running() {
+                return;
+            }
             assert!(JS_IsExceptionPending(cx));
         },
     }
@@ -200,7 +205,7 @@ pub(crate) fn create_dom_exception(
             return Ok(DomRoot::upcast(QuotaExceededError::new(
                 cx,
                 global,
-                DOMString::new(),
+                DOMString::from_static("The quota has been exceeded."),
                 quota,
                 requested,
             )));
@@ -417,12 +422,16 @@ pub(crate) trait ErrorToJsval {
 
 impl ErrorToJsval for Error {
     /// Convert this error value to a JS value, consuming it in the process.
-    fn to_jsval(self, cx: &mut JSContext, global: &GlobalScope, rval: MutableHandleValue) {
+    fn to_jsval(self, cx: &mut JSContext, global: &GlobalScope, mut rval: MutableHandleValue) {
         match self {
             Error::JSFailed => (),
             _ => assert!(!JS_IsExceptionPending(cx)),
         }
         throw_dom_exception(cx, global, self);
+        if !JS_IsExceptionPending(cx) && !global.can_continue_running() {
+            rval.set(UndefinedValue());
+            return;
+        }
         unsafe {
             assert!(JS_IsExceptionPending(cx));
             assert!(JS_GetPendingException(cx, rval));

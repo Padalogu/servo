@@ -18,13 +18,14 @@ use net_traits::image_cache::{
 };
 use net_traits::request::{Destination, Initiator, ParserMetadata, RequestBuilder, RequestId};
 use net_traits::{
-    FetchMetadata, FetchResponseMsg, NetworkError, ReferrerPolicy, ResourceFetchTiming,
+    CoreResourceMsg, FetchMetadata, FetchResponseMsg, NetworkError, ReferrerPolicy,
+    ResourceFetchTiming,
 };
 use pixels::PixelFormat;
 use script_bindings::cell::DomRefCell;
 use script_bindings::root::Dom;
 use servo_arc::Arc;
-use servo_base::generic_channel::GenericSharedMemory;
+use servo_base::generic_channel::{GenericSend, GenericSharedMemory};
 use servo_url::ServoUrl;
 use style::attr::AttrValue;
 use style::media_queries::MediaList as StyleMediaList;
@@ -310,6 +311,17 @@ impl VirtualMethods for HTMLLinkElement {
                 if self.relations.get().contains(LinkRelations::MODULE_PRELOAD) {
                     self.fetch_and_process_modulepreload(cx);
                 }
+
+                if self
+                    .relations
+                    .get()
+                    .intersects(LinkRelations::DNS_PREFETCH | LinkRelations::PRECONNECT) &&
+                    let Some(href) = self
+                        .upcast::<Element>()
+                        .get_attribute_string_value(&local_name!("href"))
+                {
+                    self.handle_warmup_link(&href);
+                }
             },
             local_name!("href") => {
                 // https://html.spec.whatwg.org/multipage/#attr-link-href
@@ -348,6 +360,14 @@ impl VirtualMethods for HTMLLinkElement {
                 // https://html.spec.whatwg.org/multipage/#link-type-modulepreload
                 if self.relations.get().contains(LinkRelations::MODULE_PRELOAD) {
                     self.fetch_and_process_modulepreload(cx);
+                }
+
+                if self
+                    .relations
+                    .get()
+                    .intersects(LinkRelations::DNS_PREFETCH | LinkRelations::PRECONNECT)
+                {
+                    self.handle_warmup_link(&attr.value());
                 }
             },
             local_name!("imagesrcset") => {
@@ -501,6 +521,10 @@ impl VirtualMethods for HTMLLinkElement {
                             link.fetch_and_process_modulepreload(cx);
                         }),
                     );
+                }
+
+                if relations.intersects(LinkRelations::DNS_PREFETCH | LinkRelations::PRECONNECT) {
+                    self.handle_warmup_link(&href);
                 }
             }
 
@@ -690,6 +714,24 @@ impl HTMLLinkElement {
         };
 
         document.fetch_background(request, fetch_context);
+    }
+
+    /// Pre-warms DNS resolution for `rel="dns-prefetch"` and `rel="preconnect"` links.
+    fn handle_warmup_link(&self, href: &str) {
+        if href.is_empty() {
+            return;
+        }
+        let document = self.owner_document();
+        let Ok(url) = document.encoding_parse_a_url(href) else {
+            return;
+        };
+        let _ = document
+            .loader()
+            .resource_threads()
+            .send(CoreResourceMsg::WarmupOrigin {
+                webview_id: Some(document.window().webview_id()),
+                url,
+            });
     }
 
     /// <https://html.spec.whatwg.org/multipage/#concept-link-obtain>

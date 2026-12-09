@@ -144,6 +144,7 @@ pub enum FileManagerThreadMsg {
         RelativePos,
         GenericSender<Result<Uuid, BlobURLStoreError>>,
         ImmutableOrigin,
+        String,
     ),
 
     /// Decrease reference count and send back the acknowledgement

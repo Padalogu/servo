@@ -104,6 +104,18 @@ impl GStreamerBackend {
                 if let Some(plugin) = registry.find_plugin("vaapi") {
                     registry.remove_plugin(&plugin);
                 }
+                // Remove nvcodec unless explicitly enabled or overridden by GStreamer plugin rank,
+                // avoiding CUDA_ERROR_NO_DEVICE failures on non-CUDA / hybrid Linux hosts.
+                let nvcodec_enabled = std::env::var_os("ROVELO_ENABLE_NVCODEC")
+                    .is_some_and(|v| !v.is_empty() && v != "0");
+                let has_rank_override =
+                    std::env::var_os("GST_PLUGIN_FEATURE_RANK").is_some_and(|v| !v.is_empty());
+                if !nvcodec_enabled
+                    && !has_rank_override
+                    && let Some(plugin) = registry.find_plugin("nvcodec")
+                {
+                    registry.remove_plugin(&plugin);
+                }
             }
 
             // This is a workaround for a race condition in GStreamer. Real fix is

@@ -465,6 +465,8 @@ pub struct RequestBuilder {
     /// <https://fetch.spec.whatwg.org/#concept-request-history-navigation-flag>
     /// A request has an associated history-navigation flag. Unless stated otherwise, it is unset.
     pub history_navigation: bool,
+    /// Whether this navigation request was explicitly caused by user interaction with the user agent.
+    pub user_initiated_navigation: bool,
 
     /// <https://fetch.spec.whatwg.org/#request-service-workers-mode>
     pub service_workers_mode: ServiceWorkersMode,
@@ -541,6 +543,7 @@ impl RequestBuilder {
             body: None,
             reload_navigation: false,
             history_navigation: false,
+            user_initiated_navigation: false,
             service_workers_mode: ServiceWorkersMode::All,
             destination: Destination::None,
             synchronous: false,
@@ -749,6 +752,7 @@ impl RequestBuilder {
         request.body = self.body;
         request.reload_navigation = self.reload_navigation;
         request.history_navigation = self.history_navigation;
+        request.user_initiated_navigation = self.user_initiated_navigation;
         request.service_workers_mode = self.service_workers_mode;
         request.destination = self.destination;
         request.synchronous = self.synchronous;
@@ -809,6 +813,8 @@ pub struct Request {
     /// <https://fetch.spec.whatwg.org/#concept-request-history-navigation-flag>
     /// A request has an associated history-navigation flag. Unless stated otherwise, it is unset.
     pub history_navigation: bool,
+    /// Whether this navigation request was explicitly caused by user interaction with the user agent.
+    pub user_initiated_navigation: bool,
     /// <https://fetch.spec.whatwg.org/#concept-request-client>
     pub client: Option<RequestClient>,
     /// <https://fetch.spec.whatwg.org/#concept-request-window>
@@ -883,6 +889,7 @@ impl Request {
             body: None,
             reload_navigation: false,
             history_navigation: false,
+            user_initiated_navigation: false,
             client: None,
             traversable_for_user_prompts: TraversableForUserPrompts::Client,
             keep_alive: false,

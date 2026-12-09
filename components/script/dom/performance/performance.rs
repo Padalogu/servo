@@ -5,6 +5,7 @@
 use std::cell::Cell;
 use std::cmp::Ordering;
 use std::collections::VecDeque;
+use std::sync::atomic::{AtomicU64, Ordering as AtomicOrdering};
 
 use dom_struct::dom_struct;
 use js::context::JSContext;
@@ -111,11 +112,14 @@ impl PerformanceEntryList {
     }
 }
 
+static NEXT_NAVIGATION_ID: AtomicU64 = AtomicU64::new(1);
+
 #[derive(JSTraceable, MallocSizeOf)]
 #[cfg_attr(crown, crown::unrooted_must_root_lint::must_root)]
 struct PerformanceObserver {
     observer: Dom<DOMPerformanceObserver>,
     entry_types: Vec<EntryType>,
+    requires_dropped_entries: bool,
 }
 
 #[dom_struct]
@@ -128,6 +132,7 @@ pub(crate) struct Performance {
     /// The `timeOrigin` as described in
     /// <https://html.spec.whatwg.org/multipage/#concept-settings-object-time-origin>.
     time_origin: CrossProcessInstant,
+    navigation_id: u64,
     /// <https://w3c.github.io/resource-timing/#performance-resource-timing-buffer-size-limit>
     /// The max-size of the buffer, set to 0 once the pipeline exits.
     /// TODO: have one max-size per entry type.
@@ -138,6 +143,7 @@ pub(crate) struct Performance {
     resource_timing_buffer_pending_full_event: Cell<bool>,
     /// <https://w3c.github.io/resource-timing/#performance-resource-timing-secondary-buffer>
     resource_timing_secondary_entries: DomRefCell<VecDeque<Dom<PerformanceEntry>>>,
+    resource_timing_dropped_entries_count: Cell<u64>,
     timing: Dom<PerformanceTiming>,
     navigation: Dom<PerformanceNavigation>,
 }
@@ -145,6 +151,7 @@ pub(crate) struct Performance {
 impl Performance {
     fn new_inherited(
         time_origin: CrossProcessInstant,
+        navigation_id: u64,
         timing: &PerformanceTiming,
         navigation: &PerformanceNavigation,
     ) -> Performance {
@@ -154,10 +161,12 @@ impl Performance {
             observers: DomRefCell::new(Vec::new()),
             pending_notification_observers_task: Cell::new(false),
             time_origin,
+            navigation_id,
             resource_timing_buffer_size_limit: Cell::new(250),
             resource_timing_buffer_current_size: Cell::new(0),
             resource_timing_buffer_pending_full_event: Cell::new(false),
             resource_timing_secondary_entries: DomRefCell::new(VecDeque::new()),
+            resource_timing_dropped_entries_count: Cell::new(0),
             timing: Dom::from_ref(timing),
             navigation: Dom::from_ref(navigation),
         }
@@ -170,15 +179,25 @@ impl Performance {
     ) -> DomRoot<Performance> {
         let timing = PerformanceTiming::new(cx, global);
         let navigation = PerformanceNavigation::new(cx, global);
+        let navigation_id = if global.is::<Window>() {
+            NEXT_NAVIGATION_ID.fetch_add(1, AtomicOrdering::Relaxed)
+        } else {
+            0
+        };
         reflect_dom_object(
             cx,
             Box::new(Performance::new_inherited(
                 navigation_start,
+                navigation_id,
                 &timing,
                 &navigation,
             )),
             global,
         )
+    }
+
+    pub(crate) fn navigation_id(&self) -> u64 {
+        self.navigation_id
     }
 
     pub(crate) fn time_origin(&self) -> CrossProcessInstant {
@@ -220,11 +239,15 @@ impl Performance {
         match observers.iter().position(|o| *o.observer == *observer) {
             // If the observer is already in the list, we only update the observed
             // entry types.
-            Some(p) => observers[p].entry_types = entry_types,
+            Some(p) => {
+                observers[p].entry_types = entry_types;
+                observers[p].requires_dropped_entries = true;
+            },
             // Otherwise, we create and insert the new PerformanceObserver.
             None => observers.push(PerformanceObserver {
                 observer: Dom::from_ref(observer),
                 entry_types,
+                requires_dropped_entries: true,
             }),
         };
     }
@@ -263,11 +286,13 @@ impl Performance {
                 if !observers[p].entry_types.contains(&entry_type) {
                     observers[p].entry_types.push(entry_type)
                 }
+                observers[p].requires_dropped_entries = true;
             },
             // Otherwise, we create and insert the new PerformanceObserver.
             None => observers.push(PerformanceObserver {
                 observer: Dom::from_ref(observer),
                 entry_types: vec![entry_type],
+                requires_dropped_entries: true,
             }),
         };
     }
@@ -292,10 +317,7 @@ impl Performance {
     /// Also this algorithm has been extented according to :
     /// <https://w3c.github.io/resource-timing/#sec-extensions-performance-interface>
     pub(crate) fn queue_entry(&self, entry: &PerformanceEntry) -> Option<usize> {
-        // https://w3c.github.io/performance-timeline/#dfn-determine-eligibility-for-adding-a-performance-entry
-        if entry.entry_type() == EntryType::Resource && !self.should_queue_resource_entry(entry) {
-            return None;
-        }
+        entry.init_navigation_id(self.navigation_id);
 
         // Steps 1-3.
         // Add the performance entry to the list of performance entries that have not
@@ -310,16 +332,23 @@ impl Performance {
             observer.observer.queue_entry(entry);
         }
 
+        // https://w3c.github.io/performance-timeline/#dfn-determine-eligibility-for-adding-a-performance-entry
         // Step 4.
-        // add the new entry to the buffer.
-        self.buffer.borrow_mut().entries.push(Dom::from_ref(entry));
-
-        let entry_last_index = self.buffer.borrow_mut().entries.len() - 1;
+        // Add the new entry to the buffer if eligible.
+        let entry_last_index = if entry.entry_type() == EntryType::Resource &&
+            !self.should_queue_resource_entry(entry)
+        {
+            None
+        } else {
+            let mut buffer = self.buffer.borrow_mut();
+            buffer.entries.push(Dom::from_ref(entry));
+            Some(buffer.entries.len() - 1)
+        };
 
         // Step 5.
         // If there is already a queued notification task, we just bail out.
         if self.pending_notification_observers_task.get() {
-            return None;
+            return entry_last_index;
         }
 
         // Step 6.
@@ -334,7 +363,7 @@ impl Performance {
                 owner.root().notify_observers(cx);
             }));
 
-        Some(entry_last_index)
+        entry_last_index
     }
 
     /// Observers notifications task.
@@ -350,16 +379,30 @@ impl Performance {
         // the risk of an observer's callback modifying the list of registered
         // observers. This is a shallow copy, so observers can
         // disconnect themselves by using the argument of their own callback.
-        let observers: Vec<DomRoot<DOMPerformanceObserver>> = self
+        let dropped_resource_entries = self.resource_timing_dropped_entries_count.get();
+        let observers: Vec<(DomRoot<DOMPerformanceObserver>, Option<u64>)> = self
             .observers
-            .borrow()
-            .iter()
-            .map(|o| DomRoot::from_ref(&*o.observer))
+            .borrow_mut()
+            .iter_mut()
+            .map(|o| {
+                let dropped_entries_count =
+                    if o.requires_dropped_entries && !o.observer.entries_mut().is_empty() {
+                        o.requires_dropped_entries = false;
+                        Some(if o.entry_types.contains(&EntryType::Resource) {
+                            dropped_resource_entries
+                        } else {
+                            0
+                        })
+                    } else {
+                        None
+                    };
+                (DomRoot::from_ref(&*o.observer), dropped_entries_count)
+            })
             .collect();
 
         // Step 7.3.
-        for o in observers.iter() {
-            o.notify(cx);
+        for (o, dropped_entries_count) in observers {
+            o.notify(cx, dropped_entries_count);
         }
     }
 
@@ -407,6 +450,10 @@ impl Performance {
             self.copy_secondary_resource_timing_buffer();
             let no_of_excess_entries_after = self.resource_timing_secondary_entries.borrow().len();
             if no_of_excess_entries_before <= no_of_excess_entries_after {
+                self.resource_timing_dropped_entries_count.set(
+                    self.resource_timing_dropped_entries_count.get() +
+                        no_of_excess_entries_after as u64,
+                );
                 self.resource_timing_secondary_entries.borrow_mut().clear();
                 break;
             }

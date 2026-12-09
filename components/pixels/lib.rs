@@ -295,6 +295,8 @@ pub struct SharedRasterImage {
     pub frames: Vec<ImageFrame>,
     /// Whether or not all of the frames of this image are opaque.
     pub is_opaque: bool,
+    #[serde(default)]
+    pub color_space: SnapshotColorSpace,
 }
 
 #[derive(Clone, MallocSizeOf)]
@@ -313,6 +315,7 @@ pub struct RasterImage {
     /// has a default value of `Repeat::Infinite` (if no loop count is specified in
     /// the image).  For images that do not animate, this will be `None`.
     pub loop_count: Option<Repeat>,
+    pub color_space: SnapshotColorSpace,
 }
 
 fn sensible_delay(delay: Duration) -> Duration {
@@ -402,6 +405,7 @@ impl RasterImage {
             self.bytes.clone(),
             self.frames[0].byte_range.clone(),
         )
+        .with_color_space(self.color_space)
     }
 
     pub fn frame_data(&self, index: usize) -> Option<&ImageFrame> {
@@ -506,6 +510,7 @@ impl RasterImage {
             bytes: Arc::new(GenericSharedMemory::from_arc_vec(self.bytes.clone())),
             frames: self.frames.clone(),
             is_opaque: self.is_opaque,
+            color_space: self.color_space,
         })
     }
 }

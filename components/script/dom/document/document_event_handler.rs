@@ -24,6 +24,7 @@ use keyboard_types::{
     Code, CompositionState, Key, KeyState, KeyboardEvent as KeyboardTypesEvent, Modifiers, NamedKey,
 };
 use layout_api::{HitTestFlags, ScrollContainerQueryFlags, node_id_from_scroll_id};
+use paint_api::display_list::SnapScrollIntent;
 use rustc_hash::FxHashMap;
 use script_bindings::cell::DomRefCell;
 use script_bindings::codegen::GenericBindings::DocumentBinding::DocumentMethods;
@@ -2421,7 +2422,23 @@ impl DocumentEventHandler {
         }
 
         let (current_scroll_offset, delta) = calculate_current_scroll_offset_and_delta();
-        scrolling_box.scroll_to(cx, delta + current_scroll_offset, ScrollBehavior::Auto);
+        let intent = match scroll {
+            KeyboardScroll::Home | KeyboardScroll::End => SnapScrollIntent::TargetOnly,
+            KeyboardScroll::PageDown |
+            KeyboardScroll::PageUp |
+            KeyboardScroll::Up |
+            KeyboardScroll::Down |
+            KeyboardScroll::Left |
+            KeyboardScroll::Right => SnapScrollIntent::Directional {
+                from: current_scroll_offset,
+            },
+        };
+        scrolling_box.scroll_to_with_intent(
+            cx,
+            delta + current_scroll_offset,
+            ScrollBehavior::Auto,
+            intent,
+        );
     }
 
     /// Get or create a pointer ID for the given touch identifier.

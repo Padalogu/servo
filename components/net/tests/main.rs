@@ -113,6 +113,7 @@ fn create_http_state(fc: Option<GenericEmbedderProxy<NetToEmbedderMsg>>) -> Http
     HttpState {
         hsts_list: RwLock::new(net::hsts::HstsList::default()),
         cookie_jar: RwLock::new(net::cookie_storage::CookieStorage::new(150)),
+        cookie_version: net_traits::SharedCookieVersion::new(),
         auth_cache: RwLock::new(net::resource_thread::AuthCache::default()),
         cors_cache: RwLock::new(net::fetch::cors_cache::CorsCache::default()),
         history_states: RwLock::new(FxHashMap::default()),
@@ -125,6 +126,8 @@ fn create_http_state(fc: Option<GenericEmbedderProxy<NetToEmbedderMsg>>) -> Http
         override_manager,
         embedder_proxy: fc.unwrap_or_else(|| create_generic_embedder_proxy()),
         host_gates: Default::default(),
+        config_dir: None,
+        cookie_persist_scheduled: Default::default(),
     }
 }
 
@@ -195,4 +198,80 @@ fn fetch_with_cors_cache(request: Request, cache: &mut CorsCache) -> Response {
 
 pub(crate) fn mock_origin() -> ImmutableOrigin {
     ServoUrl::parse("http://servo.org").unwrap().origin()
+}
+
+#[test]
+fn test_shared_cookie_version_and_versioned_cookie_query() {
+    use net::connector::CACertificates;
+    use net::resource_thread::new_core_resource_thread_with_cookie_versions;
+    use net_traits::{CookieSource, CoreResourceMsg, ResourceThreads, SharedCookieVersion};
+    use profile_traits::mem::ProfilerChan as MemProfilerChan;
+    use profile_traits::time::ProfilerChan;
+    use servo_base::generic_channel;
+
+    let standalone = SharedCookieVersion::new();
+    let standalone_clone = standalone.clone();
+    assert_eq!(standalone.load(), 1);
+    assert_eq!(standalone.bump(), 2);
+    assert_eq!(standalone_clone.load(), 2);
+
+    let (tx, _rx) = generic_channel::channel().unwrap();
+    let (mtx, _mrx) = generic_channel::channel().unwrap();
+    let public_cookie_version = SharedCookieVersion::new();
+    let private_cookie_version = SharedCookieVersion::new();
+    let (public_core, _private_core) = new_core_resource_thread_with_cookie_versions(
+        None,
+        ProfilerChan(Some(tx)),
+        MemProfilerChan(mtx),
+        create_generic_embedder_proxy(),
+        None,
+        CACertificates::Default,
+        false,
+        Arc::new(ProtocolRegistry::default()),
+        public_cookie_version.clone(),
+        private_cookie_version,
+    );
+    let public_threads = ResourceThreads::new_with_cookie_version(public_core, public_cookie_version);
+
+    let url = ServoUrl::parse("https://cookie-version.example/").unwrap();
+    let (get_tx, get_rx) = generic_channel::channel().unwrap();
+    public_threads
+        .core_thread
+        .send(CoreResourceMsg::GetVersionedCookieStringForUrl(
+            url.clone(),
+            get_tx,
+            CookieSource::NonHTTP,
+        ))
+        .unwrap();
+    let (ver0, cookies0) = get_rx.recv().unwrap();
+    assert_eq!(cookies0, None);
+    assert_eq!(public_threads.cookie_version().load(), ver0);
+
+    let parsed = ::cookie::Cookie::parse("session=abc").unwrap().into_owned();
+    public_threads.set_cookie_for_url_sync(url.clone(), parsed, CookieSource::NonHTTP);
+    let ver1 = public_threads.cookie_version().load();
+    assert!(ver1 > ver0);
+
+    let (get_tx2, get_rx2) = generic_channel::channel().unwrap();
+    public_threads
+        .core_thread
+        .send(CoreResourceMsg::GetVersionedCookieStringForUrl(
+            url.clone(),
+            get_tx2,
+            CookieSource::NonHTTP,
+        ))
+        .unwrap();
+    let (ver2, cookies2) = get_rx2.recv().unwrap();
+    assert_eq!(cookies2.as_deref(), Some("session=abc"));
+    assert_eq!(ver2, ver1);
+
+    public_threads.clear_cookies();
+    assert!(public_threads.cookie_version().load() > ver2);
+
+    let (exit_tx, exit_rx) = generic_channel::oneshot().unwrap();
+    public_threads
+        .core_thread
+        .send(CoreResourceMsg::Exit(exit_tx))
+        .unwrap();
+    exit_rx.recv().unwrap();
 }

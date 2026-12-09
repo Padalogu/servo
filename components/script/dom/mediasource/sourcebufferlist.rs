@@ -67,6 +67,14 @@ impl SourceBufferList {
         self.queue_event(Atom::from("addsourcebuffer"));
     }
 
+    pub(crate) fn insert_at(&self, index: usize, buffer: &SourceBuffer) {
+        let mut buffers = self.buffers.borrow_mut();
+        let index = index.min(buffers.len());
+        buffers.insert(index, Dom::from_ref(buffer));
+        drop(buffers);
+        self.queue_event(Atom::from("addsourcebuffer"));
+    }
+
     pub(crate) fn remove(&self, buffer: &SourceBuffer) -> bool {
         let mut buffers = self.buffers.borrow_mut();
         if let Some(pos) = buffers.iter().position(|b| &**b == buffer) {

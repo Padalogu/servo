@@ -218,6 +218,10 @@ impl SiteDataManager {
                 .clear_webstorage_for_sites(WebStorageType::Local, sites);
             self.private_storage_threads
                 .clear_webstorage_for_sites(WebStorageType::Local, sites);
+            self.public_storage_threads
+                .clear_cache_storage_for_sites(sites);
+            self.private_storage_threads
+                .clear_cache_storage_for_sites(sites);
         }
 
         if storage_types.contains(StorageType::Session) {
@@ -379,5 +383,21 @@ impl SiteDataManager {
         let id = CookieOperationId(self.next_cookie_op_id.get());
         self.next_cookie_op_id.set(id.0 + 1);
         id
+    }
+
+    pub(crate) fn flush_public_resources_on_abnormal_exit(&self) {
+        let Some((tx, rx)) = servo_base::generic_channel::oneshot() else {
+            return;
+        };
+        let _ = servo_base::generic_channel::GenericSend::send(
+            &self.public_resource_threads,
+            net_traits::CoreResourceMsg::Exit(tx),
+        );
+        let (done_tx, done_rx) = std::sync::mpsc::sync_channel(1);
+        std::thread::spawn(move || {
+            let _ = rx.recv();
+            let _ = done_tx.send(());
+        });
+        let _ = done_rx.recv_timeout(std::time::Duration::from_millis(500));
     }
 }

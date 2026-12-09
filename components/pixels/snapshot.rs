@@ -23,6 +23,15 @@ pub enum SnapshotPixelFormat {
     BGRA,
 }
 
+#[derive(Clone, Copy, Debug, Default, Deserialize, Eq, MallocSizeOf, PartialEq, Serialize)]
+pub enum SnapshotColorSpace {
+    #[default]
+    Srgb,
+    DisplayP3,
+    A98Rgb,
+    Rec2020,
+}
+
 #[derive(Clone, Copy, Debug, Deserialize, Eq, MallocSizeOf, PartialEq, Serialize)]
 pub enum Alpha {
     Premultiplied,
@@ -146,6 +155,8 @@ pub struct Snapshot {
     format: SnapshotPixelFormat,
     /// How to treat alpha channel
     alpha_mode: SnapshotAlphaMode,
+    /// Color space of pixel data
+    color_space: SnapshotColorSpace,
 }
 
 impl Snapshot {
@@ -161,6 +172,19 @@ impl Snapshot {
         self.alpha_mode
     }
 
+    pub const fn color_space(&self) -> SnapshotColorSpace {
+        self.color_space
+    }
+
+    pub fn set_color_space(&mut self, color_space: SnapshotColorSpace) {
+        self.color_space = color_space;
+    }
+
+    pub fn with_color_space(mut self, color_space: SnapshotColorSpace) -> Self {
+        self.color_space = color_space;
+        self
+    }
+
     pub fn empty() -> Self {
         Self {
             size: Size2D::zero(),
@@ -169,6 +193,7 @@ impl Snapshot {
             alpha_mode: SnapshotAlphaMode::Transparent {
                 premultiplied: true,
             },
+            color_space: SnapshotColorSpace::Srgb,
         }
     }
 
@@ -181,6 +206,7 @@ impl Snapshot {
             alpha_mode: SnapshotAlphaMode::Transparent {
                 premultiplied: true,
             },
+            color_space: SnapshotColorSpace::Srgb,
         }
     }
 
@@ -195,6 +221,7 @@ impl Snapshot {
             data: SnapshotData::Owned(data),
             format,
             alpha_mode,
+            color_space: SnapshotColorSpace::Srgb,
         }
     }
 
@@ -220,12 +247,14 @@ impl Snapshot {
             data: SnapshotData::SharedVec(data, range_start..range_end),
             format,
             alpha_mode,
+            color_space: SnapshotColorSpace::Srgb,
         }
     }
 
     pub fn get_rect(&self, rect: Rect<u32>) -> Self {
         let data = rgba8_get_rect(self.as_raw_bytes(), self.size(), rect).to_vec();
         Self::from_vec(rect.size, self.format, self.alpha_mode, data)
+            .with_color_space(self.color_space)
     }
 
     /// Convert inner data of snapshot to target format and alpha mode.
@@ -306,6 +335,7 @@ impl Snapshot {
             byte_range,
             format: self.format,
             alpha_mode: self.alpha_mode,
+            color_space: self.color_space,
         }
     }
 
@@ -328,6 +358,7 @@ impl Snapshot {
             byte_range,
             format: self.format,
             alpha_mode: self.alpha_mode,
+            color_space: self.color_space,
         }
     }
 
@@ -444,6 +475,9 @@ pub struct SharedSnapshot {
     format: SnapshotPixelFormat,
     /// The [`SnapshotAlphaMode`] of this [`SharedSnapshot`].
     alpha_mode: SnapshotAlphaMode,
+    /// Color space of pixel data
+    #[serde(default)]
+    color_space: SnapshotColorSpace,
 }
 
 impl SharedSnapshot {
@@ -453,6 +487,7 @@ impl SharedSnapshot {
             data: SnapshotData::SharedMemory(self.data.clone(), self.byte_range.clone()),
             format: self.format,
             alpha_mode: self.alpha_mode,
+            color_space: self.color_space,
         }
     }
 
@@ -467,6 +502,7 @@ impl SharedSnapshot {
             alpha_mode: SnapshotAlphaMode::Transparent {
                 premultiplied: true,
             },
+            color_space: SnapshotColorSpace::Srgb,
         }
     }
 
@@ -480,6 +516,10 @@ impl SharedSnapshot {
 
     pub const fn alpha_mode(&self) -> SnapshotAlphaMode {
         self.alpha_mode
+    }
+
+    pub const fn color_space(&self) -> SnapshotColorSpace {
+        self.color_space
     }
 
     pub fn data(&self) -> &[u8] {

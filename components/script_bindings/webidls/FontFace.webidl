@@ -16,12 +16,13 @@ dictionary FontFaceDescriptors {
   CSSOMString ascentOverride = "normal";
   CSSOMString descentOverride = "normal";
   CSSOMString lineGapOverride = "normal";
+  CSSOMString sizeAdjust = "100%";
 };
 
 enum FontFaceLoadStatus { "unloaded", "loading", "loaded", "error" };
 
 // https://drafts.csswg.org/css-font-loading/#fontface-interface
-[Exposed=(Window /*, Worker */), Pref="dom_fontface_enabled"] // TODO: Add support for FontFace in Workers.
+[Exposed=(Window, Worker), Pref="dom_fontface_enabled"]
 interface FontFace {
   constructor(CSSOMString family, (CSSOMString or BufferSource) source,
                 optional FontFaceDescriptors descriptors = {});
@@ -47,9 +48,33 @@ interface FontFace {
   attribute CSSOMString descentOverride;
   [SetterThrows]
   attribute CSSOMString lineGapOverride;
+  [SetterThrows]
+  attribute CSSOMString sizeAdjust;
 
   readonly attribute FontFaceLoadStatus status;
 
   Promise<FontFace> load();
   readonly attribute Promise<FontFace> loaded;
+
+  readonly attribute FontFaceFeatures features;
+  readonly attribute FontFaceVariations variations;
+  readonly attribute FontFacePalettes palettes;
+};
+
+[Exposed=(Window,Worker)]
+interface FontFaceFeatures {
+};
+
+[Exposed=(Window,Worker)]
+interface FontFaceVariationAxis {
+  readonly attribute DOMString name;
+  readonly attribute DOMString axisTag;
+  readonly attribute double minimumValue;
+  readonly attribute double maximumValue;
+  readonly attribute double defaultValue;
+};
+
+[Exposed=(Window,Worker)]
+interface FontFaceVariations {
+  readonly setlike<FontFaceVariationAxis>;
 };

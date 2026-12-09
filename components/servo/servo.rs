@@ -33,6 +33,10 @@ use layout_api::ScriptThreadFactory;
 use log::{Log, Metadata, Record, debug, warn};
 use media::{GlApi, NativeDisplay, WindowGLContext};
 use net::embedder::NetToEmbedderMsg;
+use net::request_interceptor::{
+    FastWebResourceFilter, HttpTraceObserver, set_fast_web_resource_filter,
+    set_http_trace_observer,
+};
 #[cfg(feature = "multiprocess")]
 use net::image_cache::ImageCacheFactoryImpl;
 use net::protocols::ProtocolRegistry;
@@ -114,7 +118,8 @@ use crate::site_data_manager::{CookieOperationResponse, SiteDataManager};
 use crate::webview::{MINIMUM_WEBVIEW_SIZE, WebView, WebViewInner};
 use crate::webview_delegate::{
     AllowOrDenyRequest, AuthenticationRequest, BluetoothDeviceSelectionRequest, EmbedderControl,
-    FilePicker, NavigationRequest, PermissionRequest, ProtocolHandlerRegistration, WebResourceLoad,
+    FilePicker, NavigationRequest, PermissionRequest, ProtocolHandlerRegistration,
+    WebAuthnCreateRequest, WebAuthnGetRequest, WebAuthnIsUvpaaRequest, WebResourceLoad,
 };
 
 #[cfg(all(
@@ -288,6 +293,8 @@ struct ServoInner {
     /// Geolocation watches that have been handed to a GeolocationDelegate grouped by the pipeline
     /// that asked for them.
     geolocation_watches: RefCell<FxHashMap<PipelineId, Vec<GeolocationWatchId>>>,
+    /// Tracks whether `LostConnectionWithBackend` has already been reported to the delegate.
+    reported_backend_disconnect: Cell<bool>,
 }
 
 impl ServoInner {
@@ -326,26 +333,7 @@ impl ServoInner {
         }
     }
 
-    #[servo_tracing::instrument(level = "debug", skip_all)]
-    fn spin_event_loop(&self) -> bool {
-        if self.shutdown_state.get() == ShutdownState::FinishedShuttingDown {
-            return false;
-        }
-
-        {
-            let paint = self.paint.borrow();
-            let mut messages = Vec::new();
-            while let Ok(message) = paint.receiver().try_recv() {
-                match message {
-                    Ok(message) => messages.push(message),
-                    Err(error) => {
-                        warn!("Router deserialization error: {error}. Ignoring this PaintMessage.")
-                    },
-                }
-            }
-            paint.handle_messages(messages);
-        }
-
+    fn drain_embedder_and_status_messages(&self) {
         let mut selector = EmbedderMessageSelector::new(
             &self.embedder_receiver,
             &self.net_embedder_receiver,
@@ -385,11 +373,36 @@ impl ServoInner {
             }
         }
 
-        if self.constellation_proxy.disconnected() {
+        if self.constellation_proxy.disconnected() &&
+            !self.reported_backend_disconnect.replace(true)
+        {
             self.delegate
                 .borrow()
                 .notify_error(ServoError::LostConnectionWithBackend);
         }
+    }
+
+    #[servo_tracing::instrument(level = "debug", skip_all)]
+    fn spin_event_loop(&self) -> bool {
+        if self.shutdown_state.get() == ShutdownState::FinishedShuttingDown {
+            return false;
+        }
+
+        {
+            let paint = self.paint.borrow();
+            let mut messages = Vec::new();
+            while let Ok(message) = paint.receiver().try_recv() {
+                match message {
+                    Ok(message) => messages.push(message),
+                    Err(error) => {
+                        warn!("Router deserialization error: {error}. Ignoring this PaintMessage.")
+                    },
+                }
+            }
+            paint.handle_messages(messages);
+        }
+
+        self.drain_embedder_and_status_messages();
 
         self.paint.borrow_mut().perform_updates();
         self.resend_accessibility_root_nodes_for_viewport_changes();
@@ -402,6 +415,23 @@ impl ServoInner {
         }
 
         true
+    }
+
+    #[servo_tracing::instrument(level = "debug", skip_all)]
+    fn spin_embedder_messages_without_paint(&self) -> bool {
+        if self.shutdown_state.get() == ShutdownState::FinishedShuttingDown {
+            return false;
+        }
+
+        self.drain_embedder_and_status_messages();
+        self.handle_delegate_errors();
+        self.clean_up_destroyed_webview_handles();
+
+        if self.shutdown_state.get() == ShutdownState::FinishedShuttingDown {
+            return false;
+        }
+
+        !self.paint.borrow().receiver().is_empty()
     }
 
     /// Resend the root accessibility node for any [`WebView`] whose viewport geometry changed
@@ -855,6 +885,28 @@ impl ServoInner {
                     webview.process_accessibility_tree_update(tree_update, epoch);
                 }
             },
+            EmbedderMsg::WebAuthnCreateCredential(webview_id, options, callback) => {
+                if let Some(webview) = self.get_webview_handle(webview_id) {
+                    let request =
+                        WebAuthnCreateRequest::new(options, callback, self.servo_errors.sender());
+                    webview.delegate().request_webauthn_create(webview, request);
+                }
+            },
+            EmbedderMsg::WebAuthnGetAssertion(webview_id, options, callback) => {
+                if let Some(webview) = self.get_webview_handle(webview_id) {
+                    let request =
+                        WebAuthnGetRequest::new(options, callback, self.servo_errors.sender());
+                    webview.delegate().request_webauthn_get(webview, request);
+                }
+            },
+            EmbedderMsg::WebAuthnIsUvpaa(webview_id, callback) => {
+                if let Some(webview) = self.get_webview_handle(webview_id) {
+                    let request = WebAuthnIsUvpaaRequest::new(callback, self.servo_errors.sender());
+                    webview
+                        .delegate()
+                        .request_webauthn_is_uvpaa(webview, request);
+                }
+            },
         }
     }
 
@@ -864,12 +916,14 @@ impl ServoInner {
             ConstellationToEmbedderMsg::AllowNavigationRequest(
                 webview_id,
                 pipeline_id,
+                approval_id,
                 servo_url,
             ) => {
                 if let Some(webview) = self.get_webview_handle(webview_id) {
                     let request = NavigationRequest {
                         url: servo_url.into_url(),
                         pipeline_id,
+                        approval_id,
                         constellation_proxy: self.constellation_proxy.clone(),
                         response_sent: false,
                     };
@@ -962,7 +1016,14 @@ impl Drop for ServoInner {
         self.constellation_proxy
             .send(EmbedderToConstellationMessage::Exit);
         self.shutdown_state.set(ShutdownState::ShuttingDown);
+        let deadline = std::time::Instant::now() + Duration::from_secs(3);
         while self.spin_event_loop() {
+            if self.constellation_proxy.disconnected() || std::time::Instant::now() >= deadline {
+                self.site_data_manager
+                    .flush_public_resources_on_abnormal_exit();
+                self.finish_shutting_down();
+                break;
+            }
             std::thread::sleep(Duration::from_micros(500));
         }
     }
@@ -1142,6 +1203,7 @@ impl Servo {
             pending_handled_input_events: Default::default(),
             event_loop_waker,
             geolocation_watches: Default::default(),
+            reported_backend_disconnect: Cell::new(false),
         }))
     }
 
@@ -1166,6 +1228,23 @@ impl Servo {
     ///   - Maybe update the rendered `Paint` output, but *without* swapping buffers.
     pub fn spin_event_loop(&self) {
         self.0.spin_event_loop();
+    }
+
+    /// Registers or clears the global zero-IPC fast-path filter invoked directly by `net::RequestInterceptor`.
+    pub fn set_fast_web_resource_filter(&self, filter: Option<FastWebResourceFilter>) {
+        set_fast_web_resource_filter(filter);
+    }
+
+    /// Registers or clears the global HTTP trace observer invoked by `net::http_loader`.
+    pub fn set_http_trace_observer(&self, observer: Option<HttpTraceObserver>) {
+        set_http_trace_observer(observer);
+    }
+
+    /// Drains embedder, net, and constellation messages without running `Paint` updates or GL compositing.
+    ///
+    /// Returns `true` if `Paint` has queued messages needing a full [`Self::spin_event_loop`] pass.
+    pub fn spin_embedder_messages_without_paint(&self) -> bool {
+        self.0.spin_embedder_messages_without_paint()
     }
 
     pub fn setup_logging(&self) {
@@ -1468,6 +1547,22 @@ pub fn run_content_process(token: String) {
                     .script_to_constellation_sender
                     .clone(),
             );
+            let prev_hook = std::panic::take_hook();
+            std::panic::set_hook(Box::new(move |info| {
+                let location = info
+                    .location()
+                    .map(|l| format!("{}:{}:{}", l.file(), l.line(), l.column()))
+                    .unwrap_or_else(|| "<unknown>".to_owned());
+                let payload = if let Some(s) = info.payload().downcast_ref::<&str>() {
+                    (*s).to_owned()
+                } else if let Some(s) = info.payload().downcast_ref::<String>() {
+                    s.clone()
+                } else {
+                    "Box<dyn Any>".to_owned()
+                };
+                log::error!("{location}: {payload}");
+                prev_hook(info);
+            }));
 
             register_system_memory_reporter_for_event_loop(&new_event_loop_info);
 

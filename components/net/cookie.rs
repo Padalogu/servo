@@ -12,7 +12,7 @@ use std::time::SystemTime;
 use cookie::Cookie;
 use log::{Level, debug, log_enabled};
 use malloc_size_of_derive::MallocSizeOf;
-use net_traits::pub_domains::is_pub_domain;
+use net_traits::pub_domains::{Site, is_pub_domain};
 use net_traits::{CookieSource, ends_with_ignore_ascii_case};
 use nom::branch::alt;
 use nom::bytes::complete::{tag, tag_no_case, take, take_while_m_n};
@@ -24,9 +24,45 @@ use serde::{Deserialize, Serialize};
 use servo_url::ServoUrl;
 use time::{Date, Duration, Month, OffsetDateTime, Time};
 
+/// RFC 6265bis §5.6 maximum combined length of cookie name + value in octets.
+pub const MAX_COOKIE_NAME_VALUE_BYTES: usize = 4096;
+/// RFC 6265bis §5.6 maximum length of Domain / Path cookie attribute values in octets.
+pub const MAX_COOKIE_ATTRIBUTE_BYTES: usize = 1024;
+
 /// A stored cookie that wraps the definition in cookie-rs. This is used to implement
 /// various behaviours defined in the spec that rely on an associated request URL,
 /// which cookie-rs and hyper's header parsing do not support.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub enum SameSiteContext {
+    /// Initiator and every redirect hop are same-site with the target URL,
+    /// or the request is a user-initiated / top-level reload navigation.
+    #[default]
+    Strict,
+    /// Cross-site top-level document navigation using a safe HTTP method.
+    Lax,
+    /// Cross-site subresource, nested frame, or unsafe navigation request.
+    CrossSite,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct CookieRequestContext {
+    pub same_site: SameSiteContext,
+    pub allow_set_same_site: bool,
+    pub partition_key: Option<Site>,
+    pub enforce_partition: bool,
+}
+
+impl Default for CookieRequestContext {
+    fn default() -> Self {
+        Self {
+            same_site: SameSiteContext::Strict,
+            allow_set_same_site: true,
+            partition_key: None,
+            enforce_partition: false,
+        }
+    }
+}
+
 #[derive(Clone, Debug, Deserialize, Serialize, MallocSizeOf)]
 pub struct ServoCookie {
     #[serde(
@@ -39,6 +75,8 @@ pub struct ServoCookie {
     pub creation_time: SystemTime,
     pub last_access: SystemTime,
     pub expiry_time: Option<SystemTime>,
+    #[serde(default)]
+    pub partition_key: Option<Site>,
 }
 
 impl ServoCookie {
@@ -46,6 +84,20 @@ impl ServoCookie {
         cookie_str: &str,
         request: &ServoUrl,
         source: CookieSource,
+    ) -> Option<ServoCookie> {
+        Self::from_cookie_string_with_context(
+            cookie_str,
+            request,
+            source,
+            &CookieRequestContext::default(),
+        )
+    }
+
+    pub fn from_cookie_string_with_context(
+        cookie_str: &str,
+        request: &ServoUrl,
+        source: CookieSource,
+        context: &CookieRequestContext,
     ) -> Option<ServoCookie> {
         let mut cookie = Cookie::parse(cookie_str.to_owned()).ok()?;
 
@@ -68,15 +120,30 @@ impl ServoCookie {
             }
         }
 
-        ServoCookie::new_wrapped(cookie, request, source)
+        ServoCookie::new_wrapped_with_context(cookie, request, source, context)
     }
 
     /// Steps 6-22 from <https://www.ietf.org/archive/id/draft-ietf-httpbis-rfc6265bis-15.html#name-storage-model>
     pub fn new_wrapped(
-        mut cookie: Cookie<'static>,
+        cookie: Cookie<'static>,
         request: &ServoUrl,
         source: CookieSource,
     ) -> Option<ServoCookie> {
+        Self::new_wrapped_with_context(cookie, request, source, &CookieRequestContext::default())
+    }
+
+    /// Steps 6-22 from <https://www.ietf.org/archive/id/draft-ietf-httpbis-rfc6265bis-15.html#name-storage-model>
+    pub fn new_wrapped_with_context(
+        mut cookie: Cookie<'static>,
+        request: &ServoUrl,
+        source: CookieSource,
+        context: &CookieRequestContext,
+    ) -> Option<ServoCookie> {
+        // RFC 6265bis §5.6 Step 5: Ignore cookies whose name + value exceed 4096 octets.
+        if cookie.name().len() + cookie.value().len() > MAX_COOKIE_NAME_VALUE_BYTES {
+            return None;
+        }
+
         let persistent;
         let expiry_time;
 
@@ -128,8 +195,12 @@ impl ServoCookie {
         let mut domain = if let Some(domain) = cookie.domain() {
             // 1. Let the domain-attribute be the attribute-value of the last attribute in the
             // cookie-attribute-list [..]
-            // NOTE: This is done by the cookie crate
-            domain.to_owned()
+            // RFC 6265bis §5.6: ignore Domain attributes longer than 1024 octets.
+            if domain.len() > MAX_COOKIE_ATTRIBUTE_BYTES {
+                String::new()
+            } else {
+                domain.to_owned()
+            }
         }
         // Otherwise:
         else {
@@ -184,16 +255,10 @@ impl ServoCookie {
         // set the cookie's path to attribute-value of the last attribute in the cookie-attribute-list
         // with both an attribute-name of "Path" and an attribute-value whose length is no more than 1024 octets.
         // Otherwise, set the cookie's path to the default-path of the request-uri.
-        let mut has_path_specified = true;
-        let mut path = cookie
-            .path()
-            .unwrap_or_else(|| {
-                has_path_specified = false;
-                ""
-            })
-            .to_owned();
+        let explicit_root_path = cookie.path() == Some("/");
+        let mut path = cookie.path().unwrap_or("").to_owned();
         // TODO: Why do we do this?
-        if !path.starts_with('/') {
+        if !path.starts_with('/') || path.len() > MAX_COOKIE_ATTRIBUTE_BYTES {
             path = ServoCookie::default_path(request.path()).to_string();
         }
         cookie.set_path(path);
@@ -230,7 +295,11 @@ impl ServoCookie {
 
         // TODO: Step 16, Ignore cookies from insecure request uris based on existing cookies
 
-        // TODO: Steps 17-19, same-site-flag
+        // Steps 17-19, same-site-flag (RFC 6265bis): non-SameSite=None cookies
+        // (including default-Lax cookies) cannot be set in cross-site subresource/iframe contexts.
+        if !context.allow_set_same_site && cookie.same_site() != Some(cookie::SameSite::None) {
+            return None;
+        }
 
         // Step 20. If the cookie-name begins with a case-insensitive match for the string "__Secure-",
         // abort these steps and ignore the cookie entirely unless the cookie's secure-only-flag is true.
@@ -260,9 +329,18 @@ impl ServoCookie {
 
             // 3. The cookie-attribute-list contains an attribute with an attribute-name of "Path",
             // and the cookie's path is /.
-            if !has_path_specified || !cookie.path().is_some_and(|path| path == "/") {
+            if !explicit_root_path {
                 return None;
             }
+        }
+
+        // RFC 6265bis / layered cookies: "__Http-" and "__Host-Http-" require both Secure and
+        // HttpOnly (with "__Host-Http-" additionally satisfying the "__Host-" requirements above).
+        if (has_case_insensitive_prefix(cookie.name(), "__Http-") ||
+            has_case_insensitive_prefix(cookie.name(), "__Host-Http-")) &&
+            (!secure_only || !http_only)
+        {
+            return None;
         }
 
         // Step 22. If the cookie-name is empty and either of the following conditions are true,
@@ -277,7 +355,18 @@ impl ServoCookie {
             if has_case_insensitive_prefix(cookie.value(), "__Host-") {
                 return None;
             }
+
+            // 3. the cookie-value begins with a case-insensitive match for the string "__Http-"
+            if has_case_insensitive_prefix(cookie.value(), "__Http-") {
+                return None;
+            }
         }
+
+        let partition_key = if cookie.partitioned().unwrap_or(false) {
+            context.partition_key.clone()
+        } else {
+            None
+        };
 
         Some(ServoCookie {
             cookie,
@@ -286,6 +375,7 @@ impl ServoCookie {
             creation_time: SystemTime::now(),
             last_access: SystemTime::now(),
             expiry_time,
+            partition_key,
         })
     }
 
@@ -345,6 +435,15 @@ impl ServoCookie {
 
     /// <http://tools.ietf.org/html/rfc6265#section-5.4> step 1
     pub fn appropriate_for_url(&self, url: &ServoUrl, source: CookieSource) -> bool {
+        self.appropriate_for_url_with_context(url, source, &CookieRequestContext::default())
+    }
+
+    pub fn appropriate_for_url_with_context(
+        &self,
+        url: &ServoUrl,
+        source: CookieSource,
+        context: &CookieRequestContext,
+    ) -> bool {
         if log_enabled!(Level::Debug) {
             debug!(
                 " === SENT COOKIE : {} {} {:?} {:?}",
@@ -386,8 +485,23 @@ impl ServoCookie {
         if self.cookie.http_only().unwrap_or(false) && source == CookieSource::NonHTTP {
             return false;
         }
-        // TODO: Apply same site checks
-        // TOOD: Apply Partitioning checks
+        // RFC 6265bis SameSite enforcement (unspecified / invalid SameSite defaults to Lax).
+        match self.cookie.same_site().unwrap_or(cookie::SameSite::Lax) {
+            cookie::SameSite::Strict if context.same_site != SameSiteContext::Strict => {
+                return false;
+            },
+            cookie::SameSite::Lax if context.same_site == SameSiteContext::CrossSite => {
+                return false;
+            },
+            cookie::SameSite::Strict | cookie::SameSite::Lax | cookie::SameSite::None => {},
+        }
+        // CHIPS Partitioned enforcement.
+        if context.enforce_partition &&
+            self.cookie.partitioned().unwrap_or(false) &&
+            self.partition_key != context.partition_key
+        {
+            return false;
+        }
 
         true
     }

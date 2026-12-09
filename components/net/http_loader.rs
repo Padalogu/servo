@@ -6,12 +6,12 @@ use std::collections::HashSet;
 use std::iter::FromIterator;
 use std::sync::Arc as StdArc;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::time::{Duration, SystemTime};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use async_recursion::async_recursion;
 use content_security_policy::percent_encoding::{AsciiSet, CONTROLS, utf8_percent_encode};
 use embedder_traits::{AuthenticationResponse, GenericEmbedderProxy};
-use futures::{TryFutureExt, TryStreamExt, future};
+use futures::TryStreamExt;
 use headers::authorization::Basic;
 use headers::{
     AccessControlAllowCredentials, AccessControlAllowHeaders, AccessControlAllowMethods,
@@ -40,7 +40,7 @@ use net_traits::blob_url_store::UrlWithBlobClaim;
 use net_traits::fetch::headers::get_value_from_header_list;
 use net_traits::http_status::HttpStatus;
 use net_traits::policy_container::{EmbedderPolicyValue, RequestPolicyContainer};
-use net_traits::pub_domains::{is_same_site, reg_suffix};
+use net_traits::pub_domains::{Site, is_same_site, reg_suffix};
 use net_traits::request::{
     BodyChunkRequest, BodyChunkResponse, CacheMode, CredentialsMode, Destination, Initiator,
     Origin, RedirectMode, Referrer, Request, RequestBuilder, RequestClient, RequestMode,
@@ -53,7 +53,7 @@ use net_traits::{
     CookieSource, DOCUMENT_ACCEPT_HEADER_VALUE, DiscardFetch, NetworkError, RedirectEndValue,
     RedirectStartValue, ReferrerPolicy, ResourceAttribute, ResourceFetchTiming,
     ResourceFetchTimingContainer, ResourceTimeValue, ResourceTimingType, ServoCipherSuite,
-    ServoNamedGroup, ServoProtocolVersion, TlsSecurityInfo, TlsSecurityState,
+    ServoNamedGroup, ServoProtocolVersion, SharedCookieVersion, TlsSecurityInfo, TlsSecurityState,
 };
 use parking_lot::{Mutex, RwLock};
 use profile_traits::mem::{Report, ReportKind};
@@ -79,7 +79,7 @@ use crate::async_runtime::spawn_task;
 use crate::connector::{
     CertificateErrorOverrideManager, ServoClient, TlsHandshakeInfo, create_tls_config,
 };
-use crate::cookie::ServoCookie;
+use crate::cookie::{CookieRequestContext, SameSiteContext, ServoCookie};
 use crate::cookie_storage::CookieStorage;
 use crate::decoder::Decoder;
 #[cfg(feature = "devtools")]
@@ -90,7 +90,7 @@ use crate::devtools::{
     send_early_httprequest_to_devtools, send_response_to_devtools, send_security_info_to_devtools,
 };
 use crate::embedder::NetToEmbedderMsg;
-use crate::fetch::cors_cache::CorsCache;
+use crate::fetch::cors_cache::{CorsCache, network_partition_key_for_request};
 use crate::fetch::fetch_params::FetchParams;
 use crate::fetch::headers::{SecFetchDest, SecFetchMode, SecFetchSite, SecFetchUser};
 use crate::fetch::methods::{Data, DoneChannel, FetchContext, Target, fetch, main_fetch};
@@ -98,6 +98,9 @@ use crate::hsts::HstsList;
 use crate::http_cache::{
     CacheKey, CachedResourcesOrGuard, HttpCache, ValidationStatus, construct_response,
     invalidate_cached_resources, refresh,
+};
+use crate::request_interceptor::{
+    HttpTraceEvent, emit_http_trace_event, is_http_trace_enabled, sanitize_headers_for_trace,
 };
 use crate::resource_thread::{AuthCache, AuthCacheEntry};
 use crate::websocket_loader::start_websocket;
@@ -142,6 +145,7 @@ impl Default for HostRequestGate {
 pub struct HttpState {
     pub hsts_list: RwLock<HstsList>,
     pub cookie_jar: RwLock<CookieStorage>,
+    pub cookie_version: SharedCookieVersion,
     pub http_cache: HttpCache,
     pub auth_cache: RwLock<AuthCache>,
     pub cors_cache: RwLock<CorsCache>,
@@ -150,9 +154,43 @@ pub struct HttpState {
     pub override_manager: CertificateErrorOverrideManager,
     pub embedder_proxy: GenericEmbedderProxy<NetToEmbedderMsg>,
     pub host_gates: Mutex<FxHashMap<String, StdArc<HostRequestGate>>>,
+    pub config_dir: Option<std::path::PathBuf>,
+    pub cookie_persist_scheduled: AtomicBool,
 }
 
 impl HttpState {
+    pub fn persist_cookie_jar_now(&self) {
+        let Some(ref config_dir) = self.config_dir else {
+            return;
+        };
+        let snapshot = self.cookie_jar.read().clone();
+        servo_base::write_json_to_file(&snapshot, config_dir, "cookie_jar.json");
+    }
+
+    pub fn schedule_cookie_jar_persist(self: &StdArc<Self>) {
+        if self.config_dir.is_none() {
+            return;
+        }
+        if self
+            .cookie_persist_scheduled
+            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+            .is_err()
+        {
+            return;
+        }
+        let state = StdArc::clone(self);
+        spawn_task(async move {
+            tokio::time::sleep(Duration::from_millis(500)).await;
+            state
+                .cookie_persist_scheduled
+                .store(false, Ordering::Release);
+            let _ = tokio::task::spawn_blocking(move || {
+                state.persist_cookie_jar_now();
+            })
+            .await;
+        });
+    }
+
     pub(crate) fn host_gate(&self, url: &ServoUrl) -> StdArc<HostRequestGate> {
         let key = format!(
             "{}://{}:{}",
@@ -216,6 +254,64 @@ impl HttpState {
             ));
         receiver.await.ok()?
     }
+}
+
+pub fn redact_servo_url_for_log(url: &ServoUrl) -> String {
+    let mut parsed = url.as_url().clone();
+    let _ = parsed.set_username("");
+    let _ = parsed.set_password(None);
+    parsed.set_query(None);
+    parsed.set_fragment(None);
+    parsed.to_string()
+}
+
+fn redact_trace_url(url: &ServoUrl) -> String {
+    let mut parsed = url.as_url().clone();
+    let _ = parsed.set_username("");
+    let _ = parsed.set_password(None);
+    parsed.set_fragment(None);
+    let sanitized_query = url.as_url().query().map(|_| {
+        url.as_url()
+            .query_pairs()
+            .map(|(k, v)| {
+                let lower = k.to_ascii_lowercase();
+                let is_sensitive = matches!(
+                    lower.as_str(),
+                    "token"
+                        | "access_token"
+                        | "refresh_token"
+                        | "id_token"
+                        | "auth"
+                        | "sig"
+                        | "signature"
+                        | "secret"
+                        | "password"
+                        | "passwd"
+                        | "code"
+                        | "session"
+                        | "sid"
+                        | "jwt"
+                        | "api_key"
+                        | "apikey"
+                ) || lower.contains("token")
+                    || lower.contains("secret")
+                    || lower.contains("password");
+                if is_sensitive {
+                    (k.into_owned(), format!("<redacted:{}>", v.len()))
+                } else {
+                    (k.into_owned(), v.into_owned())
+                }
+            })
+            .collect::<Vec<_>>()
+    });
+    if let Some(pairs) = sanitized_query {
+        let mut ser = parsed.query_pairs_mut();
+        ser.clear();
+        for (k, v) in pairs {
+            ser.append_pair(&k, &v);
+        }
+    }
+    parsed.to_string()
 }
 
 /// Step 11 of <https://fetch.spec.whatwg.org/#concept-fetch>.
@@ -390,43 +486,153 @@ pub fn determine_requests_referrer(
     }
 }
 
+fn request_initiator_origin(request: &Request) -> Option<&ImmutableOrigin> {
+    match request.origin {
+        Origin::Origin(ref origin) => Some(origin),
+        Origin::Client => request.client.as_ref().and_then(|client| match client.origin {
+            Origin::Origin(ref origin) => Some(origin),
+            Origin::Client => None,
+        }),
+    }
+}
+
+fn cookie_request_context(request: &Request) -> CookieRequestContext {
+    let current_url = request.current_url();
+    let current_origin = current_url.origin();
+    let current_site = Site::from_origin(&current_origin);
+    let top_level_nav = request.destination == Destination::Document;
+
+    let all_hops_same_site = request
+        .url_list
+        .iter()
+        .all(|u| is_same_site(&u.url().origin(), &current_origin));
+
+    let initiator_same_site = match request_initiator_origin(request) {
+        Some(initiator) => is_same_site(initiator, &current_origin),
+        None => true,
+    };
+
+    let nested_same_site = match request.client.as_ref() {
+        Some(client) if client.is_nested_browsing_context && !top_level_nav => {
+            client
+                .network_partition_key
+                .as_ref()
+                .is_none_or(|top_site| {
+                    *top_site == current_site &&
+                        request
+                            .url_list
+                            .iter()
+                            .all(|u| Site::from_origin(&u.url().origin()) == *top_site)
+                })
+        },
+        _ => true,
+    };
+
+    let is_safe_method = matches!(
+        request.method,
+        Method::GET | Method::HEAD | Method::OPTIONS | Method::TRACE
+    );
+
+    let same_site = if (request.is_navigation_request() &&
+        request.user_initiated_navigation &&
+        all_hops_same_site) ||
+        (top_level_nav && request.reload_navigation && all_hops_same_site) ||
+        (initiator_same_site && all_hops_same_site && nested_same_site)
+    {
+        SameSiteContext::Strict
+    } else if top_level_nav && is_safe_method {
+        SameSiteContext::Lax
+    } else {
+        SameSiteContext::CrossSite
+    };
+
+    let allow_set_same_site = same_site != SameSiteContext::CrossSite || top_level_nav;
+
+    let partition_key = if top_level_nav {
+        Some(current_site)
+    } else {
+        network_partition_key_for_request(request).or_else(|| {
+            Some(
+                request_initiator_origin(request)
+                    .map(Site::from_origin)
+                    .unwrap_or(current_site),
+            )
+        })
+    };
+
+    CookieRequestContext {
+        same_site,
+        allow_set_same_site,
+        partition_key,
+        enforce_partition: true,
+    }
+}
+
 fn set_request_cookies(
     url: &ServoUrl,
     headers: &mut HeaderMap,
     cookie_jar: &RwLock<CookieStorage>,
+    cookie_context: &CookieRequestContext,
 ) {
     let mut cookie_jar = cookie_jar.write();
     cookie_jar.remove_expired_cookies_for_url(url);
-    if let Some(cookie_list) = cookie_jar.cookies_for_url(url, CookieSource::HTTP) &&
+    if let Some(cookie_list) =
+        cookie_jar.cookies_for_url_with_context(url, CookieSource::HTTP, cookie_context) &&
         let Ok(cookie_list_header_value) = HeaderValue::from_bytes(cookie_list.as_bytes())
     {
         headers.insert(header::COOKIE, cookie_list_header_value);
     }
 }
 
-fn set_cookie_for_url(cookie_jar: &RwLock<CookieStorage>, request: &ServoUrl, cookie_val: &str) {
+fn set_cookie_for_url(
+    cookie_jar: &RwLock<CookieStorage>,
+    request: &ServoUrl,
+    cookie_val: &str,
+    cookie_context: &CookieRequestContext,
+) -> bool {
     let mut cookie_jar = cookie_jar.write();
     let source = CookieSource::HTTP;
 
-    if let Some(cookie) = ServoCookie::from_cookie_string(cookie_val, request, source) {
+    if let Some(cookie) =
+        ServoCookie::from_cookie_string_with_context(cookie_val, request, source, cookie_context)
+    {
         cookie_jar.push(cookie, request, source);
+        return true;
     }
+    false
 }
 
 fn set_cookies_from_headers(
     url: &ServoUrl,
     headers: &HeaderMap,
     cookie_jar: &RwLock<CookieStorage>,
-) {
+    cookie_context: &CookieRequestContext,
+) -> bool {
+    let mut inserted = false;
     for cookie in headers.get_all(header::SET_COOKIE) {
         let cookie_bytes = cookie.as_bytes();
         if !ServoCookie::is_valid_name_or_value(cookie_bytes) {
             continue;
         }
         if let Ok(cookie_str) = std::str::from_utf8(cookie_bytes) {
-            set_cookie_for_url(cookie_jar, url, cookie_str);
+            inserted |= set_cookie_for_url(cookie_jar, url, cookie_str, cookie_context);
         }
     }
+    inserted
+}
+
+fn response_clears_cookies(url: &ServoUrl, headers: &HeaderMap) -> bool {
+    if !url.is_secure_scheme() {
+        return false;
+    }
+    headers.get_all("clear-site-data").iter().any(|val| {
+        val.to_str().is_ok_and(|s| {
+            s.split(',').any(|part| {
+                let trimmed = part.trim();
+                trimmed.eq_ignore_ascii_case("\"cookies\"") || trimmed.eq_ignore_ascii_case("\"*\"")
+            })
+        })
+    })
 }
 
 fn build_tls_security_info(handshake: &TlsHandshakeInfo, hsts_enabled: bool) -> TlsSecurityInfo {
@@ -561,6 +767,198 @@ fn log_fetch_terminated_send_failure(terminated_with_error: bool, context: &str)
 
 const FRAGMENT: &AsciiSet = &CONTROLS.add(b'|').add(b'{').add(b'}');
 
+fn is_retryable_stale_connection_error(
+    error: &hyper_util::client::legacy::Error,
+    method: &Method,
+) -> bool {
+    if error.is_connect() {
+        return false;
+    }
+
+    let mut source: Option<&(dyn std::error::Error + 'static)> = std::error::Error::source(error);
+    let mut is_hyper_closed_or_canceled = false;
+    let mut is_incomplete_message = false;
+    let mut is_io_eof_or_reset = false;
+    let mut is_h2_refused_stream = false;
+    let mut is_h2_goaway = false;
+
+    while let Some(err) = source {
+        if let Some(hyper_err) = err.downcast_ref::<hyper::Error>() {
+            if hyper_err.is_closed() || hyper_err.is_canceled() {
+                is_hyper_closed_or_canceled = true;
+            }
+            if hyper_err.is_incomplete_message() {
+                is_incomplete_message = true;
+            }
+            let debug_str = format!("{hyper_err:?}");
+            if debug_str.contains("REFUSED_STREAM") {
+                is_h2_refused_stream = true;
+            }
+            if debug_str.contains("GoAway(") {
+                is_h2_goaway = true;
+            }
+        }
+        if let Some(io_err) = err.downcast_ref::<std::io::Error>() &&
+            matches!(
+                io_err.kind(),
+                std::io::ErrorKind::UnexpectedEof |
+                    std::io::ErrorKind::ConnectionReset |
+                    std::io::ErrorKind::BrokenPipe
+            )
+        {
+            is_io_eof_or_reset = true;
+        }
+        source = err.source();
+    }
+
+    // For closed/canceled connections or HTTP/2 REFUSED_STREAM, the server did not process the
+    // request, so retrying once on a fresh connection is safe for any method (including POST).
+    if is_hyper_closed_or_canceled || is_h2_refused_stream {
+        return true;
+    }
+
+    // For safe/idempotent methods, also retry stale keep-alive / HTTP/2 drops once.
+    method.is_safe() && (is_incomplete_message || is_io_eof_or_reset || is_h2_goaway)
+}
+
+fn build_hyper_request(
+    method: &Method,
+    encoded_url: &str,
+    headers: &HeaderMap,
+    body: Option<Bytes>,
+) -> Result<HyperRequest<BoxedBody>, NetworkError> {
+    let boxed_body = match body {
+        Some(bytes) => Full::new(bytes).map_err(|_| unreachable!()).boxed(),
+        None => http_body_util::Empty::new()
+            .map_err(|_| unreachable!())
+            .boxed(),
+    };
+    let mut request = HyperRequest::builder()
+        .method(method)
+        .uri(encoded_url)
+        .body(boxed_body)
+        .map_err(|error| NetworkError::HttpError(error.to_string()))?;
+    *request.headers_mut() = headers.clone();
+    Ok(request)
+}
+
+type BoxedBody = BoxBody<Bytes, hyper::Error>;
+
+#[derive(Clone)]
+struct TraceRequestSnapshot {
+    webview_id: Option<servo_base::id::WebViewId>,
+    method: String,
+    url: String,
+    req_body_bytes: Option<usize>,
+    req_chunked: bool,
+    req_content_encoding: Option<String>,
+    req_cookie_bytes: usize,
+    req_headers: Vec<(String, String)>,
+}
+
+fn emit_http_trace_error(snapshot: TraceRequestSnapshot, duration_ms: u64, err_str: String) {
+    warn!(
+        "HTTP trace {} {} -> ERR ({}) req_body={:?} chunked={} encoding={:?} cookie_bytes={}",
+        snapshot.method,
+        snapshot.url,
+        err_str,
+        snapshot.req_body_bytes,
+        snapshot.req_chunked,
+        snapshot.req_content_encoding,
+        snapshot.req_cookie_bytes,
+    );
+    let timestamp_ms = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0);
+    emit_http_trace_event(HttpTraceEvent {
+        timestamp_ms,
+        webview_id: snapshot.webview_id,
+        method: snapshot.method,
+        url: snapshot.url,
+        status: None,
+        http_version: None,
+        duration_ms,
+        req_body_bytes: snapshot.req_body_bytes,
+        req_chunked: snapshot.req_chunked,
+        req_content_encoding: snapshot.req_content_encoding,
+        req_cookie_bytes: snapshot.req_cookie_bytes,
+        req_headers: snapshot.req_headers,
+        resp_headers: Vec::new(),
+        error: Some(err_str),
+    });
+}
+
+/// Summarizes a `hyper_util` client error cause chain and whether any cause represents a timeout.
+fn summarize_hyper_error_chain(error: &(dyn std::error::Error + 'static)) -> (String, bool) {
+    let mut parts: Vec<String> = Vec::new();
+    let mut is_timed_out = false;
+    let mut current: Option<&(dyn std::error::Error + 'static)> = Some(error);
+    for _ in 0..16 {
+        let Some(err) = current else {
+            break;
+        };
+        if err
+            .downcast_ref::<std::io::Error>()
+            .is_some_and(|io_err| io_err.kind() == std::io::ErrorKind::TimedOut)
+        {
+            is_timed_out = true;
+        }
+        let msg = err.to_string();
+        let trimmed = msg.trim();
+        if !trimmed.is_empty() {
+            let lower = trimmed.to_ascii_lowercase();
+            if lower.contains("timed out") ||
+                lower.contains("timeout") ||
+                lower.contains("deadline has elapsed") ||
+                lower.contains("kind: timedout")
+            {
+                is_timed_out = true;
+            }
+            if !parts
+                .iter()
+                .any(|existing| existing == trimmed || existing.contains(trimmed))
+            {
+                parts.push(trimmed.to_owned());
+            }
+        }
+        current = err.source();
+    }
+    (parts.join(": "), is_timed_out)
+}
+
+/// Maps a `hyper_util` client error into a `NetworkError` and HTTP trace error string,
+/// preserving `SslValidation` while surfacing connect/timeout details for `neterror.html`.
+pub fn classify_hyper_client_error(
+    error: &hyper_util::client::legacy::Error,
+    base_network_error: NetworkError,
+    request_timeout: Duration,
+) -> (NetworkError, String) {
+    if matches!(base_network_error, NetworkError::SslValidation(..)) {
+        return (base_network_error, format!("{error:?}"));
+    }
+    let (chain, is_timed_out) = summarize_hyper_error_chain(error);
+    if is_timed_out {
+        let reason = if chain.is_empty() {
+            format!("HTTP request timed out after {}s", request_timeout.as_secs())
+        } else {
+            format!(
+                "HTTP request timed out after {}s ({chain})",
+                request_timeout.as_secs()
+            )
+        };
+        let trace = format!("{reason}: {error:?}");
+        return (NetworkError::HttpError(reason), trace);
+    }
+    let trace = format!("{error:?}");
+    let reason = if chain.is_empty() {
+        error.to_string()
+    } else {
+        chain
+    };
+    (NetworkError::HttpError(reason), trace)
+}
+
 #[servo_tracing::instrument(skip_all, fields(url=url.as_str()))]
 /// This sets up the callback infrastructure to send body frames to `body_sender` and fires the client request.
 async fn obtain_response(
@@ -583,7 +981,7 @@ async fn obtain_response(
         )
     };
 
-    let method = &fetch_params.request.method;
+    let method = fetch_params.request.method.clone();
     let source_is_null = fetch_params
         .request
         .body
@@ -597,7 +995,12 @@ async fn obtain_response(
     // https://url.spec.whatwg.org/#percent-encoded-bytes
     let encoded_url = utf8_percent_encode(url.as_str(), FRAGMENT).to_string();
 
-    let request = if let Some(chunk_requester) = body_sender {
+    let (initial_request, retry_body, trace_req_body_bytes, trace_req_chunked): (
+        HyperRequest<BoxedBody>,
+        Option<Option<Bytes>>,
+        Option<usize>,
+        bool,
+    ) = if let Some(chunk_requester) = body_sender {
         let (sink, stream) = if source_is_null {
             // Step 4.2 of https://fetch.spec.whatwg.org/#concept-http-network-fetch
             // TODO: this should not be set for HTTP/2(currently not supported?).
@@ -627,10 +1030,17 @@ async fn obtain_response(
         #[cfg(not(feature = "devtools"))]
         obtain_response_setup_router_callback(None, chunk_requester, sink, fetch_terminated)?;
 
-        let body = match stream {
+        match stream {
             BodyStream::Chunked(receiver) => {
                 let stream = ReceiverStream::new(receiver);
-                BoxBody::new(http_body_util::StreamBody::new(stream))
+                let boxed = BoxBody::new(http_body_util::StreamBody::new(stream));
+                let mut req = HyperRequest::builder()
+                    .method(&method)
+                    .uri(&encoded_url)
+                    .body(boxed)
+                    .map_err(|error| NetworkError::HttpError(error.to_string()))?;
+                *req.headers_mut() = headers.clone();
+                (req, None, None, true)
             },
             BodyStream::Buffered(mut receiver) => {
                 // Accumulate bytes received over IPC into a vector.
@@ -644,22 +1054,15 @@ async fn obtain_response(
                         None => warn!("Failed to read all chunks from request body."),
                     }
                 }
-                Full::new(body.into()).map_err(|_| unreachable!()).boxed()
+                let bytes = Bytes::from(body);
+                let body_len = bytes.len();
+                let req = build_hyper_request(&method, &encoded_url, headers, Some(bytes.clone()))?;
+                (req, Some(Some(bytes)), Some(body_len), false)
             },
-        };
-        HyperRequest::builder()
-            .method(method)
-            .uri(encoded_url)
-            .body(body)
+        }
     } else {
-        HyperRequest::builder()
-            .method(method)
-            .uri(encoded_url)
-            .body(
-                http_body_util::Empty::new()
-                    .map_err(|_| unreachable!())
-                    .boxed(),
-            )
+        let req = build_hyper_request(&method, &encoded_url, headers, None)?;
+        (req, Some(None), None, false)
     };
 
     // TODO(#21261) connect_start: set if a persistent connection is *not* used and the last non-redirected
@@ -679,21 +1082,15 @@ async fn obtain_response(
             .set_attribute(ResourceAttribute::SecureConnectionStart);
     }
 
-    let mut request = match request {
-        Ok(request) => request,
-        Err(error) => return Err(NetworkError::HttpError(error.to_string())),
-    };
-    *request.headers_mut() = headers.clone();
-
     let connect_end = CrossProcessInstant::now();
     fetch_params
         .timing_info
         .set_attribute(ResourceAttribute::ConnectEnd(connect_end));
 
-    let host = request.uri().host().unwrap_or("").to_owned();
+    let host = initial_request.uri().host().unwrap_or("").to_owned();
     let override_manager = context.state.override_manager.clone();
     #[cfg(feature = "devtools")]
-    let (request_id, pipeline_id, closure_url, method, send_start, headers) = (
+    let (request_id, pipeline_id, closure_url, devtools_method, send_start, devtools_headers) = (
         request_id.map(|value| value.to_owned()),
         pipeline_id,
         url.clone(),
@@ -701,7 +1098,9 @@ async fn obtain_response(
         CrossProcessInstant::now(),
         headers.clone(),
     );
+    let headers_for_retry = headers.clone();
     let is_secure_scheme = url.is_secure_scheme();
+    let safe_url = redact_servo_url_for_log(url);
 
     // Generally, we use a persistent connection, so we will also set other PerformanceResourceTiming
     //   attributes to this as well (domain_lookup_start, domain_lookup_end, connect_start, connect_end,
@@ -710,98 +1109,181 @@ async fn obtain_response(
         .timing_info
         .set_attribute(ResourceAttribute::RequestStart);
 
-    let client_future = client
-        .request(request)
-        .and_then(move |res| {
-            // TODO(#21271) response_start: immediately after receiving first byte of response
-            #[cfg(feature = "devtools")]
-            let msg = if let Some(request_id) = request_id {
-                let send_end = CrossProcessInstant::now();
-                if let Some(pipeline_id) = pipeline_id {
-                    if let Some(browsing_context_id) = browsing_context_id {
-                        // XHR uses the default destination;
-                        // other kinds of fetches (which haven't been implemented yet) do not.
-                        // Once we support other kinds of fetches we'll need to be more fine grained here
-                        // since things like image fetches are classified differently by devtools
-                        let is_xhr = destination == Destination::None;
+    let trace_snapshot = if is_http_trace_enabled() {
+        let (req_headers, req_cookie_bytes) = sanitize_headers_for_trace(initial_request.headers());
+        let req_content_encoding = initial_request
+            .headers()
+            .get(CONTENT_ENCODING)
+            .and_then(|v| v.to_str().ok())
+            .map(ToOwned::to_owned);
+        Some(TraceRequestSnapshot {
+            webview_id: fetch_params.request.target_webview_id,
+            method: method.as_str().to_owned(),
+            url: redact_trace_url(url),
+            req_body_bytes: trace_req_body_bytes,
+            req_chunked: trace_req_chunked,
+            req_content_encoding,
+            req_cookie_bytes,
+            req_headers,
+        })
+    } else {
+        None
+    };
+    let trace_snapshot_for_timeout = trace_snapshot.clone();
+    let timeout_safe_url = safe_url.clone();
+    let request_timeout = Duration::from_secs(pref!(network_connection_timeout).max(1));
 
-                        Some(prepare_devtools_request(
-                            request_id,
-                            closure_url,
-                            method.clone(),
-                            headers,
-                            Some(devtools_bytes.lock().clone()),
-                            pipeline_id,
-                            (connect_end - connect_start).unsigned_abs(),
-                            (send_end - send_start).unsigned_abs(),
-                            destination,
-                            is_xhr,
-                            browsing_context_id,
-                        ))
-                    } else {
-                        debug!("Not notifying devtools (no browsing_context_id)");
-                        None
-                    }
-                    // TODO: ^This is not right, connect_start is taken before contructing the
-                    // request and connect_end at the end of it. send_start is takend before the
-                    // connection too. I'm not sure it's currently possible to get the time at the
-                    // point between the connection and the start of a request.
+    let client_future = async move {
+        let trace_started = Instant::now();
+        let res_result = match client.request(initial_request).await {
+            Ok(res) => Ok(res),
+            Err(error) => {
+                if let Some(retry_body) = retry_body &&
+                    is_retryable_stale_connection_error(&error, &method)
+                {
+                    debug!(
+                        "Retrying {} {} after stale connection error: {error:?}",
+                        method, safe_url
+                    );
+                    let retry_req =
+                        build_hyper_request(&method, &encoded_url, &headers_for_retry, retry_body)?;
+                    client.request(retry_req).await.map_err(|retry_error| {
+                        warn!("network error for {safe_url}: {retry_error:?}");
+                        let base_err = NetworkError::from_hyper_error(
+                            &retry_error,
+                            override_manager
+                                .remove_certificate_failing_verification(host.as_str()),
+                        );
+                        classify_hyper_client_error(&retry_error, base_err, request_timeout)
+                    })
                 } else {
-                    debug!("Not notifying devtools (no pipeline_id)");
+                    warn!("network error for {safe_url}: {error:?}");
+                    let base_err = NetworkError::from_hyper_error(
+                        &error,
+                        override_manager.remove_certificate_failing_verification(host.as_str()),
+                    );
+                    Err(classify_hyper_client_error(
+                        &error,
+                        base_err,
+                        request_timeout,
+                    ))
+                }
+            },
+        };
+
+        let res = match res_result {
+            Ok(res) => {
+                let status_u16 = res.status().as_u16();
+                if let Some(snapshot) = trace_snapshot {
+                    let (resp_headers, _) = sanitize_headers_for_trace(res.headers());
+                    let http_version = Some(format!("{:?}", res.version()));
+                    if status_u16 >= 400 {
+                        warn!(
+                            "HTTP trace {} {} -> {} ({:?}) req_body={:?} chunked={} encoding={:?} cookie_bytes={}",
+                            snapshot.method,
+                            snapshot.url,
+                            status_u16,
+                            res.version(),
+                            snapshot.req_body_bytes,
+                            snapshot.req_chunked,
+                            snapshot.req_content_encoding,
+                            snapshot.req_cookie_bytes,
+                        );
+                    }
+                    let timestamp_ms = SystemTime::now()
+                        .duration_since(UNIX_EPOCH)
+                        .map(|d| d.as_millis() as u64)
+                        .unwrap_or(0);
+                    emit_http_trace_event(HttpTraceEvent {
+                        timestamp_ms,
+                        webview_id: snapshot.webview_id,
+                        method: snapshot.method,
+                        url: snapshot.url,
+                        status: Some(status_u16),
+                        http_version,
+                        duration_ms: trace_started.elapsed().as_millis() as u64,
+                        req_body_bytes: snapshot.req_body_bytes,
+                        req_chunked: snapshot.req_chunked,
+                        req_content_encoding: snapshot.req_content_encoding,
+                        req_cookie_bytes: snapshot.req_cookie_bytes,
+                        req_headers: snapshot.req_headers,
+                        resp_headers,
+                        error: None,
+                    });
+                }
+                res
+            },
+            Err((net_err, err_str)) => {
+                if let Some(snapshot) = trace_snapshot {
+                    emit_http_trace_error(
+                        snapshot,
+                        trace_started.elapsed().as_millis() as u64,
+                        err_str,
+                    );
+                }
+                return Err(net_err);
+            },
+        };
+
+        // TODO(#21271) response_start: immediately after receiving first byte of response
+        #[cfg(feature = "devtools")]
+        let msg = if let Some(request_id) = request_id {
+            let send_end = CrossProcessInstant::now();
+            if let Some(pipeline_id) = pipeline_id {
+                if let Some(browsing_context_id) = browsing_context_id {
+                    // XHR uses the default destination;
+                    // other kinds of fetches (which haven't been implemented yet) do not.
+                    // Once we support other kinds of fetches we'll need to be more fine grained here
+                    // since things like image fetches are classified differently by devtools
+                    let is_xhr = destination == Destination::None;
+
+                    Some(prepare_devtools_request(
+                        request_id,
+                        closure_url,
+                        devtools_method,
+                        devtools_headers,
+                        Some(devtools_bytes.lock().clone()),
+                        pipeline_id,
+                        (connect_end - connect_start).unsigned_abs(),
+                        (send_end - send_start).unsigned_abs(),
+                        destination,
+                        is_xhr,
+                        browsing_context_id,
+                    ))
+                } else {
+                    debug!("Not notifying devtools (no browsing_context_id)");
                     None
                 }
             } else {
-                debug!("Not notifying devtools (no request_id)");
+                debug!("Not notifying devtools (no pipeline_id)");
                 None
-            };
+            }
+        } else {
+            debug!("Not notifying devtools (no request_id)");
+            None
+        };
 
-            future::ready(Ok((
-                Decoder::detect(res.map(|r| r.boxed()), is_secure_scheme),
-                #[cfg(feature = "devtools")]
-                msg,
-                #[cfg(not(feature = "devtools"))]
-                None,
-            )))
-        })
-        .map_err(move |error| {
-            warn!("network error: {error:?}");
-            NetworkError::from_hyper_error(
-                &error,
-                override_manager.remove_certificate_failing_verification(host.as_str()),
-            )
-        });
-
-    let gate = context.state.host_gate(url);
-    let request_timeout =
-        Duration::from_secs(pref!(network_connection_timeout).clamp(15, 25));
-
-    let await_request = |fut| async move {
-        match tokio::time::timeout(request_timeout, fut).await {
-            Ok(res) => res,
-            Err(_) => {
-                warn!("HTTP request timed out");
-                Err(NetworkError::ConnectionFailure)
-            },
-        }
+        Ok((
+            Decoder::detect(res.map(|r| r.boxed()), is_secure_scheme),
+            #[cfg(feature = "devtools")]
+            msg,
+            #[cfg(not(feature = "devtools"))]
+            None,
+        ))
     };
 
-    if !gate.warmed.load(Ordering::Acquire) {
-        let _warm_guard = gate.warm_lock.lock().await;
+    let gate = context.state.host_gate(url);
+
+    let _warm_guard = if !gate.warmed.load(Ordering::Acquire) {
+        let guard = gate.warm_lock.lock().await;
         if !gate.warmed.load(Ordering::Acquire) {
-            let permit = gate
-                .in_flight
-                .clone()
-                .acquire_owned()
-                .await
-                .map_err(|_| NetworkError::ConnectionFailure)?;
-            #[cfg(feature = "tracing")]
-            let res = await_request(client_future.instrument(trace_span!("HyperRequest"))).await?;
-            #[cfg(not(feature = "tracing"))]
-            let res = await_request(client_future).await?;
-            gate.warmed.store(true, Ordering::Release);
-            return Ok((res.0, res.1, permit));
+            Some(guard)
+        } else {
+            None
         }
-    }
+    } else {
+        None
+    };
 
     let permit = gate
         .in_flight
@@ -809,10 +1291,36 @@ async fn obtain_response(
         .acquire_owned()
         .await
         .map_err(|_| NetworkError::ConnectionFailure)?;
+
     #[cfg(feature = "tracing")]
-    let res = await_request(client_future.instrument(trace_span!("HyperRequest"))).await?;
-    #[cfg(not(feature = "tracing"))]
-    let res = await_request(client_future).await?;
+    let client_future = client_future.instrument(trace_span!("HyperRequest"));
+
+    let timeout_started = Instant::now();
+    let res = match tokio::time::timeout(request_timeout, client_future).await {
+        Ok(res) => res?,
+        Err(_) => {
+            let err_str = format!(
+                "HTTP request timed out after {}s",
+                request_timeout.as_secs()
+            );
+            warn!(
+                "HTTP request timed out after {}s for {}",
+                request_timeout.as_secs(),
+                timeout_safe_url
+            );
+            if let Some(snapshot) = trace_snapshot_for_timeout {
+                emit_http_trace_error(
+                    snapshot,
+                    timeout_started.elapsed().as_millis() as u64,
+                    err_str.clone(),
+                );
+            }
+            return Err(NetworkError::HttpError(err_str));
+        },
+    };
+    if _warm_guard.is_some() {
+        gate.warmed.store(true, Ordering::Release);
+    }
     Ok((res.0, res.1, permit))
 }
 
@@ -1625,10 +2133,12 @@ async fn http_network_or_cache_fetch(
         // Substep 1
         // TODO http://mxr.mozilla.org/servo/source/components/net/http_loader.rs#504
         // XXXManishearth http_loader has block_cookies: support content blocking here too
+        let cookie_context = cookie_request_context(http_request);
         set_request_cookies(
             &current_url,
             &mut http_request.headers,
             &context.state.cookie_jar,
+            &cookie_context,
         );
         // Substep 2
         if !http_request.headers.contains_key(header::AUTHORIZATION) {
@@ -1674,9 +2184,11 @@ async fn http_network_or_cache_fetch(
                 false
             } else {
                 // Enter critical section on cache entry.
+                let mut cache_key = CacheKey::new(http_request);
                 let mut cache_guard = block_for_cache_ready(
                     context,
                     http_request,
+                    &mut cache_key,
                     done_chan,
                     &mut revalidating_flag,
                     &mut response,
@@ -1692,70 +2204,103 @@ async fn http_network_or_cache_fetch(
                         // Exit critical section of cache entry.
                         return Response::network_error(NetworkError::CacheError);
                     }
-
-                    // Step 10.2 Let forwardResponse be the result of running HTTP-network fetch given httpFetchParams,
-                    // includeCredentials, and isNewConnectionFetch.
-                    drop(cache_guard);
-                    let forward_response =
-                        http_network_fetch(http_fetch_params, include_credentials, done_chan, context)
-                            .await;
-
-                    let http_request = &mut http_fetch_params.request;
-                    let request_key = CacheKey::new(http_request);
-                    cache_guard = context
-                        .state
-                        .http_cache
-                        .get_or_guard(request_key.clone())
+                    if http_request
+                        .headers
+                        .typed_get::<CacheControl>()
+                        .is_some_and(|cc| cc.only_if_cached())
+                    {
+                        let mut gateway_timeout = Response::new(
+                            http_request.current_url(),
+                            ResourceFetchTiming::new(http_request.timing_type()),
+                        );
+                        gateway_timeout.status = StatusCode::GATEWAY_TIMEOUT.into();
+                        *gateway_timeout.body.lock() = ResponseBody::Done(Vec::new());
+                        response = Some(gateway_timeout);
+                        false
+                    } else {
+                        // Step 10.2 Let forwardResponse be the result of running HTTP-network fetch given httpFetchParams,
+                        // includeCredentials, and isNewConnectionFetch.
+                        drop(cache_guard);
+                        let forward_response = http_network_fetch(
+                            http_fetch_params,
+                            include_credentials,
+                            done_chan,
+                            context,
+                        )
                         .await;
-                    // Step 10.3 If httpRequest’s method is unsafe and forwardResponse’s status is in the range 200 to 399,
-                    // inclusive, invalidate appropriate stored responses in httpCache, as per the
-                    // "Invalidating Stored Responses" chapter of HTTP Caching, and set storedResponse to null.
-                    if forward_response.status.in_range(200..=399) && !http_request.method.is_safe() {
-                        if let Some(guard) = cache_guard.try_as_mut() {
-                            invalidate_cached_resources(guard);
-                        }
-                        context
+
+                        let http_request = &mut http_fetch_params.request;
+                        let request_key = if revalidating_flag {
+                            cache_key
+                        } else {
+                            CacheKey::new(http_request)
+                        };
+                        cache_guard = context
                             .state
                             .http_cache
-                            .invalidate_related_urls(http_request, &forward_response, &request_key)
+                            .get_or_guard(request_key.clone())
                             .await;
-                    }
-
-                    // Step 10.4 If the revalidatingFlag is set and forwardResponse’s status is 304, then:
-                    if revalidating_flag && forward_response.status == StatusCode::NOT_MODIFIED {
-                        // Ensure done_chan is None,
-                        // since the network response will be replaced by the revalidated stored one.
-                        *done_chan = None;
-                        if let Some(guard) = cache_guard.try_as_mut() {
-                            response = refresh(http_request, forward_response.clone(), done_chan, guard);
+                        // Step 10.3 If httpRequest’s method is unsafe and forwardResponse’s status is in the range 200 to 399,
+                        // inclusive, invalidate appropriate stored responses in httpCache, as per the
+                        // "Invalidating Stored Responses" chapter of HTTP Caching, and set storedResponse to null.
+                        if forward_response.status.in_range(200..=399) &&
+                            !http_request.method.is_safe()
+                        {
+                            if let Some(guard) = cache_guard.try_as_mut() {
+                                invalidate_cached_resources(guard);
+                            }
+                            context
+                                .state
+                                .http_cache
+                                .invalidate_related_urls(
+                                    http_request,
+                                    &forward_response,
+                                    &request_key,
+                                )
+                                .await;
                         }
 
-                        match &mut response {
-                            Some(response) => {
-                                response.cache_state = CacheState::Validated;
-                            },
-                            // The validated entry was no longer in the cache when we expected it to be.
-                            None => {
-                                *done_chan = None;
-                                return Response::network_error(NetworkError::CacheError);
-                            },
-                        }
-                    }
+                        // Step 10.4 If the revalidatingFlag is set and forwardResponse’s status is 304, then:
+                        if revalidating_flag && forward_response.status == StatusCode::NOT_MODIFIED {
+                            // Ensure done_chan is None,
+                            // since the network response will be replaced by the revalidated stored one.
+                            *done_chan = None;
+                            if let Some(guard) = cache_guard.try_as_mut() {
+                                response = refresh(
+                                    http_request,
+                                    forward_response.clone(),
+                                    done_chan,
+                                    guard,
+                                );
+                            }
 
-                    // Step 10.5 If response is null, then:
-                    if response.is_none() {
-                        // Step 10.5.1 Set response to forwardResponse.
-                        let forward_response = response.insert(forward_response);
-
-                        // Per https://httpwg.org/specs/rfc9111.html#response.cacheability we must not cache responses
-                        // if the No-Store directive is present
-                        if http_request.cache_mode != CacheMode::NoStore {
-                            // Step 10.5.2 Store httpRequest and forwardResponse in httpCache, as per the
-                            //             "Storing Responses in Caches" chapter of HTTP Caching.
-                            cache_guard.insert(http_request, forward_response);
+                            match &mut response {
+                                Some(response) => {
+                                    response.cache_state = CacheState::Validated;
+                                },
+                                // The validated entry was no longer in the cache when we expected it to be.
+                                None => {
+                                    *done_chan = None;
+                                    return Response::network_error(NetworkError::CacheError);
+                                },
+                            }
                         }
+
+                        // Step 10.5 If response is null, then:
+                        if response.is_none() {
+                            // Step 10.5.1 Set response to forwardResponse.
+                            let forward_response = response.insert(forward_response);
+
+                            // Per https://httpwg.org/specs/rfc9111.html#response.cacheability we must not cache responses
+                            // if the No-Store directive is present
+                            if http_request.cache_mode != CacheMode::NoStore {
+                                // Step 10.5.2 Store httpRequest and forwardResponse in httpCache, as per the
+                                //             "Storing Responses in Caches" chapter of HTTP Caching.
+                                cache_guard.insert(http_request, forward_response);
+                            }
+                        }
+                        false
                     }
-                    false
                 } else {
                     true
                 }
@@ -1936,6 +2481,87 @@ async fn http_network_or_cache_fetch(
     response
 }
 
+fn evaluate_cached_resources(
+    context: &FetchContext,
+    http_request: &mut Request,
+    cached_resources: &[crate::http_cache::CachedResource],
+    done_chan: &mut DoneChannel,
+    revalidating_flag: &mut bool,
+    response: &mut Option<Response>,
+) -> bool {
+    // TODO(#33616): Step 8.23 Set httpCache to the result of determining the
+    // HTTP cache partition, given httpRequest.
+    // Step 8.25.1 Set storedResponse to the result of selecting a response from the httpCache,
+    //              possibly needing validation, as per the "Constructing Responses from Caches"
+    //              chapter of HTTP Caching, if any.
+    let stored_response = construct_response(http_request, done_chan, cached_resources);
+    // Step 8.25.2 If storedResponse is non-null, then:
+    let Some(response_from_cache) = stored_response else {
+        return false;
+    };
+    let validation_status = &response_from_cache.validation_status;
+    let revalidation_guard = &response_from_cache.revalidation_guard;
+
+    // Substep 1, 2, 3, 4
+    let (cached_response, needs_synchronous_revalidation) =
+        match (http_request.cache_mode, &http_request.mode) {
+            (CacheMode::ForceCache, _) => (Some(response_from_cache.response), false),
+            (CacheMode::OnlyIfCached, &RequestMode::SameOrigin) => {
+                (Some(response_from_cache.response), false)
+            },
+            (CacheMode::OnlyIfCached, _) |
+            (CacheMode::NoStore, _) |
+            (CacheMode::Reload, _) => (None, false),
+            (_, _) => (
+                Some(response_from_cache.response),
+                *validation_status ==
+                    (ValidationStatus::Stale {
+                        revalidate_in_background: false,
+                    }),
+            ),
+        };
+
+    if needs_synchronous_revalidation {
+        *revalidating_flag = true;
+        let response_headers = &cached_response
+            .as_ref()
+            .expect("needs_synchronous_revalidation implies a cached response")
+            .headers;
+        // Substep 5
+        if let Some(http_date) = response_headers.typed_get::<LastModified>() {
+            let http_date: SystemTime = http_date.into();
+            http_request
+                .headers
+                .typed_insert(IfModifiedSince::from(http_date));
+        }
+        if let Some(entity_tag) = response_headers.get(header::ETAG) {
+            http_request
+                .headers
+                .insert(header::IF_NONE_MATCH, entity_tag.clone());
+        }
+    } else {
+        // Substep 6
+        // If it's a stale-while-revalidate response, also refresh it in the background.
+        let revalidate_in_background = *validation_status ==
+            (ValidationStatus::Stale {
+                revalidate_in_background: true,
+            });
+        if revalidate_in_background && cached_response.is_some() {
+            spawn_stale_while_revalidate(context, http_request, revalidation_guard.clone());
+        }
+        *response = cached_response;
+        if let Some(response) = response {
+            response.cache_state = CacheState::Local;
+        }
+    }
+    if response.is_none() {
+        // Ensure the done chan is not set if we're not using the cached response,
+        // as the cache might have set it to Some if it constructed a pending response.
+        *done_chan = None;
+    }
+    true
+}
+
 /// If the cache is not ready to construct a response, wait.
 ///
 /// The cache is not ready if a previous fetch checked the cache, found nothing,
@@ -1947,93 +2573,68 @@ async fn http_network_or_cache_fetch(
 async fn block_for_cache_ready<'a>(
     context: &'a FetchContext,
     http_request: &mut Request,
+    cache_key: &mut CacheKey,
     done_chan: &mut DoneChannel,
     revalidating_flag: &mut bool,
     response: &mut Option<Response>,
 ) -> CachedResourcesOrGuard<'a> {
     let entry_key = CacheKey::new(http_request);
-    let guard_result = context.state.http_cache.get_or_guard(entry_key).await;
+    let guard_result = context.state.http_cache.get_or_guard(entry_key.clone()).await;
 
-    match guard_result {
+    let matched = match guard_result {
         CachedResourcesOrGuard::Guard(_) => {
             *done_chan = None;
+            false
         },
-        CachedResourcesOrGuard::Value(ref cached_resources) => {
-            // TODO(#33616): Step 8.23 Set httpCache to the result of determining the
-            // HTTP cache partition, given httpRequest.
-            // Step 8.25.1 Set storedResponse to the result of selecting a response from the httpCache,
-            //              possibly needing validation, as per the "Constructing Responses from Caches"
-            //              chapter of HTTP Caching, if any.
-            let stored_response = construct_response(http_request, done_chan, cached_resources);
-            // Step 8.25.2 If storedResponse is non-null, then:
-            if let Some(response_from_cache) = stored_response {
-                let validation_status = &response_from_cache.validation_status;
-                let revalidation_guard = &response_from_cache.revalidation_guard;
+        CachedResourcesOrGuard::Value(ref cached_resources) => evaluate_cached_resources(
+            context,
+            http_request,
+            cached_resources,
+            done_chan,
+            revalidating_flag,
+            response,
+        ),
+    };
 
-                // Substep 1, 2, 3, 4
-                let (cached_response, needs_synchronous_revalidation) =
-                    match (http_request.cache_mode, &http_request.mode) {
-                        (CacheMode::ForceCache, _) => (Some(response_from_cache.response), false),
-                        (CacheMode::OnlyIfCached, &RequestMode::SameOrigin) => {
-                            (Some(response_from_cache.response), false)
-                        },
-                        (CacheMode::OnlyIfCached, _) |
-                        (CacheMode::NoStore, _) |
-                        (CacheMode::Reload, _) => (None, false),
-                        (_, _) => (
-                            Some(response_from_cache.response),
-                            *validation_status ==
-                                (ValidationStatus::Stale {
-                                    revalidate_in_background: false,
-                                }),
-                        ),
-                    };
-
-                if needs_synchronous_revalidation {
-                    *revalidating_flag = true;
-                    let response_headers = &cached_response
-                        .as_ref()
-                        .expect("needs_synchronous_revalidation implies a cached response")
-                        .headers;
-                    // Substep 5
-                    if let Some(http_date) = response_headers.typed_get::<LastModified>() {
-                        let http_date: SystemTime = http_date.into();
-                        http_request
-                            .headers
-                            .typed_insert(IfModifiedSince::from(http_date));
-                    }
-                    if let Some(entity_tag) = response_headers.get(header::ETAG) {
-                        http_request
-                            .headers
-                            .insert(header::IF_NONE_MATCH, entity_tag.clone());
-                    }
-                } else {
-                    // Substep 6
-                    // If it's a stale-while-revalidate response, also refresh it in the background.
-                    let revalidate_in_background = *validation_status ==
-                        (ValidationStatus::Stale {
-                            revalidate_in_background: true,
-                        });
-                    if revalidate_in_background && cached_response.is_some() {
-                        spawn_stale_while_revalidate(
-                            context,
-                            http_request,
-                            revalidation_guard.clone(),
-                        );
-                    }
-                    *response = cached_response;
-                    if let Some(response) = response {
-                        response.cache_state = CacheState::Local;
-                    }
-                }
-                if response.is_none() {
-                    // Ensure the done chan is not set if we're not using the cached response,
-                    // as the cache might have set it to Some if it constructed a pending response.
-                    *done_chan = None;
-                }
+    if !matched &&
+        !matches!(
+            http_request.cache_mode,
+            CacheMode::NoStore | CacheMode::Reload
+        ) &&
+        context
+            .state
+            .http_cache
+            .has_no_vary_search_candidates(http_request)
+    {
+        drop(guard_result);
+        if let Some(nvs_key) = context
+            .state
+            .http_cache
+            .find_no_vary_search_key(http_request)
+            .await
+        {
+            let nvs_guard = context.state.http_cache.get_or_guard(nvs_key.clone()).await;
+            if let CachedResourcesOrGuard::Value(ref cached_resources) = nvs_guard &&
+                evaluate_cached_resources(
+                    context,
+                    http_request,
+                    cached_resources,
+                    done_chan,
+                    revalidating_flag,
+                    response,
+                )
+            {
+                *cache_key = nvs_key;
+                return nvs_guard;
             }
-        },
+        }
+        let fallback_guard = context.state.http_cache.get_or_guard(entry_key).await;
+        if let CachedResourcesOrGuard::Guard(_) = fallback_guard {
+            *done_chan = None;
+        }
+        return fallback_guard;
     }
+
     guard_result
 }
 
@@ -2287,6 +2888,7 @@ async fn http_network_fetch(
     // given request.
 
     let url = request.current_url();
+    let cookie_context = cookie_request_context(request);
     let request_id = request.id.0;
     if log_enabled!(log::Level::Info) {
         info!("{:?} request for {}", request.method, url);
@@ -2332,7 +2934,7 @@ async fn http_network_fetch(
                 context.ignore_certificate_errors,
                 context.state.override_manager.clone(),
             );
-            tls_config.alpn_protocols = vec!["http/1.1".into()];
+            tls_config.alpn_protocols = vec!["h2".into(), "http/1.1".into()];
 
             let response = match start_websocket(
                 context.state.clone(),
@@ -2470,6 +3072,16 @@ async fn http_network_fetch(
 
     let timing_ptr = fetch_params.timing_info.clone();
     let url1 = request.url();
+    let has_content_length = response_stream
+        .headers()
+        .contains_key(http::header::CONTENT_LENGTH);
+    let is_event_stream = response_stream
+        .headers()
+        .get(http::header::CONTENT_TYPE)
+        .and_then(|v| v.to_str().ok())
+        .is_some_and(|ct| ct.to_ascii_lowercase().starts_with("text/event-stream"));
+    let is_streaming_body = is_event_stream ||
+        (!has_content_length && matches!(request.destination, Destination::None));
 
     let prealloc_size: usize = if let Some(possible_length) = response_stream
         .headers()
@@ -2495,7 +3107,17 @@ async fn http_network_fetch(
     *response_body.lock() = ResponseBody::Receiving(Vec::with_capacity(prealloc_size));
 
     spawn_task(async move {
-        let _host_permit = host_permit;
+        let mut _host_permit = Some(host_permit);
+        if is_streaming_body {
+            // Release the per-host concurrency slot once streaming headers arrive so
+            // long-lived SSE / long-polling channels don't starve static asset loads.
+            _host_permit.take();
+        }
+        let body_idle_timeout = if is_streaming_body {
+            Duration::from_secs(300)
+        } else {
+            Duration::from_secs(pref!(network_connection_timeout).max(1))
+        };
         let mut body_stream = response_stream.into_body();
         loop {
             if cancellation_listener.cancelled() {
@@ -2506,7 +3128,7 @@ async fn http_network_fetch(
                 return;
             }
 
-            match tokio::time::timeout(Duration::from_secs(25), body_stream.try_next()).await {
+            match tokio::time::timeout(body_idle_timeout, body_stream.try_next()).await {
                 Ok(Ok(Some(chunk))) => {
                     if cancellation_listener.cancelled() {
                         response_aborted.store(true, Ordering::Release);
@@ -2521,7 +3143,7 @@ async fn http_network_fetch(
                     }
                 },
                 Ok(Ok(None)) => {
-                    debug!("successfully finished response for {:?}", url1);
+                    debug!("successfully finished response for {:?}", redact_servo_url_for_log(&url1));
                     let mut body = response_body.lock();
                     let mut completed_body = match *body {
                         ResponseBody::Receiving(ref mut body) => std::mem::take(body),
@@ -2549,11 +3171,12 @@ async fn http_network_fetch(
                     return;
                 },
                 Ok(Err(error)) => {
+                    let safe_url = redact_servo_url_for_log(&url1);
                     if let std::io::ErrorKind::InvalidData = error.kind() {
-                        debug!("Content decompression error for {:?}", url1);
+                        debug!("Content decompression error for {:?}", safe_url);
                         let _ = done_sender.send(Data::Error(NetworkError::DecompressionError));
                     } else {
-                        warn!("Response body stream error for {:?}: {:?}", url1, error);
+                        warn!("Response body stream error for {:?}: {:?}", safe_url, error);
                         let _ = done_sender.send(Data::Error(NetworkError::ConnectionFailure));
                     }
                     response_aborted.store(true, Ordering::Release);
@@ -2563,7 +3186,10 @@ async fn http_network_fetch(
                     return;
                 },
                 Err(_elapsed) => {
-                    warn!("response body read timed out for {:?}", url1);
+                    warn!(
+                        "response body read timed out for {:?}",
+                        redact_servo_url_for_log(&url1)
+                    );
                     response_aborted.store(true, Ordering::Release);
                     *response_body.lock() = ResponseBody::Done(vec![]);
                     let _ = done_sender.send(Data::Error(NetworkError::ConnectionFailure));
@@ -2593,7 +3219,23 @@ async fn http_network_fetch(
     // TODO this step isn't possible yet
     // Step 15
     if credentials_flag {
-        set_cookies_from_headers(&url, &response.headers, &context.state.cookie_jar);
+        let mut cookies_changed = false;
+        if response_clears_cookies(&url, &response.headers) {
+            context.state.cookie_jar.write().clear_storage(Some(&url));
+            cookies_changed = true;
+        }
+        if set_cookies_from_headers(
+            &url,
+            &response.headers,
+            &context.state.cookie_jar,
+            &cookie_context,
+        ) {
+            cookies_changed = true;
+        }
+        if cookies_changed {
+            context.state.cookie_version.bump();
+            context.state.schedule_cookie_jar_persist();
+        }
     }
     context
         .state
@@ -3090,11 +3732,14 @@ fn set_the_sec_fetch_site_header(r: &mut Request) {
     debug_assert!(r.current_url().is_potentially_trustworthy());
 
     // Step 2. Let header be a Structured Header whose value is a token.
-    // Step 3. Set header’s value to same-origin.
-    let mut header = SecFetchSite::SameOrigin;
-
-    // TODO: Step 3. If r is a navigation request that was explicitly caused by a
+    // Step 3. If r is a navigation request that was explicitly caused by a
     // user’s interaction with the user agent, then set header’s value to none.
+    // Step 4. Otherwise, set header’s value to same-origin.
+    let mut header = if r.is_navigation_request() && r.user_initiated_navigation {
+        SecFetchSite::None
+    } else {
+        SecFetchSite::SameOrigin
+    };
 
     // Step 5. If header’s value is not none, then for each url in r’s url list:
     if header != SecFetchSite::None {
@@ -3126,9 +3771,9 @@ fn set_the_sec_fetch_user_header(r: &mut Request) {
     // Step 1. Assert: r’s current url is a potentially trustworthy URL.
     debug_assert!(r.current_url().is_potentially_trustworthy());
 
-    // Step 2. If r is not a navigation request, or if r’s user-activation is false, return.
+    // Step 2. If r is not a top-level document navigation request, or if r’s user-activation is false, return.
     // TODO user activation
-    if !r.is_navigation_request() {
+    if !matches!(r.destination, Destination::Document) {
         return;
     }
 

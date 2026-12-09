@@ -21,6 +21,7 @@ use style::stylesheets::{
     StylesheetInDocument, UrlExtraData,
 };
 
+use super::cssrule::CSSRule;
 use super::cssrulelist::{CSSRuleList, RulesSource};
 use super::stylesheet::StyleSheet;
 use super::stylesheetlist::StyleSheetListOwner;
@@ -50,6 +51,9 @@ pub(crate) struct CSSStyleSheet {
 
     /// <https://drafts.csswg.org/cssom/#concept-css-style-sheet-owner-node>
     owner_node: MutNullableDom<Element>,
+
+    /// <https://drafts.csswg.org/cssom/#concept-css-style-sheet-owner-css-rule>
+    owner_rule: MutNullableDom<CSSRule>,
 
     /// <https://drafts.csswg.org/cssom/#ref-for-concept-css-style-sheet-css-rules>
     rule_list: MutNullableDom<CSSRuleList>,
@@ -95,6 +99,7 @@ impl CSSStyleSheet {
         CSSStyleSheet {
             stylesheet: StyleSheet::new_inherited(type_, href),
             owner_node: MutNullableDom::new(owner),
+            owner_rule: MutNullableDom::new(None),
             rule_list: MutNullableDom::new(None),
             style_shared_lock: stylesheet.shared_lock.clone(),
             style_stylesheet: DomRefCell::new(stylesheet),
@@ -331,15 +336,17 @@ impl CSSStyleSheet {
             /* sanitization_data = */ None,
         );
 
+        let new_rules = new_contents.rules.clone();
         {
             let mut write_guard = self.style_shared_lock.write();
             *sheet.contents.write_with(&mut write_guard) = new_contents;
         }
 
         // Step 4. Set sheet’s CSS rules to rules.
-        // We reset our rule list, which will be initialized properly
-        // at the next getter access.
-        self.rule_list.set(None);
+        if let Some(rulelist) = self.rule_list.get() {
+            let guard = self.style_shared_lock.read();
+            rulelist.replace_rules(RulesSource::Rules(new_rules), &guard);
+        }
 
         // Notify invalidation to update the styles immediately.
         self.notify_invalidations(no_gc);
@@ -353,8 +360,21 @@ impl CSSStyleSheetMethods<crate::DomTypeHolder> for CSSStyleSheet {
         window: &Window,
         proto: Option<HandleObject>,
         options: &CSSStyleSheetInit,
-    ) -> DomRoot<Self> {
+    ) -> Fallible<DomRoot<Self>> {
         let doc = window.Document();
+        let base_url = options
+            .baseURL
+            .as_ref()
+            .map(|url| {
+                doc.base_url().join(&url.str()).map_err(|_| {
+                    Error::NotAllowed(Some("Invalid baseURL in CSSStyleSheetInit".to_string()))
+                })
+            })
+            .transpose()?;
+        let initial_url = base_url
+            .as_ref()
+            .map(ServoUrl::get_arc)
+            .unwrap_or_else(|| window.get_url().get_arc());
         let shared_lock = doc.style_shared_author_lock().clone();
         let media = Arc::new(shared_lock.wrap(match &options.media {
             MediaListOrString::MediaList(media_list) => media_list.clone_media_list(),
@@ -363,7 +383,7 @@ impl CSSStyleSheetMethods<crate::DomTypeHolder> for CSSStyleSheet {
 
         let stylesheet = Arc::new(StyleStyleSheet::from_str(
             "",
-            UrlExtraData(window.get_url().get_arc()),
+            UrlExtraData(initial_url),
             Origin::Author,
             media,
             shared_lock,
@@ -389,15 +409,16 @@ impl CSSStyleSheetMethods<crate::DomTypeHolder> for CSSStyleSheet {
             Some(&window.Document()), // constructor_document
         );
 
-        let base_url = options
-            .baseURL
-            .as_ref()
-            .and_then(|url| ServoUrl::parse(&url.str()).ok());
         // Step 3. Set sheet’s stylesheet base URL to the baseURL attribute value from options.
         *sheet.stylesheet_base_url.safe_borrow_mut(cx) = base_url;
 
         // Step 14. Return sheet.
-        sheet
+        Ok(sheet)
+    }
+
+    /// <https://drafts.csswg.org/cssom/#dom-cssstylesheet-ownerrule>
+    fn GetOwnerRule(&self) -> Option<DomRoot<CSSRule>> {
+        self.owner_rule.get()
     }
 
     /// <https://drafts.csswg.org/cssom/#dom-cssstylesheet-cssrules>
@@ -499,14 +520,22 @@ impl CSSStyleSheetMethods<crate::DomTypeHolder> for CSSStyleSheet {
         // Step 2. If the constructed flag is not set, or the disallow modification flag is set,
         // reject promise with a NotAllowedError DOMException and return promise.
         if !self.is_constructed() {
-            return Err(Error::NotAllowed(Some(
-                "This method can only be called on constructed style sheets".to_string(),
-            )));
+            promise.reject_error(
+                cx,
+                Error::NotAllowed(Some(
+                    "This method can only be called on constructed style sheets".to_string(),
+                )),
+            );
+            return Ok(promise);
         }
         if self.disallow_modification() {
-            return Err(Error::NotAllowed(Some(
-                "This method can only be called on modifiable style sheets".to_string(),
-            )));
+            promise.reject_error(
+                cx,
+                Error::NotAllowed(Some(
+                    "This method can only be called on modifiable style sheets".to_string(),
+                )),
+            );
+            return Ok(promise);
         }
 
         // Step 3. Set the disallow modification flag.

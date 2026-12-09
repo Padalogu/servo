@@ -13,7 +13,9 @@ use euclid::{Box2D, Point2D, Rect, Scale, SideOffsets2D, Size2D, UnknownUnit, Ve
 use fonts::{FontMetrics, ShapedTextSlice};
 use gradient::WebRenderGradient;
 use layout_api::ReflowStatistics;
-use paint_api::display_list::{PaintDisplayListInfo, SpatialTreeNodeInfo};
+use paint_api::display_list::{
+    PaintDisplayListInfo, SpatialTreeNodeInfo, report_compositor_active_nodes,
+};
 use servo_arc::Arc as ServoArc;
 use servo_base::cross_process_instant::CrossProcessInstant;
 use servo_base::id::{PipelineId, ScrollTreeNodeId};
@@ -279,6 +281,9 @@ impl DisplayListBuilder<'_> {
 
         PaintTraversal::traverse(&stacking_context_tree.root_stacking_context, &mut builder);
         builder.paint_dom_inspector_highlight();
+        drop(builder);
+
+        report_compositor_active_nodes(pipeline_id, &stacking_context_tree.compositor_active_nodes);
 
         webrender_display_list_builder.end().1
     }
@@ -333,11 +338,15 @@ impl DisplayListBuilder<'_> {
 
             mapping.push(match &node.info {
                 SpatialTreeNodeInfo::ReferenceFrame(info) => {
+                    let transform_binding = match info.transform_property_binding_key {
+                        Some(key) => PropertyBinding::Binding(key, *info.transform.to_transform()),
+                        None => PropertyBinding::Value(*info.transform.to_transform()),
+                    };
                     let spatial_id = self.wr().push_reference_frame(
                         info.origin,
                         *parent_spatial_node_id,
                         info.transform_style,
-                        PropertyBinding::Value(*info.transform.to_transform()),
+                        transform_binding,
                         info.kind,
                     );
                     self.wr().pop_reference_frame();
@@ -515,12 +524,15 @@ impl DisplayListBuilder<'_> {
                 // instead of the root stacking context?
                 is_blend_container &= !fragment.base.flags.contains(FragmentFlags::IS_ROOT_ELEMENT);
 
+                let opacity_binding = stacking_context.opacity_property_binding;
+
                 // WebRender only uses the stacking context to apply certain effects. If we don't
                 // actually need to create a stacking context, just avoid creating one.
                 if !is_blend_container &&
                     effects.filter.0.is_empty() &&
                     effects.backdrop_filter.0.is_empty() &&
                     effects.opacity == 1.0 &&
+                    opacity_binding.is_none() &&
                     effects.mix_blend_mode == ComputedMixBlendMode::Normal &&
                     style.get_svg().clip_path == ComputedClipPath::None &&
                     !style.has_mask_image()
@@ -536,7 +548,12 @@ impl DisplayListBuilder<'_> {
                     .iter()
                     .map(|filter| FilterToWebRender::to_webrender(filter, current_color))
                     .collect();
-                if effects.opacity != 1.0 {
+                if let Some((key, initial_opacity)) = opacity_binding {
+                    filters.push(wr::FilterOp::Opacity(
+                        PropertyBinding::Binding(key, initial_opacity),
+                        initial_opacity,
+                    ));
+                } else if effects.opacity != 1.0 {
                     filters.push(wr::FilterOp::Opacity(
                         effects.opacity.into(),
                         effects.opacity,
@@ -568,18 +585,25 @@ impl DisplayListBuilder<'_> {
         let clip_chain_id = if let StackingContextFragments::Fragment(fragment) =
             &stacking_context.fragment
         {
+            let mut chain = mask::build_polygon_clip_chain(
+                self,
+                stacking_context,
+                fragment,
+                spatial_id,
+                clip_chain_id,
+            )
+            .or(clip_chain_id);
             if fragment.style().has_mask_image() {
-                mask::build_mask_clip_chain(
+                chain = mask::build_mask_clip_chain(
                     self,
                     stacking_context,
                     fragment,
                     spatial_id,
-                    clip_chain_id,
+                    chain,
                 )
-                .or(clip_chain_id)
-            } else {
-                clip_chain_id
+                .or(chain);
             }
+            chain
         } else {
             clip_chain_id
         };
@@ -2060,8 +2084,20 @@ impl<'a> BuilderForBoxFragment<'a> {
                 ResolvedImage::Image { image, size, url } => {
                     // FIXME: https://drafts.csswg.org/css-images-4/#the-image-resolution
                     let dppx = 1.0;
-                    let intrinsic =
-                        NaturalSizes::from_width_and_height(size.width / dppx, size.height / dppx);
+                    let intrinsic = match &image {
+                        net_traits::image_cache::Image::Vector(vector_image) => {
+                            NaturalSizes::from_vector_intrinsic_size(
+                                vector_image.intrinsic_size,
+                                dppx as f64,
+                            )
+                        },
+                        net_traits::image_cache::Image::Raster(_) => {
+                            NaturalSizes::from_width_and_height(
+                                size.width / dppx,
+                                size.height / dppx,
+                            )
+                        },
+                    };
                     let layer =
                         background::layout_layer(self, painter, builder, state, index, intrinsic);
 

@@ -9,13 +9,14 @@ use script_bindings::domstring::TracedDOMString;
 use script_bindings::reflector::reflect_dom_object_with_proto;
 use stylo_atoms::Atom;
 
+use crate::dom::animations::animation::Animation;
 use crate::dom::bindings::codegen::Bindings::AnimationEventBinding::{
     AnimationEventInit, AnimationEventMethods,
 };
 use crate::dom::bindings::codegen::Bindings::EventBinding::EventMethods;
 use crate::dom::bindings::inheritance::Castable;
 use crate::dom::bindings::num::Finite;
-use crate::dom::bindings::root::DomRoot;
+use crate::dom::bindings::root::{DomRoot, MutNullableDom};
 use crate::dom::bindings::str::DOMString;
 use crate::dom::event::Event;
 use crate::dom::window::Window;
@@ -27,6 +28,7 @@ pub(crate) struct AnimationEvent {
     animation_name: Atom,
     elapsed_time: Finite<f32>,
     pseudo_element: TracedDOMString,
+    animation: MutNullableDom<Animation>,
 }
 
 impl AnimationEvent {
@@ -36,6 +38,7 @@ impl AnimationEvent {
             animation_name: Atom::from(init.animationName.clone()),
             elapsed_time: init.elapsedTime,
             pseudo_element: init.pseudoElement.clone().traced(),
+            animation: MutNullableDom::new(init.animation.as_deref()),
         }
     }
 
@@ -94,6 +97,11 @@ impl AnimationEventMethods<crate::DomTypeHolder> for AnimationEvent {
     /// <https://drafts.csswg.org/css-animations/#interface-animationevent-attributes>
     fn PseudoElement(&self) -> DOMString {
         self.pseudo_element.clone().root()
+    }
+
+    /// <https://drafts.csswg.org/css-animations-2/#dom-animationevent-animation>
+    fn GetAnimation(&self) -> Option<DomRoot<Animation>> {
+        self.animation.get()
     }
 
     /// <https://dom.spec.whatwg.org/#dom-event-istrusted>

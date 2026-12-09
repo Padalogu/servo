@@ -31,9 +31,10 @@ pub(crate) struct ScriptMutationObservers {
 
 impl ScriptMutationObservers {
     pub(crate) fn add_mutation_observer(&self, observer: &MutationObserver) {
-        self.mutation_observers
-            .borrow_mut()
-            .push(Dom::from_ref(observer));
+        let mut observers = self.mutation_observers.borrow_mut();
+        if !observers.iter().any(|existing| &**existing == observer) {
+            observers.push(Dom::from_ref(observer));
+        }
     }
 
     /// <https://dom.spec.whatwg.org/#notify-mutation-observers>
@@ -63,8 +64,9 @@ impl ScriptMutationObservers {
             // Step 6.2 Empty mo’s record queue.
             record_queue.borrow_mut().clear();
 
-            // TODO Step 6.3 For each node of mo’s node list, remove all transient registered observers
+            // Step 6.3 For each node of mo’s node list, remove all transient registered observers
             // whose observer is mo from node’s registered observer list.
+            mo.remove_transient_observers();
 
             // Step 6.4 If records is not empty, then invoke mo’s callback with « records,
             // mo » and "report", and with callback this value mo.
@@ -113,10 +115,13 @@ impl ScriptMutationObservers {
     }
 
     pub(crate) fn take_mutation_observers(&self) -> Vec<DomRoot<MutationObserver>> {
-        self.mutation_observers
+        let mut observers: Vec<DomRoot<MutationObserver>> = self
+            .mutation_observers
             .take()
             .iter()
             .map(|mo| mo.as_rooted())
-            .collect()
+            .collect();
+        observers.sort_by_key(|mo| mo.id());
+        observers
     }
 }

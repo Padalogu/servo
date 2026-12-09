@@ -2,7 +2,7 @@
  * License, v. 2.0. If a copy of the MPL was not distributed with this
  * file, You can obtain one at https://mozilla.org/MPL/2.0/. */
 
-use euclid::default::{Point2D, Rect, Size2D, Transform2D};
+use euclid::default::{Point2D, Rect, Size2D, Transform2D, Vector2D};
 use malloc_size_of::MallocSizeOfOps;
 use paint_api::CrossProcessPaintApi;
 use pixels::Snapshot;
@@ -95,7 +95,9 @@ impl<DrawTarget: GenericDrawTarget> CanvasData<DrawTarget> {
             snapshot
         };
 
-        let writer = |draw_target: &mut DrawTarget, transform| {
+        let writer = |draw_target: &mut DrawTarget,
+                      transform: Transform2D<f64>,
+                      composition_options: CompositionOptions| {
             write_image::<DrawTarget>(
                 draw_target,
                 snapshot,
@@ -120,7 +122,7 @@ impl<DrawTarget: GenericDrawTarget> CanvasData<DrawTarget> {
                 writer,
             );
         } else {
-            writer(&mut self.draw_target, transform);
+            writer(&mut self.draw_target, transform, composition_options);
         }
     }
 
@@ -129,19 +131,19 @@ impl<DrawTarget: GenericDrawTarget> CanvasData<DrawTarget> {
         text_bounds: Rect<f64>,
         text_runs: Vec<TextRun>,
         fill_or_stroke_style: FillOrStrokeStyle,
-        _shadow_options: ShadowOptions,
+        shadow_options: ShadowOptions,
         composition_options: CompositionOptions,
         transform: Transform2D<f64>,
     ) {
-        self.maybe_bound_shape_with_pattern(
+        let bounds = text_bounds.cast::<f32>().inflate(4.0, 4.0);
+        self.draw_styled(
+            bounds,
             fill_or_stroke_style,
+            shadow_options,
             composition_options,
-            &text_bounds,
             transform,
-            |self_, style| {
-                self_
-                    .draw_target
-                    .fill_text(text_runs, style, composition_options, transform);
+            |draw_target, style, composition_options, transform| {
+                draw_target.fill_text(text_runs, style, composition_options, transform);
             },
         );
     }
@@ -152,17 +154,20 @@ impl<DrawTarget: GenericDrawTarget> CanvasData<DrawTarget> {
         text_runs: Vec<TextRun>,
         fill_or_stroke_style: FillOrStrokeStyle,
         line_options: LineOptions,
-        _shadow_options: ShadowOptions,
+        shadow_options: ShadowOptions,
         composition_options: CompositionOptions,
         transform: Transform2D<f64>,
     ) {
-        self.maybe_bound_shape_with_pattern(
+        let pad = stroke_shadow_margin(&line_options) + 2.0;
+        let bounds = text_bounds.cast::<f32>().inflate(pad, pad);
+        self.draw_styled(
+            bounds,
             fill_or_stroke_style,
+            shadow_options,
             composition_options,
-            &text_bounds,
             transform,
-            |self_, style| {
-                self_.draw_target.stroke_text(
+            |draw_target, style, composition_options, transform| {
+                draw_target.stroke_text(
                     text_runs,
                     style,
                     line_options,
@@ -181,33 +186,16 @@ impl<DrawTarget: GenericDrawTarget> CanvasData<DrawTarget> {
         composition_options: CompositionOptions,
         transform: Transform2D<f64>,
     ) {
-        if style.is_zero_size_gradient() {
-            return; // Paint nothing if gradient size is zero.
-        }
-
-        if shadow_options.need_to_draw_shadow() {
-            self.draw_with_shadow(
-                rect,
-                shadow_options,
-                composition_options,
-                transform,
-                |new_draw_target, transform| {
-                    new_draw_target.fill_rect(rect, style, composition_options, transform);
-                },
-            );
-        } else {
-            self.maybe_bound_shape_with_pattern(
-                style,
-                composition_options,
-                &rect.cast(),
-                transform,
-                |self_, style| {
-                    self_
-                        .draw_target
-                        .fill_rect(rect, style, composition_options, transform);
-                },
-            );
-        }
+        self.draw_styled(
+            *rect,
+            style,
+            shadow_options,
+            composition_options,
+            transform,
+            |draw_target, style, composition_options, transform| {
+                draw_target.fill_rect(rect, style, composition_options, transform);
+            },
+        );
     }
 
     pub(crate) fn clear_rect(&mut self, rect: &Rect<f32>, transform: Transform2D<f64>) {
@@ -223,43 +211,17 @@ impl<DrawTarget: GenericDrawTarget> CanvasData<DrawTarget> {
         composition_options: CompositionOptions,
         transform: Transform2D<f64>,
     ) {
-        if style.is_zero_size_gradient() {
-            return; // Paint nothing if gradient size is zero.
-        }
-
-        if shadow_options.need_to_draw_shadow() {
-            self.draw_with_shadow(
-                rect,
-                shadow_options,
-                composition_options,
-                transform,
-                |new_draw_target, transform| {
-                    new_draw_target.stroke_rect(
-                        rect,
-                        style,
-                        line_options,
-                        composition_options,
-                        transform,
-                    );
-                },
-            );
-        } else {
-            self.maybe_bound_shape_with_pattern(
-                style,
-                composition_options,
-                &rect.cast(),
-                transform,
-                |self_, style| {
-                    self_.draw_target.stroke_rect(
-                        rect,
-                        style,
-                        line_options,
-                        composition_options,
-                        transform,
-                    );
-                },
-            )
-        }
+        let pad = (line_options.width as f32 * 0.75) + 2.0;
+        self.draw_styled(
+            rect.inflate(pad, pad),
+            style,
+            shadow_options,
+            composition_options,
+            transform,
+            |draw_target, style, composition_options, transform| {
+                draw_target.stroke_rect(rect, style, line_options, composition_options, transform);
+            },
+        );
     }
 
     pub(crate) fn fill_path(
@@ -267,25 +229,21 @@ impl<DrawTarget: GenericDrawTarget> CanvasData<DrawTarget> {
         path: &Path,
         fill_rule: FillRule,
         style: FillOrStrokeStyle,
-        _shadow_options: ShadowOptions,
+        shadow_options: ShadowOptions,
         composition_options: CompositionOptions,
         transform: Transform2D<f64>,
     ) {
-        if style.is_zero_size_gradient() {
-            return; // Paint nothing if gradient size is zero.
-        }
-
-        self.maybe_bound_shape_with_pattern(
+        let bounds = path.bounding_box().cast::<f32>().inflate(1.0, 1.0);
+        self.draw_styled(
+            bounds,
             style,
+            shadow_options,
             composition_options,
-            &path.bounding_box(),
             transform,
-            |self_, style| {
-                self_
-                    .draw_target
-                    .fill(path, fill_rule, style, composition_options, transform)
+            |draw_target, style, composition_options, transform| {
+                draw_target.fill(path, fill_rule, style, composition_options, transform);
             },
-        )
+        );
     }
 
     pub(crate) fn stroke_path(
@@ -293,25 +251,22 @@ impl<DrawTarget: GenericDrawTarget> CanvasData<DrawTarget> {
         path: &Path,
         style: FillOrStrokeStyle,
         line_options: LineOptions,
-        _shadow_options: ShadowOptions,
+        shadow_options: ShadowOptions,
         composition_options: CompositionOptions,
         transform: Transform2D<f64>,
     ) {
-        if style.is_zero_size_gradient() {
-            return; // Paint nothing if gradient size is zero.
-        }
-
-        self.maybe_bound_shape_with_pattern(
+        let pad = stroke_shadow_margin(&line_options);
+        let bounds = path.bounding_box().cast::<f32>().inflate(pad, pad);
+        self.draw_styled(
+            bounds,
             style,
+            shadow_options,
             composition_options,
-            &path.bounding_box(),
             transform,
-            |self_, style| {
-                self_
-                    .draw_target
-                    .stroke(path, style, line_options, composition_options, transform);
+            |draw_target, style, composition_options, transform| {
+                draw_target.stroke(path, style, line_options, composition_options, transform);
             },
-        )
+        );
     }
 
     pub(crate) fn clip_path(
@@ -374,22 +329,96 @@ impl<DrawTarget: GenericDrawTarget> CanvasData<DrawTarget> {
         ))
     }
 
+    fn draw_styled<F>(
+        &mut self,
+        bounds: Rect<f32>,
+        style: FillOrStrokeStyle,
+        shadow_options: ShadowOptions,
+        composition_options: CompositionOptions,
+        transform: Transform2D<f64>,
+        draw_fn: F,
+    ) where
+        F: FnOnce(&mut DrawTarget, FillOrStrokeStyle, CompositionOptions, Transform2D<f64>),
+    {
+        if style.is_zero_size_gradient() {
+            return; // Paint nothing if gradient size is zero.
+        }
+
+        let bound_box = bounds.cast();
+        if shadow_options.need_to_draw_shadow() {
+            self.draw_with_shadow(
+                &bounds,
+                shadow_options,
+                composition_options,
+                transform,
+                |draw_target, shadow_transform, scratch_composition| {
+                    Self::maybe_bound_draw_target_with_pattern(
+                        draw_target,
+                        style,
+                        scratch_composition,
+                        &bound_box,
+                        shadow_transform,
+                        |dt, bounded_style| {
+                            draw_fn(dt, bounded_style, scratch_composition, shadow_transform);
+                        },
+                    );
+                },
+            );
+        } else {
+            Self::maybe_bound_draw_target_with_pattern(
+                &mut self.draw_target,
+                style,
+                composition_options,
+                &bound_box,
+                transform,
+                |dt, bounded_style| draw_fn(dt, bounded_style, composition_options, transform),
+            );
+        }
+    }
+
     fn draw_with_shadow<F>(
-        &self,
+        &mut self,
         rect: &Rect<f32>,
         shadow_options: ShadowOptions,
         composition_options: CompositionOptions,
         transform: Transform2D<f64>,
         draw_shadow_source: F,
     ) where
-        F: FnOnce(&mut DrawTarget, Transform2D<f64>),
+        F: FnOnce(&mut DrawTarget, Transform2D<f64>, CompositionOptions),
     {
-        let shadow_src_rect = transform.outer_transformed_rect(&rect.cast());
-        // Because this comes from the rect on f32 precision, casting it down should be ok.
+        let raw_src_rect = transform.outer_transformed_rect(&rect.cast()).round_out();
+        if raw_src_rect.size.width <= 0.0 || raw_src_rect.size.height <= 0.0 {
+            return;
+        }
+        let canvas_rect = Rect::from_size(self.draw_target.get_size().cast::<f64>());
+        let blur_pad = if shadow_options.blur > 0.0 && shadow_options.blur.is_finite() {
+            (shadow_options.blur * 1.5).ceil().min(4096.0)
+        } else {
+            0.0
+        };
+        let shadow_needed_rect = canvas_rect
+            .translate(-Vector2D::new(
+                shadow_options.offset_x,
+                shadow_options.offset_y,
+            ))
+            .inflate(blur_pad, blur_pad);
+        let needed_rect = canvas_rect.union(&shadow_needed_rect);
+        let Some(shadow_src_rect) = raw_src_rect.intersection(&needed_rect) else {
+            return;
+        };
+        let shadow_src_rect = shadow_src_rect.round_out();
+        if shadow_src_rect.size.width <= 0.0 || shadow_src_rect.size.height <= 0.0 {
+            return;
+        }
+
         let mut new_draw_target = self.create_draw_target_for_shadow(&shadow_src_rect.cast());
         let shadow_transform = transform
             .then(&Transform2D::identity().pre_translate(-shadow_src_rect.origin.to_vector()));
-        draw_shadow_source(&mut new_draw_target, shadow_transform);
+        let scratch_composition = CompositionOptions {
+            alpha: composition_options.alpha,
+            composition_operation: CompositionOrBlending::Composition(CompositionStyle::SourceOver),
+        };
+        draw_shadow_source(&mut new_draw_target, shadow_transform, scratch_composition);
         self.draw_target.draw_surface_with_shadow(
             new_draw_target.surface(),
             &Point2D::new(
@@ -403,15 +432,15 @@ impl<DrawTarget: GenericDrawTarget> CanvasData<DrawTarget> {
 
     /// Push a clip to the draw target to respect the non-repeating bound (either x, y, or both)
     /// of the given pattern.
-    fn maybe_bound_shape_with_pattern<F>(
-        &mut self,
+    fn maybe_bound_draw_target_with_pattern<F>(
+        draw_target: &mut DrawTarget,
         style: FillOrStrokeStyle,
         composition_options: CompositionOptions,
         path_bound_box: &Rect<f64>,
         transform: Transform2D<f64>,
         draw_shape: F,
     ) where
-        F: FnOnce(&mut Self, FillOrStrokeStyle),
+        F: FnOnce(&mut DrawTarget, FillOrStrokeStyle),
     {
         let x_bound = style.x_bound();
         let y_bound = style.y_bound();
@@ -421,7 +450,7 @@ impl<DrawTarget: GenericDrawTarget> CanvasData<DrawTarget> {
             CompositionOrBlending::Composition(CompositionStyle::Clear)
         ) || (x_bound.is_none() && y_bound.is_none())
         {
-            draw_shape(self, style);
+            draw_shape(draw_target, style);
             return;
         }
         let rect = Rect::from_size(Size2D::new(
@@ -430,9 +459,9 @@ impl<DrawTarget: GenericDrawTarget> CanvasData<DrawTarget> {
         ))
         .cast();
         let rect = transform.outer_transformed_rect(&rect);
-        self.draw_target.push_clip_rect(&rect.cast());
-        draw_shape(self, style);
-        self.draw_target.pop_clip();
+        draw_target.push_clip_rect(&rect.cast());
+        draw_shape(draw_target, style);
+        draw_target.pop_clip();
     }
 
     /// It reads image data from the canvas
@@ -517,6 +546,17 @@ fn write_image<DrawTarget: GenericDrawTarget>(
         composition_options,
         transform,
     );
+}
+
+fn stroke_shadow_margin(line_options: &LineOptions) -> f32 {
+    let base = line_options.width * 0.75;
+    let miter = match line_options.join_style {
+        LineJoinStyle::Miter => {
+            line_options.width * 0.5 * line_options.miter_limit.clamp(1.0, 16.0)
+        },
+        _ => base,
+    };
+    base.max(miter) as f32 + 2.0
 }
 
 pub(crate) trait RectToi32 {

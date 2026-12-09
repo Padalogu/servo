@@ -102,6 +102,22 @@ impl ClientStorageThreadHandle {
         self.sender
             .send(ClientStorageThreadMessage::Estimate { origin, sender })
     }
+
+    pub fn estimate_details(
+        &self,
+        origin: ImmutableOrigin,
+        sender: GenericCallback<Result<ClientStorageEstimate, String>>,
+    ) -> SendResult {
+        self.sender
+            .send(ClientStorageThreadMessage::EstimateDetails { origin, sender })
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, Deserialize, MallocSizeOf, PartialEq, Eq, Serialize)]
+pub struct ClientStorageEstimate {
+    pub usage: u64,
+    pub quota: u64,
+    pub indexed_db: u64,
 }
 
 impl From<ClientStorageThreadHandle> for GenericSender<ClientStorageThreadMessage> {
@@ -268,6 +284,10 @@ pub enum ClientStorageThreadMessage {
     Estimate {
         origin: ImmutableOrigin,
         sender: GenericCallback<Result<(u64, u64), String>>,
+    },
+    EstimateDetails {
+        origin: ImmutableOrigin,
+        sender: GenericCallback<Result<ClientStorageEstimate, String>>,
     },
     Exit(GenericSender<()>),
 }

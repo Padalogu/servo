@@ -88,4 +88,8 @@ impl SpecificCSSRule for CSSSupportsRule {
         let guard = self.css_condition_rule.shared_lock().read();
         self.supports_rule.borrow().to_css_string(&guard).into()
     }
+
+    fn deparent_children(&self) {
+        self.css_condition_rule.deparent_children();
+    }
 }

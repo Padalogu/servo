@@ -13,10 +13,9 @@ use xml5ever::buffer_queue::BufferQueue;
 use xml5ever::tokenizer::XmlTokenizer;
 use xml5ever::tree_builder::XmlTreeBuilder;
 
-use crate::dom::bindings::inheritance::Castable;
-use crate::dom::bindings::root::{Dom, DomRoot};
+use crate::dom::bindings::root::Dom;
 use crate::dom::document::Document;
-use crate::dom::html::htmlscriptelement::HTMLScriptElement;
+use crate::dom::html::htmlscriptelement::RootedScriptElement;
 use crate::dom::node::Node;
 use crate::dom::servoparser::{ParsingAlgorithm, Sink};
 
@@ -44,15 +43,15 @@ impl Tokenizer {
         Tokenizer { inner: tok }
     }
 
-    pub(crate) fn feed(&self, input: &BufferQueue) -> TokenizerResult<DomRoot<HTMLScriptElement>> {
+    pub(crate) fn feed(&self, input: &BufferQueue) -> TokenizerResult<RootedScriptElement> {
         loop {
             match self.inner.run(input) {
                 TokenizerResult::Done => return TokenizerResult::Done,
                 TokenizerResult::Script(handle) => {
                     // Apparently the parser can sometimes create <script> elements without a namespace, resulting
-                    // in them not being HTMLScriptElements.
-                    if let Some(script) = handle.downcast::<HTMLScriptElement>() {
-                        return TokenizerResult::Script(DomRoot::from_ref(script));
+                    // in them not being HTMLScriptElements or SVGScriptElements.
+                    if let Some(script) = RootedScriptElement::from_node(&handle) {
+                        return TokenizerResult::Script(script);
                     }
                 },
                 TokenizerResult::EncodingIndicator(encoding) => {

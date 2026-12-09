@@ -1379,13 +1379,14 @@ fn invoke(
             _ => return,
         };
         *event.type_.borrow_mut() = legacy_type;
+        rooted!(&in(cx) let legacy_listeners = segment.invocation_target.get_listeners_for(&event.type_()));
 
         // Step 9.3 Inner invoke with event, listeners, phase, invocationTargetInShadowTree,
         // and legacyOutputDidListenersThrowFlag if given.
         inner_invoke(
             cx,
             event,
-            &listeners,
+            &legacy_listeners,
             phase,
             invocation_target_in_shadow_tree,
             timeline_window,
@@ -1444,6 +1445,23 @@ fn inner_invoke(
         let Some(compiled_listener) = &*compiled_listener else {
             continue;
         };
+
+        // Skip listener if currentTarget's relevant Document is not fully active.
+        let is_target_fully_active = if let Some(node) = event_target.downcast::<Node>() {
+            let doc = node.owner_doc();
+            if doc.has_browsing_context() {
+                doc.is_fully_active()
+            } else {
+                doc.window().Document().is_fully_active()
+            }
+        } else if let Some(window) = event_target.global().downcast::<Window>() {
+            window.Document().is_fully_active()
+        } else {
+            true
+        };
+        if !is_target_fully_active {
+            continue;
+        }
 
         // Step 2.6 Let global be listener callback’s associated realm’s global object.
         let global = compiled_listener.associated_global();

@@ -18,14 +18,16 @@ use style::properties::ComputedValues;
 use style::properties::longhands::backface_visibility::computed_value::T as BackfaceVisiblity;
 use style::properties::longhands::box_sizing::computed_value::T as BoxSizing;
 use style::properties::longhands::column_span::computed_value::T as ColumnSpan;
+use style::properties::longhands::flex_direction::computed_value::T as FlexDirection;
+use style::properties::longhands::flex_wrap::computed_value::T as FlexWrap;
 use style::properties::style_structs::Border;
 use style::servo::selector_parser::PseudoElement;
 use style::values::CSSFloat;
 use style::values::computed::basic_shape::ClipPath;
 use style::values::computed::image::Image as ComputedImageLayer;
 use style::values::computed::{
-    BorderSideWidth, BorderStyle, Color, Inset, ItemPlacement, LengthPercentage, Margin,
-    SelfAlignment, TextWrapMode, WhiteSpaceCollapse,
+    BorderSideWidth, BorderStyle, Color, ContainerType, Inset, ItemPlacement, LengthPercentage,
+    Margin, SelfAlignment, TextWrapMode, WhiteSpaceCollapse,
 };
 use style::values::generics::box_::Perspective;
 use style::values::generics::position::{GenericAspectRatio, PreferredRatio};
@@ -45,6 +47,23 @@ use crate::geom::{
 use crate::sizing::{Size, Sizes};
 use crate::table::TableLayoutStyle;
 use crate::{ContainingBlock, IndefiniteContainingBlock};
+
+fn is_display_eligible_for_size_containment(
+    display: stylo::Display,
+    fragment_flags: FragmentFlags,
+) -> bool {
+    match display.outside() {
+        stylo::DisplayOutside::None | stylo::DisplayOutside::InternalTable => return false,
+        _ => {},
+    }
+    match display.inside() {
+        stylo::DisplayInside::Table => false,
+        stylo::DisplayInside::Flow if display.outside() == stylo::DisplayOutside::Inline => {
+            fragment_flags.intersects(FragmentFlags::IS_REPLACED | FragmentFlags::IS_WIDGET)
+        },
+        _ => true,
+    }
+}
 
 #[derive(Clone, Copy, Eq, PartialEq)]
 pub(crate) enum Display {
@@ -352,6 +371,8 @@ pub(crate) trait ComputedValuesExt {
     fn effective_z_index(&self, fragment_flags: FragmentFlags) -> i32;
     fn effective_overflow(&self, fragment_flags: FragmentFlags) -> AxesOverflow;
     fn used_transform_style(&self, fragment_flags: FragmentFlags) -> ComputedTransformStyle;
+    fn contains_inline_size(&self, fragment_flags: FragmentFlags) -> bool;
+    fn contains_block_size(&self, fragment_flags: FragmentFlags) -> bool;
     fn establishes_block_formatting_context(&self, fragment_flags: FragmentFlags) -> bool;
     fn establishes_stacking_context(&self, fragment_flags: FragmentFlags) -> bool;
     fn establishes_scroll_container(&self, fragment_flags: FragmentFlags) -> bool;
@@ -741,6 +762,20 @@ impl ComputedValuesExt for ComputedValues {
         box_style.transform_style
     }
 
+    fn contains_inline_size(&self, fragment_flags: FragmentFlags) -> bool {
+        let box_style = self.get_box();
+        box_style.get_container_type().is_size_container_type() &&
+            is_display_eligible_for_size_containment(box_style.display, fragment_flags)
+    }
+
+    fn contains_block_size(&self, fragment_flags: FragmentFlags) -> bool {
+        let box_style = self.get_box();
+        box_style
+            .get_container_type()
+            .intersects(ContainerType::SIZE) &&
+            is_display_eligible_for_size_containment(box_style.display, fragment_flags)
+    }
+
     /// Return true if this style is a normal block and establishes
     /// a new block formatting context.
     ///
@@ -769,7 +804,10 @@ impl ComputedValuesExt for ComputedValues {
             return true;
         }
 
-        // TODO: We need to handle CSS Contain here.
+        if self.get_box().get_container_type().is_size_container_type() {
+            return true;
+        }
+
         false
     }
 
@@ -1149,12 +1187,38 @@ impl ComputedValuesExt for ComputedValues {
         let inline_end_direction = self.writing_mode.inline_end_physical_side();
         let block_end_direction = self.writing_mode.block_end_physical_side();
 
-        let rightward = inline_end_direction == PhysicalSide::Right ||
+        let mut rightward = inline_end_direction == PhysicalSide::Right ||
             block_end_direction == PhysicalSide::Right;
-        let downward = inline_end_direction == PhysicalSide::Bottom ||
+        let mut downward = inline_end_direction == PhysicalSide::Bottom ||
             block_end_direction == PhysicalSide::Bottom;
 
-        // TODO(stevennovaryo): We should consider the flex-container's CSS (e.g. flow-direction: column-reverse).
+        if self.get_box().display.inside() == stylo::DisplayInside::Flex {
+            let flex_direction = self.slow_clone_flex_direction();
+            let flex_wrap = self.get_position().flex_wrap;
+            let main_axis_is_column = matches!(
+                flex_direction,
+                FlexDirection::Column | FlexDirection::ColumnReverse
+            );
+            let main_axis_is_vertical = main_axis_is_column == self.writing_mode.is_horizontal();
+            if matches!(
+                flex_direction,
+                FlexDirection::RowReverse | FlexDirection::ColumnReverse
+            ) {
+                if main_axis_is_vertical {
+                    downward = !downward;
+                } else {
+                    rightward = !rightward;
+                }
+            }
+            if flex_wrap == FlexWrap::WRAP_REVERSE {
+                if main_axis_is_vertical {
+                    rightward = !rightward;
+                } else {
+                    downward = !downward;
+                }
+            }
+        }
+
         OverflowDirection {
             rightward,
             downward,

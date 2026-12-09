@@ -23,7 +23,9 @@ use style::properties::ComputedValues;
 use style_traits::CSSPixel;
 use webrender_api::{FontInstanceKey, ImageKey};
 
-use super::{BaseFragment, BoxFragment, HoistedSharedFragment, PositioningFragment, Tag};
+use super::{
+    BaseFragment, BoxFragment, FragmentFlags, HoistedSharedFragment, PositioningFragment, Tag,
+};
 use crate::SharedStyle;
 use crate::cell::{ArcRefCell, RefOrAtomicRef};
 use crate::flow::inline::text_run::SharedTextRunData;
@@ -199,10 +201,11 @@ impl Fragment {
         self.retrieve_box_fragment().map_or_else(
             || self.scrollable_overflow_for_parent(),
             |box_fragment| {
-                box_fragment.offset_by_cumulative_content_offset(
-                    &box_fragment.with_style().scrollable_overflow(),
-                    layout_thread.into(),
-                )
+                let mut overflow = box_fragment.with_style().scrollable_overflow();
+                if box_fragment.is_table_wrapper() {
+                    overflow = overflow.union(&box_fragment.border_rect());
+                }
+                box_fragment.offset_by_cumulative_content_offset(&overflow, layout_thread.into())
             },
         )
     }
@@ -326,6 +329,18 @@ impl Fragment {
             // so we need to include it in the dimension of the table wrapper box.
             let mut rect = fragment.border_rect();
             rect.origin = PhysicalPoint::zero();
+            rect
+        } else if fragment.base.flags.intersects(FragmentFlags::IS_INPUT_ELEMENT) {
+            // `<input>` clips to the content box edge in the inline axis.
+            let mut rect = fragment.padding_rect();
+            rect.origin = PhysicalPoint::new(fragment.border.left, fragment.border.top);
+            if fragment.style().writing_mode.is_horizontal() {
+                rect.origin.x += fragment.padding.left;
+                rect.size.width = fragment.content_rect().size.width;
+            } else {
+                rect.origin.y += fragment.padding.top;
+                rect.size.height = fragment.content_rect().size.height;
+            }
             rect
         } else {
             let mut rect = fragment.padding_rect();

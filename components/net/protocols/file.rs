@@ -9,6 +9,7 @@ use std::pin::Pin;
 
 use headers::{ContentLength, ContentRange, ContentType, HeaderMapExt, Range};
 use http::Method;
+use net_traits::filemanager_thread::RelativePos;
 use net_traits::request::Request;
 use net_traits::response::{Response, ResponseBody};
 use net_traits::{NetworkError, ResourceFetchTiming};
@@ -56,11 +57,17 @@ impl ProtocolHandler for FileProtocolHander {
 
                 let range_header = request.headers.typed_get::<Range>();
                 let is_range_request = range_header.is_some();
-                let Ok(range) = get_range_request_bounds(range_header, file_size.unwrap_or(0))
-                    .get_final(file_size)
-                else {
-                    range_not_satisfiable_error(&mut response);
-                    return Box::pin(ready(response));
+                let range = if is_range_request {
+                    let Ok(range) =
+                        get_range_request_bounds(range_header, file_size.unwrap_or(0))
+                            .get_final(file_size)
+                    else {
+                        range_not_satisfiable_error(&mut response);
+                        return Box::pin(ready(response));
+                    };
+                    range
+                } else {
+                    RelativePos::from_opts(Some(0), None)
                 };
                 let mut reader = BufReader::with_capacity(FILE_CHUNK_SIZE, file);
                 if reader.seek(SeekFrom::Start(range.start as u64)).is_err() {

@@ -492,6 +492,8 @@ pub struct AuxiliaryWebViewCreationRequest {
     pub opener_webview_id: WebViewId,
     /// The pipeline opener browsing context.
     pub opener_pipeline_id: PipelineId,
+    /// Whether the auxiliary browsing context should be isolated via `noopener`.
+    pub noopener: bool,
     /// Sender for the constellation’s response to our request.
     pub response_sender: GenericSender<Option<AuxiliaryWebViewCreationResponse>>,
 }
@@ -505,6 +507,8 @@ pub struct AuxiliaryWebViewCreationResponse {
     pub new_pipeline_id: PipelineId,
     /// The [`UserContentManagerId`] for this new auxiliary browsing context.
     pub user_content_manager_id: Option<UserContentManagerId>,
+    /// The identifier of the browsing context group containing the new webview.
+    pub browsing_context_group_id: u64,
 }
 
 /// Specifies the information required to load an iframe.
@@ -635,8 +639,8 @@ pub enum KeyboardScroll {
 #[derive(Debug, Deserialize, Serialize)]
 pub enum ScreenshotReadinessResponse {
     /// The Pipeline associated with this response, is ready for a screenshot at the
-    /// provided [`Epoch`].
-    Ready(Epoch),
+    /// provided [`Epoch`] and request generation.
+    Ready(Epoch, u64),
     /// The Pipeline associated with this response is no longer active and should be
     /// ignored for the purposes of the screenshot.
     NoLongerActive,
@@ -766,6 +770,18 @@ pub enum ScriptToConstellationMessage {
         usize,
         GenericSender<Option<BrowsingContextId>>,
     ),
+    /// Get the child browsing context ID matching a target name for a given browsing context.
+    GetChildBrowsingContextIdByName(
+        BrowsingContextId,
+        String,
+        GenericSender<Option<BrowsingContextId>>,
+    ),
+    /// Update the target name of a browsing context.
+    SetBrowsingContextName(BrowsingContextId, String),
+    /// Update whether a browsing context has disowned its opener.
+    SetOpenerDisowned(BrowsingContextId, bool),
+    /// Get the browsing context group ID and whether a webview is auxiliary.
+    GetWebViewGroupInfo(WebViewId, GenericSender<Option<(u64, bool)>>),
     /// Get the origin of the document corresponding to the given pipeline
     GetDocumentOrigin(PipelineId, GenericSender<Option<OriginSnapshot>>),
     /// If the document corresponding to the given pipeline is fully active
@@ -785,6 +801,12 @@ pub enum ScriptToConstellationMessage {
     /// A new load has been requested, with an option to replace the current entry once loaded
     /// instead of adding a new entry.
     LoadUrl(LoadData, NavigationHistoryBehavior, TargetSnapshotParams),
+    /// Navigate another browsing context (e.g. cross-origin `location.href = ...` / `location.replace(...)`).
+    NavigateBrowsingContext {
+        target_browsing_context_id: BrowsingContextId,
+        load_data: LoadData,
+        history_handling: NavigationHistoryBehavior,
+    },
     /// Abort loading after sending a LoadUrl message.
     AbortLoadUrl,
     /// Post a message to the currently active window of a given browsing context.

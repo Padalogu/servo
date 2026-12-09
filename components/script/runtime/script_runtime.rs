@@ -418,12 +418,10 @@ unsafe extern "C" fn content_security_policy_allows(
                                 parameter_args_vec
                                     .push(TrustedScriptOrString::String(DOMString::new()));
                             }
-                        } else if value.is_string() {
-                            // We don't need to know the specific string, only that it is untrusted
+                        } else {
+                            // We don't need to know the non-object value, only that it is untrusted.
                             parameter_args_vec
                                 .push(TrustedScriptOrString::String(DOMString::new()));
-                        } else {
-                            unreachable!();
                         }
                     }
 

@@ -4,9 +4,10 @@
 
 use std::time::{Duration, SystemTime};
 
-use net::cookie::ServoCookie;
+use net::cookie::{CookieRequestContext, SameSiteContext, ServoCookie};
 use net::cookie_storage::CookieStorage;
 use net_traits::CookieSource;
+use net_traits::pub_domains::Site;
 use servo_url::ServoUrl;
 use time::macros::datetime;
 
@@ -187,6 +188,106 @@ fn test_cookie_host_prefix() {
     let url = &ServoUrl::parse("https://example.com").unwrap();
     let cookie = cookie::Cookie::parse("__Host-SID=12345; Secure; Path=/").unwrap();
     assert!(ServoCookie::new_wrapped(cookie, url, CookieSource::HTTP).is_some());
+
+    let cookie = cookie::Cookie::parse("__Host-SID=12345; Secure; Path=").unwrap();
+    assert!(ServoCookie::new_wrapped(cookie, url, CookieSource::HTTP).is_none());
+
+    let cookie = cookie::Cookie::parse("__Host-SID=12345; Secure; Path").unwrap();
+    assert!(ServoCookie::new_wrapped(cookie, url, CookieSource::HTTP).is_none());
+}
+
+#[test]
+fn test_cookie_http_and_host_http_prefixes() {
+    let https_url = &ServoUrl::parse("https://example.com/cookies/").unwrap();
+    let http_url = &ServoUrl::parse("http://example.com/cookies/").unwrap();
+
+    // __Http- requires both Secure and HttpOnly.
+    assert!(
+        ServoCookie::from_cookie_string("__Http-a=1; Path=/", https_url, CookieSource::NonHTTP)
+            .is_none()
+    );
+    assert!(
+        ServoCookie::from_cookie_string(
+            "__Http-a=1; Secure; Path=/",
+            https_url,
+            CookieSource::NonHTTP
+        )
+        .is_none()
+    );
+    assert!(
+        ServoCookie::from_cookie_string(
+            "__Http-a=1; Path=/; HttpOnly",
+            https_url,
+            CookieSource::HTTP
+        )
+        .is_none()
+    );
+    assert!(
+        ServoCookie::from_cookie_string(
+            "__Http-a=1; Secure; Path=/",
+            https_url,
+            CookieSource::HTTP
+        )
+        .is_none()
+    );
+    assert!(
+        ServoCookie::from_cookie_string(
+            "__Http-a=1; Secure; Path=/; HttpOnly",
+            http_url,
+            CookieSource::HTTP
+        )
+        .is_none()
+    );
+    assert!(
+        ServoCookie::from_cookie_string(
+            "__Http-a=1; Secure; Path=/cookies/; HttpOnly",
+            https_url,
+            CookieSource::HTTP
+        )
+        .is_some()
+    );
+
+    // __Host-Http- requires Secure, HttpOnly, host-only, and explicit Path=/.
+    assert!(
+        ServoCookie::from_cookie_string(
+            "__Host-Http-a=1; Secure; Path=/",
+            https_url,
+            CookieSource::NonHTTP
+        )
+        .is_none()
+    );
+    assert!(
+        ServoCookie::from_cookie_string(
+            "__Host-Http-a=1; Secure; Path=/",
+            https_url,
+            CookieSource::HTTP
+        )
+        .is_none()
+    );
+    assert!(
+        ServoCookie::from_cookie_string(
+            "__Host-Http-a=1; Secure; Path=/cookies/; HttpOnly",
+            https_url,
+            CookieSource::HTTP
+        )
+        .is_none()
+    );
+    assert!(
+        ServoCookie::from_cookie_string(
+            "__Host-Http-a=1; Secure; Path=/; Domain=example.com; HttpOnly",
+            https_url,
+            CookieSource::HTTP
+        )
+        .is_none()
+    );
+    assert!(
+        ServoCookie::from_cookie_string(
+            "__Host-Http-a=1; Secure; Path=/; HttpOnly",
+            https_url,
+            CookieSource::HTTP
+        )
+        .is_some()
+    );
 }
 
 fn delay_to_ensure_different_timestamp() {
@@ -683,4 +784,275 @@ fn test_samesite_none_and_partitioned_require_secure_and_roundtrip() {
     assert_eq!(cookies[0].value(), "abc");
     assert_eq!(cookies[0].same_site(), Some(cookie::SameSite::None));
     assert_eq!(cookies[0].partitioned(), Some(true));
+}
+
+#[test]
+fn test_cookie_size_limit_and_oversized_cleanup() {
+    let https_url = ServoUrl::parse("https://www.youtube.com/shorts").unwrap();
+
+    // Exact 4096-byte name + value is accepted (3 + 4093 = 4096).
+    let at_limit = format!("st1={}; Path=/; Secure", "a".repeat(4093));
+    let valid_cookie =
+        ServoCookie::from_cookie_string(&at_limit, &https_url, CookieSource::HTTP)
+            .expect("4096-byte cookie should be accepted");
+
+    // 4097-byte name + value is rejected per RFC 6265bis §5.6 (3 + 4094 = 4097).
+    let over_limit = format!("st2={}; Path=/; Secure", "b".repeat(4094));
+    assert!(
+        ServoCookie::from_cookie_string(&over_limit, &https_url, CookieSource::HTTP).is_none(),
+        "4097-byte cookie must be rejected by ServoCookie::from_cookie_string"
+    );
+
+    // CookieStorage::push also guards against directly constructed oversized cookies.
+    let raw_over = cookie::Cookie::parse(format!("ST-big={}", "x".repeat(5000))).unwrap();
+    let oversized_wrapped = ServoCookie {
+        cookie: raw_over,
+        host_only: false,
+        persistent: false,
+        creation_time: std::time::SystemTime::now(),
+        last_access: std::time::SystemTime::now(),
+        expiry_time: None,
+        partition_key: None,
+    };
+    let mut storage = CookieStorage::new(150);
+    storage.push(valid_cookie.clone(), &https_url, CookieSource::HTTP);
+    storage.push(oversized_wrapped, &https_url, CookieSource::HTTP);
+    let stored: Vec<_> = storage
+        .cookies_data_for_url(&https_url, CookieSource::HTTP)
+        .collect();
+    assert_eq!(stored.len(), 1);
+    assert_eq!(stored[0].name(), "st1");
+
+    // Persisted jars containing a legacy oversized cookie are purged by remove_oversized_cookies().
+    let dir = tempfile::tempdir().expect("tempdir");
+    servo_base::write_json_to_file(&storage, dir.path(), "cookie_jar.json");
+    let jar_path = dir.path().join("cookie_jar.json");
+    let raw_json = std::fs::read_to_string(&jar_path).expect("read cookie_jar.json");
+    let big_blob = "y".repeat(6000);
+    let poisoned_json = raw_json.replace(&"a".repeat(4093), &big_blob);
+    std::fs::write(&jar_path, poisoned_json).expect("write poisoned cookie_jar.json");
+    let mut poisoned = CookieStorage::new(150);
+    servo_base::read_json_from_file(&mut poisoned, dir.path(), "cookie_jar.json");
+    assert!(poisoned.remove_oversized_cookies());
+    assert!(!poisoned.remove_oversized_cookies());
+    assert_eq!(poisoned.cookies_for_url(&https_url, CookieSource::HTTP), None);
+}
+
+#[test]
+fn test_samesite_retrieval_and_default_lax() {
+    let url = ServoUrl::parse("https://example.test/a").unwrap();
+    let mut storage = CookieStorage::new(150);
+
+    for header in [
+        "strict=1; SameSite=Strict; Path=/",
+        "lax=1; SameSite=Lax; Path=/",
+        "default=1; Path=/",
+        "none=1; SameSite=None; Secure; Path=/",
+    ] {
+        let cookie = ServoCookie::from_cookie_string(header, &url, CookieSource::HTTP).unwrap();
+        storage.push(cookie, &url, CookieSource::HTTP);
+    }
+
+    let strict_ctx = CookieRequestContext {
+        same_site: SameSiteContext::Strict,
+        ..Default::default()
+    };
+    let lax_ctx = CookieRequestContext {
+        same_site: SameSiteContext::Lax,
+        ..Default::default()
+    };
+    let cross_ctx = CookieRequestContext {
+        same_site: SameSiteContext::CrossSite,
+        ..Default::default()
+    };
+
+    let strict_names: Vec<String> = storage
+        .cookies_data_for_url_with_context(&url, CookieSource::HTTP, &strict_ctx)
+        .map(|c| c.name().to_owned())
+        .collect();
+    assert_eq!(strict_names.len(), 4);
+    assert!(strict_names.contains(&"strict".to_owned()));
+    assert!(strict_names.contains(&"lax".to_owned()));
+    assert!(strict_names.contains(&"default".to_owned()));
+    assert!(strict_names.contains(&"none".to_owned()));
+
+    let lax_names: Vec<String> = storage
+        .cookies_data_for_url_with_context(&url, CookieSource::HTTP, &lax_ctx)
+        .map(|c| c.name().to_owned())
+        .collect();
+    assert!(!lax_names.contains(&"strict".to_owned()));
+    assert!(lax_names.contains(&"lax".to_owned()));
+    assert!(lax_names.contains(&"default".to_owned()));
+    assert!(lax_names.contains(&"none".to_owned()));
+
+    assert_eq!(
+        storage
+            .cookies_for_url_with_context(&url, CookieSource::HTTP, &cross_ctx)
+            .as_deref(),
+        Some("none=1")
+    );
+}
+
+#[test]
+fn test_samesite_set_cookie_respects_allow_set_same_site() {
+    let url = ServoUrl::parse("https://example.test/a").unwrap();
+    let cross_subresource_ctx = CookieRequestContext {
+        same_site: SameSiteContext::CrossSite,
+        allow_set_same_site: false,
+        ..Default::default()
+    };
+    let cross_top_post_ctx = CookieRequestContext {
+        same_site: SameSiteContext::CrossSite,
+        allow_set_same_site: true,
+        ..Default::default()
+    };
+
+    assert!(
+        ServoCookie::from_cookie_string_with_context(
+            "s=1; SameSite=Strict",
+            &url,
+            CookieSource::HTTP,
+            &cross_subresource_ctx,
+        )
+        .is_none()
+    );
+    assert!(
+        ServoCookie::from_cookie_string_with_context(
+            "l=1; SameSite=Lax",
+            &url,
+            CookieSource::HTTP,
+            &cross_subresource_ctx,
+        )
+        .is_none()
+    );
+    assert!(
+        ServoCookie::from_cookie_string_with_context(
+            "d=1",
+            &url,
+            CookieSource::HTTP,
+            &cross_subresource_ctx,
+        )
+        .is_none()
+    );
+    assert!(
+        ServoCookie::from_cookie_string_with_context(
+            "n=1; SameSite=None; Secure",
+            &url,
+            CookieSource::HTTP,
+            &cross_subresource_ctx,
+        )
+        .is_some()
+    );
+
+    assert!(
+        ServoCookie::from_cookie_string_with_context(
+            "s=1; SameSite=Strict",
+            &url,
+            CookieSource::HTTP,
+            &cross_top_post_ctx,
+        )
+        .is_some()
+    );
+    assert!(
+        ServoCookie::from_cookie_string_with_context(
+            "d=1",
+            &url,
+            CookieSource::HTTP,
+            &cross_top_post_ctx,
+        )
+        .is_some()
+    );
+}
+
+#[test]
+fn test_partitioned_cookie_storage_isolation_and_removal() {
+    let target_url = ServoUrl::parse("https://third.test/api").unwrap();
+    let top_a = Site::from_origin(&ServoUrl::parse("https://alpha.test/").unwrap().origin());
+    let top_b = Site::from_origin(&ServoUrl::parse("https://beta.test/").unwrap().origin());
+    let top_c = Site::from_origin(&ServoUrl::parse("https://gamma.test/").unwrap().origin());
+
+    let ctx_a = CookieRequestContext {
+        same_site: SameSiteContext::CrossSite,
+        allow_set_same_site: false,
+        partition_key: Some(top_a.clone()),
+        enforce_partition: true,
+    };
+    let ctx_b = CookieRequestContext {
+        same_site: SameSiteContext::CrossSite,
+        allow_set_same_site: false,
+        partition_key: Some(top_b.clone()),
+        enforce_partition: true,
+    };
+    let ctx_c = CookieRequestContext {
+        same_site: SameSiteContext::CrossSite,
+        allow_set_same_site: false,
+        partition_key: Some(top_c),
+        enforce_partition: true,
+    };
+
+    let mut storage = CookieStorage::new(150);
+
+    for (ctx, val) in [(&ctx_a, "fromA"), (&ctx_b, "fromB")] {
+        let cookie = ServoCookie::from_cookie_string_with_context(
+            &format!("shared={val}; Secure; SameSite=None; Partitioned; Path=/"),
+            &target_url,
+            CookieSource::HTTP,
+            ctx,
+        )
+        .unwrap();
+        storage.push(cookie, &target_url, CookieSource::HTTP);
+    }
+    let unpartitioned = ServoCookie::from_cookie_string_with_context(
+        "shared=global; Secure; SameSite=None; Path=/",
+        &target_url,
+        CookieSource::HTTP,
+        &ctx_a,
+    )
+    .unwrap();
+    storage.push(unpartitioned, &target_url, CookieSource::HTTP);
+
+    let vals_a: Vec<String> = storage
+        .cookies_data_for_url_with_context(&target_url, CookieSource::HTTP, &ctx_a)
+        .map(|c| c.value().to_owned())
+        .collect();
+    assert_eq!(vals_a.len(), 2);
+    assert!(vals_a.contains(&"fromA".to_owned()));
+    assert!(vals_a.contains(&"global".to_owned()));
+
+    let vals_b: Vec<String> = storage
+        .cookies_data_for_url_with_context(&target_url, CookieSource::HTTP, &ctx_b)
+        .map(|c| c.value().to_owned())
+        .collect();
+    assert_eq!(vals_b.len(), 2);
+    assert!(vals_b.contains(&"fromB".to_owned()));
+    assert!(vals_b.contains(&"global".to_owned()));
+
+    let vals_c: Vec<String> = storage
+        .cookies_data_for_url_with_context(&target_url, CookieSource::HTTP, &ctx_c)
+        .map(|c| c.value().to_owned())
+        .collect();
+    assert_eq!(vals_c, vec!["global".to_owned()]);
+
+    // Updating partition A must only replace partition A's entry, leaving partition B untouched.
+    let updated_a = ServoCookie::from_cookie_string_with_context(
+        "shared=fromA2; Secure; SameSite=None; Partitioned; Path=/",
+        &target_url,
+        CookieSource::HTTP,
+        &ctx_a,
+    )
+    .unwrap();
+    storage.push(updated_a, &target_url, CookieSource::HTTP);
+
+    let vals_a_after: Vec<String> = storage
+        .cookies_data_for_url_with_context(&target_url, CookieSource::HTTP, &ctx_a)
+        .map(|c| c.value().to_owned())
+        .collect();
+    assert!(vals_a_after.contains(&"fromA2".to_owned()));
+    assert!(!vals_a_after.contains(&"fromA".to_owned()));
+
+    let vals_b_after: Vec<String> = storage
+        .cookies_data_for_url_with_context(&target_url, CookieSource::HTTP, &ctx_b)
+        .map(|c| c.value().to_owned())
+        .collect();
+    assert!(vals_b_after.contains(&"fromB".to_owned()));
 }

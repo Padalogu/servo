@@ -36,4 +36,6 @@ interface CSSFontFaceDescriptors : CSSStyleDeclaration {
   readonly attribute /* [LegacyNullToEmptyString] */ CSSOMString descent-override;
   readonly attribute /* [LegacyNullToEmptyString] */ CSSOMString lineGapOverride;
   readonly attribute /* [LegacyNullToEmptyString] */ CSSOMString line-gap-override;
+  readonly attribute /* [LegacyNullToEmptyString] */ CSSOMString sizeAdjust;
+  readonly attribute /* [LegacyNullToEmptyString] */ CSSOMString size-adjust;
 };

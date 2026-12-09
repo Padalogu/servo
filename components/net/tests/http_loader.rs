@@ -31,13 +31,13 @@ use hyper::{Request as HyperRequest, Response as HyperResponse};
 use net::cookie::ServoCookie;
 use net::cookie_storage::CookieStorage;
 use net::fetch::methods::{self};
-use net::http_loader::{determine_requests_referrer, serialize_origin};
+use net::http_loader::{determine_requests_referrer, redact_servo_url_for_log, serialize_origin};
 use net::resource_thread::AuthCacheEntry;
 use net::test::DECODER_BUFFER_SIZE;
 use net_traits::blob_url_store::UrlWithBlobClaim;
 use net_traits::http_status::HttpStatus;
 use net_traits::request::{
-    CredentialsMode, Destination, Referrer, Request, RequestBuilder, RequestMode,
+    CacheMode, CredentialsMode, Destination, Referrer, Request, RequestBuilder, RequestMode,
     TraversableForUserPrompts, create_request_body_with_content,
 };
 use net_traits::response::{Response, ResponseBody};
@@ -2191,4 +2191,791 @@ fn test_set_default_accept_includes_webp_for_images() {
         !accept.contains("image/avif"),
         "Accept header must not advertise unsupported image/avif, got {accept}"
     );
+}
+
+#[test]
+fn test_sec_fetch_site_user_initiated_navigation() {
+    let observed_sites = Arc::new(Mutex::new(Vec::new()));
+    let observed_sites_post = observed_sites.clone();
+    let post_handler =
+        move |request: HyperRequest<Incoming>,
+              response: &mut HyperResponse<BoxBody<Bytes, hyper::Error>>| {
+            let site = request
+                .headers()
+                .get("sec-fetch-site")
+                .and_then(|v| v.to_str().ok())
+                .map(str::to_owned);
+            observed_sites_post.lock().push(site);
+            *response.body_mut() = make_body(b"ok".to_vec());
+        };
+    let (post_server, post_url) = make_server(post_handler);
+
+    let redirect_target = post_url.clone();
+    let observed_sites_pre = observed_sites.clone();
+    let pre_handler =
+        move |request: HyperRequest<Incoming>,
+              response: &mut HyperResponse<BoxBody<Bytes, hyper::Error>>| {
+            let site = request
+                .headers()
+                .get("sec-fetch-site")
+                .and_then(|v| v.to_str().ok())
+                .map(str::to_owned);
+            observed_sites_pre.lock().push(site);
+            response.headers_mut().insert(
+                header::LOCATION,
+                HeaderValue::from_str(&redirect_target.to_string()).unwrap(),
+            );
+            *response.status_mut() = StatusCode::FOUND;
+        };
+    let (pre_server, pre_url) = make_server(pre_handler);
+
+    // User-initiated navigation sends Sec-Fetch-Site: none even across multi-origin redirects.
+    let mut builder = RequestBuilder::new(None, pre_url.clone(), Referrer::NoReferrer)
+        .method(Method::GET)
+        .destination(Destination::Document)
+        .mode(RequestMode::Navigate)
+        .origin(mock_origin())
+        .pipeline_id(Some(TEST_PIPELINE_ID))
+        .policy_container(Default::default());
+    builder.user_initiated_navigation = true;
+    let response = fetch(builder.build(), None);
+    assert!(response.actual_response().status.code().is_success());
+    assert_eq!(
+        *observed_sites.lock(),
+        vec![Some("none".to_string()), Some("none".to_string())]
+    );
+    observed_sites.lock().clear();
+
+    // User-initiated navigation with pre-populated multi-origin url_list still sends none.
+    let cross_origin = UrlWithBlobClaim::from_url_without_having_claimed_blob(
+        ServoUrl::parse("http://cross-site.example/").unwrap(),
+    );
+    let mut builder = RequestBuilder::new(None, post_url.clone(), Referrer::NoReferrer)
+        .method(Method::GET)
+        .destination(Destination::Document)
+        .mode(RequestMode::Navigate)
+        .origin(mock_origin())
+        .url_list(vec![cross_origin, post_url.clone()])
+        .pipeline_id(Some(TEST_PIPELINE_ID))
+        .policy_container(Default::default());
+    builder.user_initiated_navigation = true;
+    let response = fetch(builder.build(), None);
+    assert!(response.actual_response().status.code().is_success());
+    assert_eq!(*observed_sites.lock(), vec![Some("none".to_string())]);
+    observed_sites.lock().clear();
+
+    // Without user_initiated_navigation, same-origin sends same-origin and cross-origin sends cross-site.
+    let request = RequestBuilder::new(None, post_url.clone(), Referrer::NoReferrer)
+        .method(Method::GET)
+        .destination(Destination::Document)
+        .mode(RequestMode::Navigate)
+        .origin(post_url.clone().origin())
+        .pipeline_id(Some(TEST_PIPELINE_ID))
+        .policy_container(Default::default())
+        .build();
+    let response = fetch(request, None);
+    assert!(response.actual_response().status.code().is_success());
+    assert_eq!(
+        *observed_sites.lock(),
+        vec![Some("same-origin".to_string())]
+    );
+    observed_sites.lock().clear();
+
+    let request = RequestBuilder::new(None, post_url.clone(), Referrer::NoReferrer)
+        .method(Method::GET)
+        .destination(Destination::Document)
+        .mode(RequestMode::Navigate)
+        .origin(mock_origin())
+        .pipeline_id(Some(TEST_PIPELINE_ID))
+        .policy_container(Default::default())
+        .build();
+    let response = fetch(request, None);
+    assert!(response.actual_response().status.code().is_success());
+    assert_eq!(*observed_sites.lock(), vec![Some("cross-site".to_string())]);
+
+    let _ = pre_server.close();
+    let _ = post_server.close();
+}
+
+#[test]
+fn test_redact_servo_url_for_log() {
+    let url = ServoUrl::parse(
+        "https://alice:s3cr3t@signaler-pa.googleapis.com:8443/punctual/multi-watch/channel?gsessionid=secret#frag",
+    )
+    .unwrap();
+    assert_eq!(
+        redact_servo_url_for_log(&url),
+        "https://signaler-pa.googleapis.com:8443/punctual/multi-watch/channel"
+    );
+
+    let default_port = ServoUrl::parse("https://accounts.google.com:443/v3/signin?tok=1").unwrap();
+    assert_eq!(
+        redact_servo_url_for_log(&default_port),
+        "https://accounts.google.com/v3/signin"
+    );
+}
+
+#[test]
+fn test_sec_fetch_user_omitted_on_iframe_navigation() {
+    let observed_dest = Arc::new(Mutex::new(None::<String>));
+    let observed_user = Arc::new(Mutex::new(None::<String>));
+    let dest_handle = observed_dest.clone();
+    let user_handle = observed_user.clone();
+    let (server, url) = make_server(
+        move |req: HyperRequest<Incoming>, _: &mut HyperResponse<BoxBody<Bytes, hyper::Error>>| {
+            *dest_handle.lock() = req
+                .headers()
+                .get("sec-fetch-dest")
+                .and_then(|v| v.to_str().ok())
+                .map(str::to_owned);
+            *user_handle.lock() = req
+                .headers()
+                .get("sec-fetch-user")
+                .and_then(|v| v.to_str().ok())
+                .map(str::to_owned);
+        },
+    );
+
+    let request = RequestBuilder::new(None, url.clone(), Referrer::NoReferrer)
+        .method(Method::GET)
+        .destination(Destination::IFrame)
+        .mode(RequestMode::Navigate)
+        .origin(mock_origin())
+        .pipeline_id(Some(TEST_PIPELINE_ID))
+        .policy_container(Default::default())
+        .build();
+    let response = fetch(request, None);
+    assert!(response.actual_response().status.code().is_success());
+    assert_eq!(observed_dest.lock().as_deref(), Some("iframe"));
+    assert_eq!(*observed_user.lock(), None);
+
+    let _ = server.close();
+}
+
+#[test]
+fn test_set_cookie_response_persists_cookie_jar_in_background() {
+    let temp_dir = tempfile::tempdir().unwrap();
+    let (server, url) = make_server(
+        move |_: HyperRequest<Incoming>,
+              response: &mut HyperResponse<BoxBody<Bytes, hyper::Error>>| {
+            response.headers_mut().append(
+                header::SET_COOKIE,
+                HeaderValue::from_static("sid=abc123; Path=/; Max-Age=3600"),
+            );
+        },
+    );
+
+    let mut context = new_fetch_context(None, None);
+    Arc::get_mut(&mut context.state)
+        .expect("unique HttpState in fresh FetchContext")
+        .config_dir = Some(temp_dir.path().to_path_buf());
+
+    let request = RequestBuilder::new(None, url.clone(), Referrer::NoReferrer)
+        .method(Method::GET)
+        .destination(Destination::Document)
+        .mode(RequestMode::Navigate)
+        .credentials_mode(CredentialsMode::Include)
+        .origin(mock_origin())
+        .pipeline_id(Some(TEST_PIPELINE_ID))
+        .policy_container(Default::default())
+        .build();
+    let response = fetch_with_context(request, &mut context);
+    assert!(response.actual_response().status.code().is_success());
+
+    let cookie_jar_path = temp_dir.path().join("cookie_jar.json");
+    let deadline = Instant::now() + Duration::from_millis(1500);
+    while !cookie_jar_path.exists() && Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(25));
+    }
+    assert!(
+        cookie_jar_path.exists(),
+        "expected cookie_jar.json to persist asynchronously after Set-Cookie"
+    );
+
+    let mut reloaded = CookieStorage::new(150);
+    servo_base::read_json_from_file(&mut reloaded, temp_dir.path(), "cookie_jar.json");
+    assert_eq!(
+        reloaded.cookies_for_url(&url, CookieSource::HTTP).as_deref(),
+        Some("sid=abc123")
+    );
+
+    let _ = server.close();
+}
+
+#[test]
+fn test_delete_cookies_for_sites_purges_host_and_domain_cookies_and_persists() {
+    use hyper_serde::Serde;
+    use net::connector::CACertificates;
+    use net::protocols::ProtocolRegistry;
+    use net::resource_thread::new_core_resource_thread;
+    use net_traits::CoreResourceMsg;
+    use profile_traits::mem::ProfilerChan as MemProfilerChan;
+    use profile_traits::time::ProfilerChan;
+    use servo_base::generic_channel;
+
+    let temp_dir = tempfile::tempdir().unwrap();
+    let (tx, _rx) = generic_channel::channel().unwrap();
+    let (mtx, _mrx) = generic_channel::channel().unwrap();
+    let (resource_thread, _private_resource_thread) = new_core_resource_thread(
+        None,
+        ProfilerChan(Some(tx)),
+        MemProfilerChan(mtx),
+        crate::create_generic_embedder_proxy(),
+        Some(temp_dir.path().to_path_buf()),
+        CACertificates::Default,
+        false,
+        Arc::new(ProtocolRegistry::default()),
+    );
+
+    let host_url = ServoUrl::parse("https://accounts.example.com/signin").unwrap();
+    let domain_url = ServoUrl::parse("https://www.example.com/").unwrap();
+    let other_url = ServoUrl::parse("https://other.example.org/").unwrap();
+
+    let host_cookie =
+        CookiePair::parse("__Host-GAPS=poisoned; Secure; Path=/; Max-Age=3600").unwrap();
+    let domain_cookie =
+        CookiePair::parse("sid=alive; Domain=example.com; Path=/; Max-Age=3600").unwrap();
+    let other_cookie =
+        CookiePair::parse("keep=yes; Domain=other.example.org; Path=/; Max-Age=3600").unwrap();
+
+    for (url, cookie) in [
+        (&host_url, host_cookie),
+        (&domain_url, domain_cookie),
+        (&other_url, other_cookie),
+    ] {
+        let (done_tx, done_rx) = generic_channel::channel().unwrap();
+        resource_thread
+            .send(CoreResourceMsg::SetCookieForUrl(
+                url.clone(),
+                Serde(cookie),
+                CookieSource::HTTP,
+                Some(done_tx),
+            ))
+            .unwrap();
+        done_rx.recv().unwrap();
+    }
+
+    // Passing subdomain ("accounts.example.com") should still clear registered site "example.com".
+    let (del_tx, del_rx) = generic_channel::channel().unwrap();
+    resource_thread
+        .send(CoreResourceMsg::DeleteCookiesForSites(
+            vec!["accounts.example.com".to_owned()],
+            del_tx,
+        ))
+        .unwrap();
+    del_rx.recv().unwrap();
+
+    for check_url in [&host_url, &domain_url] {
+        let (get_tx, get_rx) = generic_channel::channel().unwrap();
+        resource_thread
+            .send(CoreResourceMsg::GetCookieStringForUrl(
+                check_url.clone(),
+                get_tx,
+                CookieSource::HTTP,
+            ))
+            .unwrap();
+        assert_eq!(get_rx.recv().unwrap(), None);
+    }
+
+    let (other_tx, other_rx) = generic_channel::channel().unwrap();
+    resource_thread
+        .send(CoreResourceMsg::GetCookieStringForUrl(
+            other_url.clone(),
+            other_tx,
+            CookieSource::HTTP,
+        ))
+        .unwrap();
+    assert_eq!(other_rx.recv().unwrap().as_deref(), Some("keep=yes"));
+
+    // Verify synchronous disk persistence purged example.com entries cleanly.
+    let mut reloaded = CookieStorage::new(150);
+    servo_base::read_json_from_file(&mut reloaded, temp_dir.path(), "cookie_jar.json");
+    assert_eq!(reloaded.cookies_for_url(&host_url, CookieSource::HTTP), None);
+    assert_eq!(reloaded.cookies_for_url(&domain_url, CookieSource::HTTP), None);
+    assert_eq!(
+        reloaded
+            .cookies_for_url(&other_url, CookieSource::HTTP)
+            .as_deref(),
+        Some("keep=yes")
+    );
+
+    let (exit_tx, exit_rx) = generic_channel::oneshot().unwrap();
+    resource_thread.send(CoreResourceMsg::Exit(exit_tx)).unwrap();
+    exit_rx.recv().unwrap();
+}
+
+#[test]
+fn test_http_loader_retries_stale_keepalive_eof() {
+    use std::io::{Read, Write};
+    use std::net::TcpListener;
+    use std::sync::atomic::AtomicUsize;
+
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    let url = ServoUrl::parse(&format!("http://127.0.0.1:{}/retry-eof", addr.port())).unwrap();
+    let req_count = Arc::new(AtomicUsize::new(0));
+    let req_count_srv = Arc::clone(&req_count);
+
+    let handle = std::thread::spawn(move || {
+        // Connection 1: serve first request with keep-alive, then drop on second request EOF.
+        let (mut stream1, _) = listener.accept().unwrap();
+        let mut buf = [0u8; 4096];
+        let mut read_total = 0;
+        loop {
+            let n = stream1.read(&mut buf[read_total..]).unwrap();
+            if n == 0 {
+                break;
+            }
+            read_total += n;
+            if buf[..read_total].windows(4).any(|w| w == b"\r\n\r\n") {
+                break;
+            }
+        }
+        req_count_srv.fetch_add(1, Ordering::SeqCst);
+        stream1
+            .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 5\r\nConnection: keep-alive\r\n\r\nfirst")
+            .unwrap();
+        stream1.flush().unwrap();
+
+        // Wait for pooled request #2 to arrive, then drop without sending a response (EOF).
+        let mut byte = [0u8; 1];
+        let _ = stream1.read(&mut byte);
+        drop(stream1);
+
+        // Connection 2: accept retry connection and serve "second".
+        let (mut stream2, _) = listener.accept().unwrap();
+        let mut read_total2 = 0;
+        loop {
+            let n = stream2.read(&mut buf[read_total2..]).unwrap();
+            if n == 0 {
+                break;
+            }
+            read_total2 += n;
+            if buf[..read_total2].windows(4).any(|w| w == b"\r\n\r\n") {
+                break;
+            }
+        }
+        req_count_srv.fetch_add(1, Ordering::SeqCst);
+        stream2
+            .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 6\r\nConnection: close\r\n\r\nsecond")
+            .unwrap();
+        stream2.flush().unwrap();
+    });
+
+    let mut context = new_fetch_context(None, None);
+    let make_req = || {
+        RequestBuilder::new(
+            None,
+            UrlWithBlobClaim::from_url_without_having_claimed_blob(url.clone()),
+            Referrer::NoReferrer,
+        )
+        .method(Method::GET)
+            .destination(Destination::Document)
+            .mode(RequestMode::Navigate)
+            .credentials_mode(CredentialsMode::Include)
+            .origin(mock_origin())
+            .pipeline_id(Some(TEST_PIPELINE_ID))
+            .policy_container(Default::default())
+            .build()
+    };
+
+    let resp1 = fetch_with_context(make_req(), &mut context);
+    assert_eq!(resp1.status.code(), StatusCode::OK);
+    let body1 = match &*resp1.body.lock() {
+        ResponseBody::Done(b) => b.clone(),
+        other => panic!("unexpected body1 state: {other:?}"),
+    };
+    assert_eq!(body1, b"first");
+
+    let resp2 = fetch_with_context(make_req(), &mut context);
+    assert_eq!(resp2.status.code(), StatusCode::OK);
+    let body2 = match &*resp2.body.lock() {
+        ResponseBody::Done(b) => b.clone(),
+        other => panic!("unexpected body2 state: {other:?}"),
+    };
+    assert_eq!(body2, b"second");
+    assert_eq!(req_count.load(Ordering::SeqCst), 2);
+
+    handle.join().unwrap();
+}
+
+#[test]
+fn cache_control_only_if_cached_returns_504_on_cache_miss() {
+    let url = ServoUrl::parse("http://127.0.0.1:9/uncached-only-if-cached").unwrap();
+    let mut context = new_fetch_context(None, None);
+
+    let mut headers = HeaderMap::new();
+    headers.insert(
+        header::CACHE_CONTROL,
+        HeaderValue::from_static("only-if-cached"),
+    );
+    let req_header_only = RequestBuilder::new(
+        Some(TEST_WEBVIEW_ID),
+        UrlWithBlobClaim::new(url.clone(), None),
+        Referrer::NoReferrer,
+    )
+    .method(Method::GET)
+    .destination(Destination::Document)
+    .mode(RequestMode::SameOrigin)
+    .origin(url.origin())
+    .pipeline_id(Some(TEST_PIPELINE_ID))
+    .policy_container(Default::default())
+    .headers(headers)
+    .build();
+
+    let resp_504 = fetch_with_context(req_header_only, &mut context);
+    assert!(!resp_504.is_network_error());
+    assert_eq!(resp_504.status.code(), StatusCode::GATEWAY_TIMEOUT);
+
+    let req_mode_only = RequestBuilder::new(
+        Some(TEST_WEBVIEW_ID),
+        UrlWithBlobClaim::new(url.clone(), None),
+        Referrer::NoReferrer,
+    )
+    .method(Method::GET)
+    .destination(Destination::Document)
+    .mode(RequestMode::SameOrigin)
+    .cache_mode(CacheMode::OnlyIfCached)
+    .origin(url.origin())
+    .pipeline_id(Some(TEST_PIPELINE_ID))
+    .policy_container(Default::default())
+    .build();
+
+    let resp_err = fetch_with_context(req_mode_only, &mut context);
+    assert_eq!(resp_err.get_network_error(), Some(&NetworkError::CacheError));
+}
+
+#[tokio::test]
+async fn hyper_connect_timeout_preserves_timed_out_reason_for_neterror_and_trace() {
+    use std::pin::Pin;
+    use std::task::{Context as TaskContext, Poll};
+
+    use http_body_util::Empty;
+    use hyper_util::client::legacy::Client;
+    use hyper_util::rt::{TokioExecutor, TokioIo};
+    use net::connector::ConnectionError;
+    use net::http_loader::classify_hyper_client_error;
+    use tokio::net::TcpStream;
+    use tower::Service;
+
+    #[derive(Clone, Copy)]
+    enum FailureKind {
+        TimedOut,
+        Refused,
+    }
+
+    #[derive(Clone)]
+    struct MockFailingConnector(FailureKind);
+
+    impl Service<http::Uri> for MockFailingConnector {
+        type Response = TokioIo<TcpStream>;
+        type Error = ConnectionError;
+        type Future = Pin<
+            Box<dyn std::future::Future<Output = Result<Self::Response, Self::Error>> + Send>,
+        >;
+
+        fn poll_ready(&mut self, _cx: &mut TaskContext<'_>) -> Poll<Result<(), Self::Error>> {
+            Poll::Ready(Ok(()))
+        }
+
+        fn call(&mut self, _uri: http::Uri) -> Self::Future {
+            let kind = self.0;
+            Box::pin(async move {
+                let io_err = match kind {
+                    FailureKind::TimedOut => {
+                        let elapsed =
+                            tokio::time::timeout(Duration::from_millis(1), std::future::pending::<()>())
+                                .await
+                                .unwrap_err();
+                        std::io::Error::new(std::io::ErrorKind::TimedOut, elapsed)
+                    },
+                    FailureKind::Refused => std::io::Error::new(
+                        std::io::ErrorKind::ConnectionRefused,
+                        "connection refused",
+                    ),
+                };
+                Err(ConnectionError::ProxyError(Box::new(
+                    ConnectionError::HttpError(Box::new(io_err)),
+                )))
+            })
+        }
+    }
+
+    let timeout_client: Client<_, Empty<Bytes>> =
+        Client::builder(TokioExecutor::new()).build(MockFailingConnector(FailureKind::TimedOut));
+    let timeout_err = timeout_client
+        .get(http::Uri::from_static("http://127.0.0.1:9/"))
+        .await
+        .expect_err("mock timeout connector must fail");
+
+    let (net_err, trace_err) = classify_hyper_client_error(
+        &timeout_err,
+        NetworkError::from_hyper_error(&timeout_err, None),
+        Duration::from_secs(15),
+    );
+    match net_err {
+        NetworkError::HttpError(ref reason) => {
+            let lower = reason.to_ascii_lowercase();
+            assert!(
+                lower.contains("timed out"),
+                "expected connect timeout reason to contain 'timed out' for neterror.html, got {reason:?}"
+            );
+        },
+        other => panic!("expected HttpError, got {other:?}"),
+    }
+    assert!(
+        trace_err.to_ascii_lowercase().contains("timed out"),
+        "expected trace error to contain 'timed out', got {trace_err:?}"
+    );
+
+    let refused_client: Client<_, Empty<Bytes>> =
+        Client::builder(TokioExecutor::new()).build(MockFailingConnector(FailureKind::Refused));
+    let refused_err = refused_client
+        .get(http::Uri::from_static("http://127.0.0.1:9/"))
+        .await
+        .expect_err("mock refused connector must fail");
+    let (refused_net_err, _) = classify_hyper_client_error(
+        &refused_err,
+        NetworkError::from_hyper_error(&refused_err, None),
+        Duration::from_secs(15),
+    );
+    match refused_net_err {
+        NetworkError::HttpError(ref reason) => {
+            assert!(
+                reason.contains("ConnectionRefused") || reason.contains("connection refused"),
+                "expected detailed connection refused reason instead of bare Connect, got {reason:?}"
+            );
+            assert!(
+                !reason.to_ascii_lowercase().contains("timed out"),
+                "non-timeout error should not report timed out: {reason:?}"
+            );
+        },
+        other => panic!("expected HttpError, got {other:?}"),
+    }
+
+    let ssl_preserved = classify_hyper_client_error(
+        &refused_err,
+        NetworkError::SslValidation("cert failed".into(), vec![1, 2, 3]),
+        Duration::from_secs(15),
+    );
+    assert_eq!(
+        ssl_preserved.0,
+        NetworkError::SslValidation("cert failed".into(), vec![1, 2, 3])
+    );
+}
+
+#[test]
+fn test_http_loader_samesite_send_and_set_enforcement() {
+    let observed_cookies: Arc<Mutex<Vec<Option<String>>>> = Arc::new(Mutex::new(Vec::new()));
+    let observed_handle = observed_cookies.clone();
+
+    let handler = move |request: HyperRequest<Incoming>,
+                        response: &mut HyperResponse<BoxBody<Bytes, hyper::Error>>| {
+        let cookie_hdr = request
+            .headers()
+            .get(header::COOKIE)
+            .and_then(|v| v.to_str().ok())
+            .map(str::to_owned);
+        observed_handle.lock().push(cookie_hdr);
+
+        match request.uri().path() {
+            "/set-top-post" => {
+                response.headers_mut().insert(
+                    header::SET_COOKIE,
+                    HeaderValue::from_static("top_strict=1; SameSite=Strict; Path=/"),
+                );
+            },
+            "/set-cross-sub" => {
+                response.headers_mut().insert(
+                    header::SET_COOKIE,
+                    HeaderValue::from_static("blocked_lax=1; SameSite=Lax; Path=/"),
+                );
+            },
+            _ => {},
+        }
+        *response.body_mut() = make_body(b"ok".to_vec());
+    };
+    let (server, url) = make_server(handler);
+
+    let mut context = new_fetch_context(None, None);
+    {
+        let mut cookie_jar = context.state.cookie_jar.write();
+        for header in [
+            "s=1; SameSite=Strict; Path=/",
+            "l=1; SameSite=Lax; Path=/",
+            "d=1; Path=/",
+        ] {
+            let cookie = ServoCookie::from_cookie_string(header, &url, CookieSource::HTTP).unwrap();
+            cookie_jar.push(cookie, &url, CookieSource::HTTP);
+        }
+    }
+
+    // 1. Same-site subresource sends Strict, Lax, and default cookies.
+    let req_same_site = RequestBuilder::new(None, url.clone(), Referrer::NoReferrer)
+        .method(Method::GET)
+        .body(None)
+        .destination(Destination::None)
+        .origin(url.origin())
+        .pipeline_id(Some(TEST_PIPELINE_ID))
+        .credentials_mode(CredentialsMode::Include)
+        .policy_container(Default::default())
+        .build();
+    let _ = fetch_with_context(req_same_site, &mut context);
+
+    // 2. Cross-site top-level GET sends Lax and default, not Strict.
+    let req_cross_top_get = RequestBuilder::new(None, url.clone(), Referrer::NoReferrer)
+        .method(Method::GET)
+        .body(None)
+        .destination(Destination::Document)
+        .origin(mock_origin())
+        .pipeline_id(Some(TEST_PIPELINE_ID))
+        .credentials_mode(CredentialsMode::Include)
+        .policy_container(Default::default())
+        .build();
+    let _ = fetch_with_context(req_cross_top_get, &mut context);
+
+    // 3. Cross-site top-level POST sends no Lax/Strict cookies, but CAN set SameSite=Strict.
+    let top_post_url = url.join("/set-top-post").unwrap();
+    let req_cross_top_post = RequestBuilder::new(None, top_post_url, Referrer::NoReferrer)
+        .method(Method::POST)
+        .body(None)
+        .destination(Destination::Document)
+        .origin(mock_origin())
+        .pipeline_id(Some(TEST_PIPELINE_ID))
+        .credentials_mode(CredentialsMode::Include)
+        .policy_container(Default::default())
+        .build();
+    let _ = fetch_with_context(req_cross_top_post, &mut context);
+
+    // 4. Cross-site subresource GET sends no Lax/Strict cookies, and CANNOT set SameSite=Lax.
+    let cross_sub_url = url.join("/set-cross-sub").unwrap();
+    let req_cross_sub = RequestBuilder::new(None, cross_sub_url, Referrer::NoReferrer)
+        .method(Method::GET)
+        .body(None)
+        .destination(Destination::None)
+        .origin(mock_origin())
+        .pipeline_id(Some(TEST_PIPELINE_ID))
+        .credentials_mode(CredentialsMode::Include)
+        .policy_container(Default::default())
+        .build();
+    let _ = fetch_with_context(req_cross_sub, &mut context);
+
+    let _ = server.close();
+
+    let sent = observed_cookies.lock();
+    assert_eq!(sent.len(), 4);
+
+    let same_parts: Vec<&str> = sent[0].as_deref().unwrap().split("; ").collect();
+    assert_eq!(same_parts.len(), 3);
+    assert!(same_parts.contains(&"s=1"));
+    assert!(same_parts.contains(&"l=1"));
+    assert!(same_parts.contains(&"d=1"));
+
+    let lax_parts: Vec<&str> = sent[1].as_deref().unwrap().split("; ").collect();
+    assert_eq!(lax_parts.len(), 2);
+    assert!(!lax_parts.contains(&"s=1"));
+    assert!(lax_parts.contains(&"l=1"));
+    assert!(lax_parts.contains(&"d=1"));
+
+    assert_eq!(sent[2], None);
+    assert_eq!(sent[3], None);
+
+    let mut cookie_jar = context.state.cookie_jar.write();
+    let stored = cookie_jar.cookies_for_url(&url, CookieSource::HTTP).unwrap();
+    let stored_parts: Vec<&str> = stored.split("; ").collect();
+    assert!(stored_parts.contains(&"top_strict=1"));
+    assert!(!stored_parts.contains(&"blocked_lax=1"));
+}
+
+#[test]
+fn test_cookie_context_ipc_partition_and_samesite_isolation() {
+    use hyper_serde::Serde;
+    use net::connector::CACertificates;
+    use net::protocols::ProtocolRegistry;
+    use net::resource_thread::new_core_resource_thread;
+    use net_traits::pub_domains::Site;
+    use net_traits::{CookieContext, CoreResourceMsg};
+    use profile_traits::mem::ProfilerChan as MemProfilerChan;
+    use profile_traits::time::ProfilerChan;
+    use servo_base::generic_channel;
+
+    let (tx, _rx) = generic_channel::channel().unwrap();
+    let (mtx, _mrx) = generic_channel::channel().unwrap();
+    let (resource_thread, _private_resource_thread) = new_core_resource_thread(
+        None,
+        ProfilerChan(Some(tx)),
+        MemProfilerChan(mtx),
+        crate::create_generic_embedder_proxy(),
+        None,
+        CACertificates::Default,
+        false,
+        Arc::new(ProtocolRegistry::default()),
+    );
+
+    let subresource_url = ServoUrl::parse("https://embed.example.test/page").unwrap();
+    let top_a = Site::from_origin(&ServoUrl::parse("https://alpha.example/").unwrap().origin());
+    let top_b = Site::from_origin(&ServoUrl::parse("https://beta.example/").unwrap().origin());
+
+    let same_site_top_a = CookieContext {
+        is_cross_site: false,
+        partition_key: Some(top_a.clone()),
+        enforce_partition: true,
+    };
+    let cross_site_top_a = CookieContext {
+        is_cross_site: true,
+        partition_key: Some(top_a.clone()),
+        enforce_partition: true,
+    };
+    let cross_site_top_b = CookieContext {
+        is_cross_site: true,
+        partition_key: Some(top_b),
+        enforce_partition: true,
+    };
+
+    let partitioned_cookie =
+        CookiePair::parse("__Host-pcdom=topA; Secure; Path=/; SameSite=None; Partitioned")
+            .unwrap()
+            .into_owned();
+    let lax_cookie = CookiePair::parse("lax_dom=yes; Secure; Path=/; SameSite=Lax")
+        .unwrap()
+        .into_owned();
+    resource_thread
+        .send(CoreResourceMsg::SetCookiesForUrlWithContext(
+            subresource_url.clone(),
+            vec![Serde(partitioned_cookie), Serde(lax_cookie)],
+            CookieSource::NonHTTP,
+            same_site_top_a.clone(),
+        ))
+        .unwrap();
+
+    let query = |ctx: CookieContext| {
+        let (get_tx, get_rx) = generic_channel::channel().unwrap();
+        resource_thread
+            .send(CoreResourceMsg::GetVersionedCookieStringForUrlWithContext(
+                subresource_url.clone(),
+                get_tx,
+                CookieSource::NonHTTP,
+                ctx,
+            ))
+            .unwrap();
+        get_rx.recv().unwrap().1
+    };
+
+    let got_same = query(same_site_top_a).unwrap_or_default();
+    let same_parts: Vec<&str> = got_same.split("; ").collect();
+    assert!(same_parts.contains(&"__Host-pcdom=topA"), "{got_same}");
+    assert!(same_parts.contains(&"lax_dom=yes"), "{got_same}");
+
+    // Cross-site under the same top-level partition receives the Partitioned cookie, not SameSite=Lax.
+    let got_cross_a = query(cross_site_top_a).unwrap_or_default();
+    let cross_a_parts: Vec<&str> = got_cross_a.split("; ").collect();
+    assert!(cross_a_parts.contains(&"__Host-pcdom=topA"), "{got_cross_a}");
+    assert!(!cross_a_parts.contains(&"lax_dom=yes"), "{got_cross_a}");
+
+    // Different top-level partition does not see topA's partitioned cookie.
+    assert_eq!(query(cross_site_top_b), None);
+
+    let (exit_tx, exit_rx) = generic_channel::oneshot().unwrap();
+    resource_thread.send(CoreResourceMsg::Exit(exit_tx)).unwrap();
+    exit_rx.recv().unwrap();
 }

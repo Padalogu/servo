@@ -25,7 +25,13 @@ pub(crate) enum ScreenshotRequestState {
     WaitingOnScript,
 }
 
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct PipelineScreenshotState {
+    pub min_generation: u64,
+    pub ready_epoch: Option<Epoch>,
+}
+
 pub(crate) struct ScreenshotReadinessRequest {
     pub state: ScreenshotRequestState,
-    pub pipeline_states: FxHashMap<PipelineId, Option<Epoch>>,
+    pub pipeline_states: FxHashMap<PipelineId, PipelineScreenshotState>,
 }

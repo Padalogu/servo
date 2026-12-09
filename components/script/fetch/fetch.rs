@@ -9,6 +9,7 @@ use std::rc::Rc;
 use std::time::Duration;
 
 use bytes::Bytes;
+use http::Method;
 use js::context::JSContext;
 use js::gc::Rootable;
 use js::jsapi::ExceptionStackBehavior;
@@ -281,6 +282,7 @@ fn request_init_from_request(request: NetTraitsRequest, global: &GlobalScope) ->
     builder.id = request.id;
     builder.reload_navigation = request.reload_navigation;
     builder.history_navigation = request.history_navigation;
+    builder.user_initiated_navigation = request.user_initiated_navigation;
     builder
 }
 
@@ -336,6 +338,7 @@ pub(crate) fn Fetch(
         promise: promise.to_traced(),
         response: response.as_traced(),
         locally_aborted: Cell::new(false),
+        is_null_body_method: Cell::new(false),
     });
     let request_object =
         match Request::constructor(cx, global, None, input, init, Some(&fetch_call_state)) {
@@ -348,6 +351,9 @@ pub(crate) fn Fetch(
         };
     // Step 3. Let request be requestObject’s request.
     let request = request_object.request().clone();
+    fetch_call_state
+        .is_null_body_method
+        .set(matches!(request.method, Method::HEAD | Method::CONNECT));
     let request_id = request.id;
 
     // Step 4. If requestObject’s signal is aborted, then:
@@ -588,6 +594,7 @@ pub(crate) struct FetchCallState {
     pub promise: TracedPromise,
     pub response: Dom<Response>,
     pub locally_aborted: Cell<bool>,
+    pub is_null_body_method: Cell<bool>,
 }
 
 impl Rootable for FetchCallState {}
@@ -659,15 +666,24 @@ impl FetchCallState {
                 FetchMetadata::Unfiltered(m) => {
                     fill_headers_with_metadata(cx, &self.response, m.into());
                     self.response.set_type(cx, DOMResponseType::Default);
+                    if self.is_null_body_method.get() || self.response.has_null_body_status() {
+                        self.response.clear_body();
+                    }
                 },
                 FetchMetadata::Filtered { filtered, .. } => match filtered {
                     FilteredMetadata::Basic(m) => {
                         fill_headers_with_metadata(cx, &self.response, m);
                         self.response.set_type(cx, DOMResponseType::Basic);
+                        if self.is_null_body_method.get() || self.response.has_null_body_status() {
+                            self.response.clear_body();
+                        }
                     },
                     FilteredMetadata::Cors(m) => {
                         fill_headers_with_metadata(cx, &self.response, m);
                         self.response.set_type(cx, DOMResponseType::Cors);
+                        if self.is_null_body_method.get() || self.response.has_null_body_status() {
+                            self.response.clear_body();
+                        }
                     },
                     FilteredMetadata::Opaque => {
                         self.response.set_type(cx, DOMResponseType::Opaque);
@@ -898,7 +914,10 @@ pub(crate) trait RequestWithGlobalScope {
 }
 
 impl RequestWithGlobalScope for RequestBuilder {
-    fn with_global_scope(self, global: &GlobalScope) -> Self {
+    fn with_global_scope(mut self, global: &GlobalScope) -> Self {
+        if self.target_webview_id.is_none() {
+            self.target_webview_id = global.webview_id();
+        }
         self.client(global.request_client(None))
             .pipeline_id(Some(global.pipeline_id()))
     }

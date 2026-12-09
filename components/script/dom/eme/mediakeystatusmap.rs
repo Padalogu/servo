@@ -51,6 +51,14 @@ impl MediaKeyStatusMap {
                 entries.push((kid, status));
             }
         }
+        entries.sort_by(|(a, _), (b, _)| a.cmp(b));
+    }
+
+    pub(crate) fn clear(&self) -> bool {
+        let mut entries = self.entries.borrow_mut();
+        let had_entries = !entries.is_empty();
+        entries.clear();
+        had_entries
     }
 
     pub(crate) fn mark_all_released(&self) {

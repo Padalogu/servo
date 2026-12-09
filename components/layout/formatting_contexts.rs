@@ -8,6 +8,7 @@ use layout_api::LayoutNode;
 use malloc_size_of_derive::MallocSizeOf;
 use script::layout_dom::{ServoDangerousStyleElement, ServoLayoutNode};
 use servo_arc::Arc;
+use style::Zero;
 use style::context::SharedStyleContext;
 use style::logical_geometry::LogicalAxis;
 use style::properties::ComputedValues;
@@ -27,7 +28,7 @@ use crate::sizing::{
     self, ComputeInlineContentSizes, ContentSizes, InlineContentSizesResult, LazySize,
     SizeConstraint,
 };
-use crate::style_ext::{AspectRatio, Display, DisplayInside, LayoutStyle};
+use crate::style_ext::{AspectRatio, ComputedValuesExt, Display, DisplayInside, LayoutStyle};
 use crate::table::Table;
 use crate::taffy::TaffyContainer;
 use crate::{
@@ -295,6 +296,15 @@ impl IndependentFormattingContext {
         layout_context: &LayoutContext,
         constraint_space: &ConstraintSpace,
     ) -> InlineContentSizesResult {
+        if self
+            .style()
+            .contains_inline_size(self.base.base_fragment_info.flags)
+        {
+            return InlineContentSizesResult {
+                sizes: ContentSizes::zero(),
+                depends_on_block_constraints: false,
+            };
+        }
         self.base
             .inline_content_sizes(layout_context, constraint_space, &self.contents)
     }
@@ -335,22 +345,44 @@ impl IndependentFormattingContext {
             IndependentFormattingContextContents::Replaced(contents, _) => {
                 // For replaced elements with no ratio, the returned value doesn't matter.
                 let ratio = preferred_aspect_ratio?;
-                let writing_mode = self.style().writing_mode;
-                let natural_sizes = contents.logical_natural_sizes(writing_mode);
+                let flags = self.base.base_fragment_info.flags;
+                let style = self.style();
+                let writing_mode = style.writing_mode;
+                let mut natural_sizes = contents.logical_natural_sizes(writing_mode);
+                if style.contains_inline_size(flags) {
+                    natural_sizes.inline = None;
+                }
+                if style.contains_block_size(flags) {
+                    natural_sizes.block = None;
+                }
                 let (block_size, depends_on_inline_stretch_size) =
                     match (natural_sizes.block, natural_sizes.inline) {
                         (Some(block_size), None) => (block_size, false),
+                        (Some(block_size), Some(inline_size))
+                            if contents.is_svg_vector_replaced() &&
+                                inline_size.is_zero() &&
+                                block_size > Au::zero() =>
+                        {
+                            (block_size, false)
+                        },
                         (_, Some(inline_size)) => (
                             ratio.compute_dependent_size(LogicalAxis::Block, inline_size),
                             false,
                         ),
-                        (None, None) => (
-                            ratio.compute_dependent_size(
-                                LogicalAxis::Block,
-                                inline_stretch_size.unwrap_or_default(),
-                            ),
-                            true,
-                        ),
+                        (None, None) => {
+                            if inline_stretch_size.is_none() &&
+                                !self.style().box_size(writing_mode).inline.is_initial()
+                            {
+                                return None;
+                            }
+                            (
+                                ratio.compute_dependent_size(
+                                    LogicalAxis::Block,
+                                    inline_stretch_size.unwrap_or_default(),
+                                ),
+                                true,
+                            )
+                        },
                     };
                 Some((block_size.into(), depends_on_inline_stretch_size))
             },
@@ -451,7 +483,7 @@ impl IndependentFormattingContext {
         preferred_aspect_ratio: Option<AspectRatio>,
         lazy_block_size: &LazySize,
     ) -> IndependentFormattingContextLayoutResult {
-        match &self.contents {
+        let mut result = match &self.contents {
             IndependentFormattingContextContents::Replaced(replaced, widget) => {
                 let mut replaced_layout = replaced.layout(
                     layout_context,
@@ -492,12 +524,31 @@ impl IndependentFormattingContext {
                 lazy_block_size,
                 Some(&self.base),
             ),
-            IndependentFormattingContextContents::Flex(fc) => fc.layout(
-                layout_context,
-                positioning_context,
-                containing_block_for_children,
-                lazy_block_size,
-            ),
+            IndependentFormattingContextContents::Flex(fc) => {
+                let mut result = fc.layout(
+                    layout_context,
+                    positioning_context,
+                    containing_block_for_children,
+                    lazy_block_size,
+                );
+                if self.style().establishes_scroll_container(self.base.base_fragment_info.flags) {
+                    let writing_mode = self.style().writing_mode;
+                    let layout_style = self.layout_style();
+                    let padding = layout_style
+                        .padding(writing_mode)
+                        .percentages_relative_to(containing_block.size.inline);
+                    let border = layout_style.border_width(writing_mode);
+                    let content_box_block_size =
+                        lazy_block_size.resolve(|| result.content_block_size);
+                    let min_b = -(border.block_start + padding.block_start);
+                    let max_b =
+                        (content_box_block_size + padding.block_end + border.block_end).max(min_b);
+                    let clamp_baseline = |b: Au| b.clamp(min_b, max_b);
+                    result.baselines.first = result.baselines.first.map(clamp_baseline);
+                    result.baselines.last = result.baselines.last.map(clamp_baseline);
+                }
+                result
+            },
             IndependentFormattingContextContents::Grid(fc) => fc.layout(
                 layout_context,
                 positioning_context,
@@ -510,7 +561,14 @@ impl IndependentFormattingContext {
                 containing_block_for_children,
                 containing_block,
             ),
+        };
+        if self
+            .style()
+            .contains_block_size(self.base.base_fragment_info.flags)
+        {
+            result.content_block_size = Au::zero();
         }
+        result
     }
 
     pub(crate) fn layout_and_is_cached(
@@ -628,10 +686,22 @@ impl IndependentFormattingContext {
     ) -> Option<AspectRatio> {
         match &self.contents {
             IndependentFormattingContextContents::Replaced(replaced, _) => {
-                replaced.preferred_aspect_ratio(self.style(), padding_border_sums)
+                let flags = self.base.base_fragment_info.flags;
+                let style = self.style();
+                if style.contains_inline_size(flags) || style.contains_block_size(flags) {
+                    style.preferred_aspect_ratio(None, padding_border_sums)
+                } else {
+                    replaced.preferred_aspect_ratio(style, padding_border_sums)
+                }
             },
-            // TODO: support preferred aspect ratios on non-replaced boxes.
-            _ => None,
+            // CSS Sizing 4: `aspect-ratio` applies to all boxes except inline boxes and internal
+            // table boxes. Keep tables excluded since `is_table` drives table sizing separately.
+            IndependentFormattingContextContents::Table(_) => None,
+            IndependentFormattingContextContents::Flow(_) |
+            IndependentFormattingContextContents::Flex(_) |
+            IndependentFormattingContextContents::Grid(_) => self
+                .style()
+                .preferred_aspect_ratio(None, padding_border_sums),
         }
     }
 

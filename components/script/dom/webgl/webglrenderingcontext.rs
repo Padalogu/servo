@@ -74,6 +74,7 @@ use crate::dom::webgl::validations::tex_image_2d::{
     CommonCompressedTexImage2DValidatorResult, CommonTexImage2DValidator,
     CommonTexImage2DValidatorResult, CompressedTexImage2DValidator,
     CompressedTexSubImage2DValidator, TexImage2DValidator, TexImage2DValidatorResult,
+    TexSubImage2DValidator, TexSubImage2DValidatorResult,
 };
 use crate::dom::webgl::validations::types::TexImageTarget;
 use crate::dom::webgl::vertexarrayobject::{VertexAttribData, VertexAttribPointerKind};
@@ -102,6 +103,27 @@ fn has_invalid_blend_constants(arg1: u32, arg2: u32) -> bool {
         (constants::CONSTANT_COLOR, constants::ONE_MINUS_CONSTANT_ALPHA) => true,
         (_, _) => false,
     }
+}
+
+fn is_webgl_sampler_type(ty: u32) -> bool {
+    matches!(
+        ty,
+        constants::SAMPLER_2D |
+            constants::SAMPLER_CUBE |
+            WebGL2RenderingContextConstants::SAMPLER_3D |
+            WebGL2RenderingContextConstants::SAMPLER_2D_ARRAY |
+            WebGL2RenderingContextConstants::SAMPLER_2D_SHADOW |
+            WebGL2RenderingContextConstants::SAMPLER_2D_ARRAY_SHADOW |
+            WebGL2RenderingContextConstants::SAMPLER_CUBE_SHADOW |
+            WebGL2RenderingContextConstants::INT_SAMPLER_2D |
+            WebGL2RenderingContextConstants::INT_SAMPLER_3D |
+            WebGL2RenderingContextConstants::INT_SAMPLER_CUBE |
+            WebGL2RenderingContextConstants::INT_SAMPLER_2D_ARRAY |
+            WebGL2RenderingContextConstants::UNSIGNED_INT_SAMPLER_2D |
+            WebGL2RenderingContextConstants::UNSIGNED_INT_SAMPLER_3D |
+            WebGL2RenderingContextConstants::UNSIGNED_INT_SAMPLER_CUBE |
+            WebGL2RenderingContextConstants::UNSIGNED_INT_SAMPLER_2D_ARRAY
+    )
 }
 
 pub(crate) fn uniform_get<T, F>(triple: (&WebGLRenderingContext, WebGLProgramId, i32), f: F) -> T
@@ -1070,7 +1092,7 @@ impl WebGLRenderingContext {
                 size.width,
                 size.height,
                 1,
-                format,
+                internal_format,
                 level,
                 Some(data_type)
             )
@@ -1161,6 +1183,15 @@ impl WebGLRenderingContext {
         // See https://www.khronos.org/registry/webgl/specs/latest/2.0/#5.1.6
         if self.webgl_version() == WebGLVersion::WebGL1 &&
             data_type != image_info.data_type().unwrap()
+        {
+            return self.webgl_error(InvalidOperation);
+        }
+
+        if self.webgl_version() == WebGLVersion::WebGL2 &&
+            !image_info
+                .internal_format()
+                .compatible_data_types()
+                .contains(&data_type)
         {
             return self.webgl_error(InvalidOperation);
         }
@@ -1951,22 +1982,15 @@ impl WebGLRenderingContext {
     ) {
         self.with_location(location, |location| {
             match location.type_() {
-                constants::BOOL |
-                constants::INT |
-                constants::SAMPLER_2D |
-                WebGL2RenderingContextConstants::SAMPLER_2D_ARRAY |
-                WebGL2RenderingContextConstants::SAMPLER_3D |
-                constants::SAMPLER_CUBE => {},
+                constants::BOOL | constants::INT => {},
+                ty if is_webgl_sampler_type(ty) => {},
                 _ => return Err(InvalidOperation),
             }
 
             let val = self.uniform_vec_section_int(val, src_offset, src_length, 1, location)?;
 
             match location.type_() {
-                constants::SAMPLER_2D |
-                constants::SAMPLER_CUBE |
-                WebGL2RenderingContextConstants::SAMPLER_2D_ARRAY |
-                WebGL2RenderingContextConstants::SAMPLER_3D => {
+                ty if is_webgl_sampler_type(ty) => {
                     for &v in val
                         .iter()
                         .take(cmp::min(location.size().unwrap_or(1) as usize, val.len()))
@@ -3172,7 +3196,7 @@ impl WebGLRenderingContextMethods<crate::DomTypeHolder> for WebGLRenderingContex
             },
         };
 
-        match (framebuffer_format, internal_format) {
+        match (framebuffer_format.to_unsized(), internal_format) {
             (a, b) if a == b => (),
             (TexFormat::RGBA, TexFormat::RGB) => (),
             (TexFormat::RGBA, TexFormat::Alpha) => (),
@@ -4441,10 +4465,7 @@ impl WebGLRenderingContextMethods<crate::DomTypeHolder> for WebGLRenderingContex
         self.with_location(location, |location| {
             match location.type_() {
                 constants::BOOL | constants::INT => {},
-                constants::SAMPLER_2D |
-                WebGL2RenderingContextConstants::SAMPLER_3D |
-                WebGL2RenderingContextConstants::SAMPLER_2D_ARRAY |
-                constants::SAMPLER_CUBE => {
+                ty if is_webgl_sampler_type(ty) => {
                     if val < 0 || val as u32 >= self.limits.max_combined_texture_image_units {
                         return Err(InvalidValue);
                     }
@@ -4644,11 +4665,7 @@ impl WebGLRenderingContextMethods<crate::DomTypeHolder> for WebGLRenderingContex
             constants::BOOL_VEC4 => {
                 uniform_get(triple, WebGLCommand::GetUniformBool4).to_jsval(cx, rval)
             },
-            constants::INT |
-            constants::SAMPLER_2D |
-            constants::SAMPLER_CUBE |
-            WebGL2RenderingContextConstants::SAMPLER_2D_ARRAY |
-            WebGL2RenderingContextConstants::SAMPLER_3D => {
+            ty if ty == constants::INT || is_webgl_sampler_type(ty) => {
                 rval.set(Int32Value(uniform_get(triple, WebGLCommand::GetUniformInt)))
             },
             constants::INT_VEC2 => {
@@ -5101,10 +5118,9 @@ impl WebGLRenderingContextMethods<crate::DomTypeHolder> for WebGLRenderingContex
         data_type: u32,
         pixels: CustomAutoRooterGuard<Option<ArrayBufferView>>,
     ) -> ErrorResult {
-        let validator = TexImage2DValidator::new(
-            self, target, level, format, width, height, 0, format, data_type,
-        );
-        let TexImage2DValidatorResult {
+        let validator =
+            TexSubImage2DValidator::new(self, target, level, width, height, format, data_type);
+        let TexSubImage2DValidatorResult {
             texture,
             target,
             width,
@@ -5112,7 +5128,6 @@ impl WebGLRenderingContextMethods<crate::DomTypeHolder> for WebGLRenderingContex
             level,
             format,
             data_type,
-            ..
         } = match validator.validate() {
             Ok(result) => result,
             Err(_) => return Ok(()), // NB: The validator sets the correct error for us.
@@ -5204,18 +5219,16 @@ impl WebGLRenderingContextMethods<crate::DomTypeHolder> for WebGLRenderingContex
             None => return Ok(()),
         };
 
-        let validator = TexImage2DValidator::new(
+        let validator = TexSubImage2DValidator::new(
             self,
             target,
             level,
-            format,
             pixels.size().width as i32,
             pixels.size().height as i32,
-            0,
             format,
             data_type,
         );
-        let TexImage2DValidatorResult {
+        let TexSubImage2DValidatorResult {
             texture,
             target,
             level,

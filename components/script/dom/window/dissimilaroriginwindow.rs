@@ -7,7 +7,8 @@
 use dom_struct::dom_struct;
 use js::context::JSContext;
 use js::jsapi::JSObject;
-use js::jsval::UndefinedValue;
+use js::jsval::NullValue;
+use js::realm::CurrentRealm;
 use js::rust::{CustomAutoRooterGuard, HandleValue, MutableHandleValue};
 use script_bindings::interfaces::HasOrigin;
 use servo_base::generic_channel;
@@ -204,9 +205,11 @@ impl DissimilarOriginWindowMethods<crate::DomTypeHolder> for DissimilarOriginWin
     }
 
     /// <https://html.spec.whatwg.org/multipage/#dom-opener>
-    fn Opener(&self, _: &mut JSContext, mut retval: MutableHandleValue) {
-        // TODO: Implement x-origin opener
-        retval.set(UndefinedValue());
+    fn Opener(&self, cx: &mut CurrentRealm, mut retval: MutableHandleValue) {
+        if self.window_proxy.is_browsing_context_discarded() {
+            return retval.set(NullValue());
+        }
+        self.window_proxy.opener(cx, retval);
     }
 
     /// <https://html.spec.whatwg.org/multipage/#dom-opener>

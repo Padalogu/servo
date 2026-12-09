@@ -12,8 +12,9 @@ use sea_query_rusqlite::RusqliteBinder;
 use servo_base::threadpool::ThreadPool;
 use storage_traits::indexeddb::{
     AsyncOperation, AsyncReadOnlyOperation, AsyncReadWriteOperation, AsyncSchemaOperation,
-    BackendError, CreateObjectResult, IndexedDBIndex, IndexedDBKeyRange, IndexedDBKeyType,
-    IndexedDBRecord, IndexedDBTxnMode, KeyPath, PutItemResult,
+    BackendError, CreateIndexStatus, CreateObjectResult, IndexedDBDirection, IndexedDBIndex,
+    IndexedDBKeyRange, IndexedDBKeyType, IndexedDBRecord, IndexedDBRecords, IndexedDBTxnMode,
+    KeyPath, PutItemResult,
 };
 
 use crate::indexeddb::IndexedDBDescription;
@@ -59,6 +60,29 @@ fn range_to_query(range: IndexedDBKeyRange) -> Condition {
         condition = condition.add(part);
     }
     condition
+}
+
+fn range_sql_conditions(range: &IndexedDBKeyRange, col_sql: &str) -> (String, Vec<Vec<u8>>) {
+    if let Some(singleton) = range.as_singleton() {
+        return (format!("{col_sql} = ?"), vec![encoding::serialize(singleton)]);
+    }
+    let mut clauses = Vec::new();
+    let mut params = Vec::new();
+    if let Some(upper) = range.upper.as_ref() {
+        let op = if range.upper_open { "<" } else { "<=" };
+        clauses.push(format!("{col_sql} {op} ?"));
+        params.push(encoding::serialize(upper));
+    }
+    if let Some(lower) = range.lower.as_ref() {
+        let op = if range.lower_open { ">" } else { ">=" };
+        clauses.push(format!("{col_sql} {op} ?"));
+        params.push(encoding::serialize(lower));
+    }
+    if clauses.is_empty() {
+        ("1 = 1".to_owned(), params)
+    } else {
+        (clauses.join(" AND "), params)
+    }
 }
 
 pub struct SqliteEngine {
@@ -135,103 +159,208 @@ impl SqliteEngine {
         Ok(connection)
     }
 
-    fn get(
+    fn index_by_name(
         connection: &Connection,
-        store: object_store_model::Model,
-        key_range: IndexedDBKeyRange,
-    ) -> Result<Option<object_data_model::Model>, Error> {
-        let query = range_to_query(key_range);
-        let (sql, values) = sea_query::Query::select()
-            .from(object_data_model::Column::Table)
-            .columns(vec![
-                object_data_model::Column::ObjectStoreId,
-                object_data_model::Column::Key,
-                object_data_model::Column::Data,
-            ])
-            .and_where(query.and(Expr::col(object_data_model::Column::ObjectStoreId).is(store.id)))
-            .limit(1)
-            .build_rusqlite(SqliteQueryBuilder);
-        connection
-            .prepare(&sql)?
-            .query_one(&*values.as_params(), |row| {
-                object_data_model::Model::try_from(row)
-            })
-            .optional()
+        store_id: i32,
+        index_name: &str,
+    ) -> Result<object_store_index_model::Model, Error> {
+        connection.query_row(
+            "SELECT * FROM object_store_index WHERE object_store_id = ? AND name = ?",
+            params![store_id, index_name],
+            |row| object_store_index_model::Model::try_from(row),
+        )
     }
 
-    fn get_key(
+    fn retrieve_records(
         connection: &Connection,
         store: object_store_model::Model,
-        key_range: IndexedDBKeyRange,
-    ) -> Result<Option<Vec<u8>>, Error> {
-        Self::get(connection, store, key_range).map(|opt| opt.map(|model| model.key))
-    }
-
-    fn get_item(
-        connection: &Connection,
-        store: object_store_model::Model,
-        key_range: IndexedDBKeyRange,
-    ) -> Result<Option<Vec<u8>>, Error> {
-        Self::get(connection, store, key_range).map(|opt| opt.map(|model| model.data))
-    }
-
-    fn get_all(
-        connection: &Connection,
-        store: object_store_model::Model,
+        index_name: Option<&str>,
         key_range: IndexedDBKeyRange,
         count: Option<u32>,
-    ) -> Result<Vec<object_data_model::Model>, Error> {
-        let query = range_to_query(key_range);
-        let mut sql_query = sea_query::Query::select();
-        sql_query
-            .from(object_data_model::Column::Table)
-            .columns(vec![
-                object_data_model::Column::ObjectStoreId,
-                object_data_model::Column::Key,
-                object_data_model::Column::Data,
-            ])
-            .and_where(query.and(Expr::col(object_data_model::Column::ObjectStoreId).is(store.id)));
-        if let Some(count) = count {
-            sql_query.limit(count as u64);
+        direction: IndexedDBDirection,
+    ) -> Result<Vec<IndexedDBRecord>, Error> {
+        let limit = count.and_then(|c| (c > 0).then_some(c as usize));
+
+        if let Some(index_name) = index_name {
+            let index = Self::index_by_name(connection, store.id, index_name)?;
+            let table = if index.unique_index {
+                "unique_index_data"
+            } else {
+                "index_data"
+            };
+            let (range_sql, range_params) = range_sql_conditions(&key_range, "idx.value");
+            let (order_sql, dedupe_unique) = match direction {
+                IndexedDBDirection::Next => ("idx.value ASC, od.key ASC", false),
+                IndexedDBDirection::Prev => ("idx.value DESC, od.key DESC", false),
+                IndexedDBDirection::Nextunique => ("idx.value ASC, od.key ASC", true),
+                IndexedDBDirection::Prevunique => ("idx.value DESC, od.key ASC", true),
+            };
+            let mut sql = format!(
+                "SELECT idx.value, od.key, od.data \
+                 FROM {table} idx \
+                 INNER JOIN object_data od \
+                 ON idx.object_store_id = od.object_store_id AND idx.object_data_key = od.key \
+                 WHERE idx.index_id = ? AND ({range_sql}) \
+                 ORDER BY {order_sql}"
+            );
+            if !dedupe_unique && let Some(limit) = limit {
+                sql.push_str(&format!(" LIMIT {limit}"));
+            }
+            let mut sql_params: Vec<&dyn rusqlite::ToSql> =
+                Vec::with_capacity(1 + range_params.len());
+            sql_params.push(&index.id);
+            for param in &range_params {
+                sql_params.push(param);
+            }
+            let mut stmt = connection.prepare(&sql)?;
+            let rows = stmt.query_map(&*sql_params, |row| {
+                Ok((
+                    row.get::<_, Vec<u8>>(0)?,
+                    row.get::<_, Vec<u8>>(1)?,
+                    row.get::<_, Vec<u8>>(2)?,
+                ))
+            })?;
+            let mut records = Vec::new();
+            let mut last_key: Option<IndexedDBKeyType> = None;
+            for row in rows {
+                let (idx_key_bytes, primary_key_bytes, data) = row?;
+                let key = encoding::deserialize(&idx_key_bytes).unwrap();
+                if dedupe_unique && last_key.as_ref() == Some(&key) {
+                    continue;
+                }
+                last_key = Some(key.clone());
+                let primary_key = encoding::deserialize(&primary_key_bytes).unwrap();
+                records.push(IndexedDBRecord {
+                    key,
+                    primary_key,
+                    value: data,
+                });
+                if let Some(limit) = limit && records.len() >= limit {
+                    break;
+                }
+            }
+            return Ok(records);
         }
-        let (sql, values) = sql_query.build_rusqlite(SqliteQueryBuilder);
+
+        let (range_sql, range_params) = range_sql_conditions(&key_range, "key");
+        let order_sql = match direction {
+            IndexedDBDirection::Next | IndexedDBDirection::Nextunique => "ASC",
+            IndexedDBDirection::Prev | IndexedDBDirection::Prevunique => "DESC",
+        };
+        let mut sql = format!(
+            "SELECT key, data FROM object_data \
+             WHERE object_store_id = ? AND ({range_sql}) \
+             ORDER BY key {order_sql}"
+        );
+        if let Some(limit) = limit {
+            sql.push_str(&format!(" LIMIT {limit}"));
+        }
+        let mut sql_params: Vec<&dyn rusqlite::ToSql> = Vec::with_capacity(1 + range_params.len());
+        sql_params.push(&store.id);
+        for param in &range_params {
+            sql_params.push(param);
+        }
         let mut stmt = connection.prepare(&sql)?;
-        let models = stmt
-            .query_and_then(&*values.as_params(), |row| {
-                object_data_model::Model::try_from(row)
-            })?
-            .collect::<Result<Vec<_>, _>>()?;
-        Ok(models)
+        let rows = stmt.query_and_then(&*sql_params, |row| {
+            let key_bytes: Vec<u8> = row.get(0)?;
+            let data: Vec<u8> = row.get(1)?;
+            let decoded: IndexedDBKeyType = encoding::deserialize(&key_bytes).unwrap();
+            Ok::<_, Error>(IndexedDBRecord {
+                key: decoded.clone(),
+                primary_key: decoded,
+                value: data,
+            })
+        })?;
+        rows.collect()
     }
 
-    fn get_all_keys(
+    fn insert_index_keys_for_row(
         connection: &Connection,
-        store: object_store_model::Model,
-        key_range: IndexedDBKeyRange,
-        count: Option<u32>,
-    ) -> Result<Vec<Vec<u8>>, Error> {
-        Self::get_all(connection, store, key_range, count)
-            .map(|models| models.into_iter().map(|m| m.key).collect())
+        store_id: i32,
+        index: &object_store_index_model::Model,
+        serialized_primary_key: &[u8],
+        keys: Vec<IndexedDBKeyType>,
+    ) -> Result<(), BackendError> {
+        let map_err = |e: Error| BackendError::DbErr(format!("{e:?}"));
+        for index_key in keys {
+            let encoded_index_key = encoding::serialize(&index_key);
+            if index.unique_index {
+                let duplicate: bool = connection
+                    .query_row(
+                        "SELECT EXISTS(SELECT 1 FROM unique_index_data WHERE index_id = ? AND value = ?)",
+                        params![index.id, encoded_index_key],
+                        |row| row.get(0),
+                    )
+                    .map_err(map_err)?;
+                if duplicate {
+                    return Err(BackendError::Constraint);
+                }
+                connection
+                    .execute(
+                        "INSERT INTO unique_index_data (index_id, value, object_store_id, object_data_key, value_locale) VALUES (?, ?, ?, ?, NULL)",
+                        params![index.id, encoded_index_key, store_id, serialized_primary_key],
+                    )
+                    .map_err(map_err)?;
+            } else {
+                connection
+                    .execute(
+                        "INSERT OR IGNORE INTO index_data (index_id, value, object_data_key, object_store_id, value_locale) VALUES (?, ?, ?, ?, NULL)",
+                        params![index.id, encoded_index_key, serialized_primary_key, store_id],
+                    )
+                    .map_err(map_err)?;
+            }
+        }
+        Ok(())
     }
 
-    fn get_all_items(
+    fn backfill_index(
         connection: &Connection,
-        store: object_store_model::Model,
-        key_range: IndexedDBKeyRange,
-        count: Option<u32>,
-    ) -> Result<Vec<Vec<u8>>, Error> {
-        Self::get_all(connection, store, key_range, count)
-            .map(|models| models.into_iter().map(|m| m.data).collect())
-    }
+        store: &object_store_model::Model,
+        index_name: &str,
+        entries: Vec<(IndexedDBKeyType, Vec<IndexedDBKeyType>)>,
+    ) -> Result<(), BackendError> {
+        let map_err = |e: Error| BackendError::DbErr(format!("{e:?}"));
+        let Some(index) = connection
+            .prepare("SELECT * FROM object_store_index WHERE object_store_id = ? AND name = ?")
+            .and_then(|mut stmt| {
+                stmt.query_row(params![store.id, index_name], |row| {
+                    object_store_index_model::Model::try_from(row)
+                })
+                .optional()
+            })
+            .map_err(map_err)?
+        else {
+            return Ok(());
+        };
 
-    #[expect(clippy::type_complexity)]
-    fn get_all_records(
-        connection: &Connection,
-        store: object_store_model::Model,
-        key_range: IndexedDBKeyRange,
-    ) -> Result<Vec<(Vec<u8>, Vec<u8>)>, Error> {
-        Self::get_all(connection, store, key_range, None)
-            .map(|models| models.into_iter().map(|m| (m.key, m.data)).collect())
+        connection
+            .execute_batch("SAVEPOINT backfill_index;")
+            .map_err(map_err)?;
+        let res = (|| -> Result<(), BackendError> {
+            for (primary_key, keys) in entries {
+                let serialized_primary_key = encoding::serialize(&primary_key);
+                Self::insert_index_keys_for_row(
+                    connection,
+                    store.id,
+                    &index,
+                    &serialized_primary_key,
+                    keys,
+                )?;
+            }
+            Ok(())
+        })();
+
+        match res {
+            Ok(()) => connection
+                .execute_batch("RELEASE SAVEPOINT backfill_index;")
+                .map_err(map_err),
+            Err(err) => {
+                let _ = connection.execute_batch(
+                    "ROLLBACK TO SAVEPOINT backfill_index; RELEASE SAVEPOINT backfill_index;",
+                );
+                Err(err)
+            },
+        }
     }
 
     fn put_item(
@@ -241,7 +370,9 @@ impl SqliteEngine {
         value: Vec<u8>,
         should_overwrite: bool,
         key_generator_current_number: Option<i64>,
-    ) -> Result<PutItemResult, Error> {
+        index_values: Vec<(String, Vec<IndexedDBKeyType>)>,
+    ) -> Result<PutItemResult, BackendError> {
+        let map_err = |e: Error| BackendError::DbErr(format!("{e:?}"));
         let no_overwrite = !should_overwrite;
         let serialized_key: Vec<u8> = encoding::serialize(&key);
         let existing_item = connection
@@ -251,30 +382,91 @@ impl SqliteEngine {
                     object_data_model::Model::try_from(row)
                 })
                 .optional()
-            })?;
-        if existing_item.is_some() {
-            if no_overwrite {
-                return Ok(PutItemResult::CannotOverwrite);
+            })
+            .map_err(map_err)?;
+        if existing_item.is_some() && no_overwrite {
+            return Ok(PutItemResult::CannotOverwrite);
+        }
+
+        connection.execute_batch("SAVEPOINT put_item;").map_err(map_err)?;
+        let res = (|| -> Result<PutItemResult, BackendError> {
+            if existing_item.is_some() {
+                connection
+                    .execute(
+                        "DELETE FROM index_data WHERE object_store_id = ? AND object_data_key = ?",
+                        params![store.id, serialized_key],
+                    )
+                    .map_err(map_err)?;
+                connection
+                    .execute(
+                        "DELETE FROM unique_index_data WHERE object_store_id = ? AND object_data_key = ?",
+                        params![store.id, serialized_key],
+                    )
+                    .map_err(map_err)?;
+                // Preserve `put()` semantics by replacing the stored value when the primary
+                // key already exists.
+                connection
+                    .execute(
+                        "UPDATE object_data SET data = ? WHERE object_store_id = ? AND key = ?",
+                        params![value, store.id, serialized_key],
+                    )
+                    .map_err(map_err)?;
+            } else {
+                connection
+                    .execute(
+                        "INSERT INTO object_data (object_store_id, key, data) VALUES (?, ?, ?)",
+                        params![store.id, serialized_key, value],
+                    )
+                    .map_err(map_err)?;
             }
-            // Preserve `put()` semantics by replacing the stored value when the primary
-            // key already exists.
-            connection.execute(
-                "UPDATE object_data SET data = ? WHERE object_store_id = ? AND key = ?",
-                params![value, store.id, serialized_key],
-            )?;
-        } else {
-            connection.execute(
-                "INSERT INTO object_data (object_store_id, key, data) VALUES (?, ?, ?)",
-                params![store.id, serialized_key, value],
-            )?;
+
+            for (index_name, keys) in index_values {
+                let Some(index) = connection
+                    .prepare("SELECT * FROM object_store_index WHERE object_store_id = ? AND name = ?")
+                    .and_then(|mut stmt| {
+                        stmt.query_row(params![store.id, index_name], |row| {
+                            object_store_index_model::Model::try_from(row)
+                        })
+                        .optional()
+                    })
+                    .map_err(map_err)?
+                else {
+                    continue;
+                };
+                Self::insert_index_keys_for_row(
+                    connection,
+                    store.id,
+                    &index,
+                    &serialized_key,
+                    keys,
+                )?;
+            }
+
+            if let Some(next_key_generator_current_number) = key_generator_current_number {
+                connection
+                    .execute(
+                        "UPDATE object_store SET auto_increment = ? WHERE id = ?",
+                        params![next_key_generator_current_number, store.id],
+                    )
+                    .map_err(map_err)?;
+            }
+            Ok(PutItemResult::Key(key))
+        })();
+
+        match res {
+            Ok(put_res) => {
+                connection
+                    .execute_batch("RELEASE SAVEPOINT put_item;")
+                    .map_err(map_err)?;
+                Ok(put_res)
+            },
+            Err(err) => {
+                let _ = connection.execute_batch(
+                    "ROLLBACK TO SAVEPOINT put_item; RELEASE SAVEPOINT put_item;",
+                );
+                Err(err)
+            },
         }
-        if let Some(next_key_generator_current_number) = key_generator_current_number {
-            connection.execute(
-                "UPDATE object_store SET auto_increment = ? WHERE id = ?",
-                params![next_key_generator_current_number, store.id],
-            )?;
-        }
-        Ok(PutItemResult::Key(key))
     }
 
     fn delete_item(
@@ -282,6 +474,19 @@ impl SqliteEngine {
         store: object_store_model::Model,
         key_range: IndexedDBKeyRange,
     ) -> Result<(), Error> {
+        let (range_sql, range_params) = range_sql_conditions(&key_range, "key");
+        let mut sql_params: Vec<&dyn rusqlite::ToSql> = Vec::with_capacity(2 + range_params.len());
+        sql_params.push(&store.id);
+        sql_params.push(&store.id);
+        for param in &range_params {
+            sql_params.push(param);
+        }
+        for table in ["index_data", "unique_index_data"] {
+            let del_index_sql = format!(
+                "DELETE FROM {table} WHERE object_store_id = ? AND object_data_key IN (SELECT key FROM object_data WHERE object_store_id = ? AND ({range_sql}))"
+            );
+            connection.prepare(&del_index_sql)?.execute(&*sql_params)?;
+        }
         let query = range_to_query(key_range);
         let (sql, values) = sea_query::Query::delete()
             .from_table(object_data_model::Column::Table)
@@ -293,6 +498,14 @@ impl SqliteEngine {
 
     fn clear(connection: &Connection, store: object_store_model::Model) -> Result<(), Error> {
         connection.execute(
+            "DELETE FROM index_data WHERE object_store_id = ?",
+            params![store.id],
+        )?;
+        connection.execute(
+            "DELETE FROM unique_index_data WHERE object_store_id = ?",
+            params![store.id],
+        )?;
+        connection.execute(
             "DELETE FROM object_data WHERE object_store_id = ?",
             params![store.id],
         )?;
@@ -303,7 +516,29 @@ impl SqliteEngine {
         connection: &Connection,
         store: object_store_model::Model,
         key_range: IndexedDBKeyRange,
+        index_name: Option<&str>,
     ) -> Result<usize, Error> {
+        if let Some(index_name) = index_name {
+            let index = Self::index_by_name(connection, store.id, index_name)?;
+            let table = if index.unique_index {
+                "unique_index_data"
+            } else {
+                "index_data"
+            };
+            let (range_sql, range_params) = range_sql_conditions(&key_range, "value");
+            let sql = format!("SELECT COUNT(*) FROM {table} WHERE index_id = ? AND ({range_sql})");
+            let mut sql_params: Vec<&dyn rusqlite::ToSql> =
+                Vec::with_capacity(1 + range_params.len());
+            sql_params.push(&index.id);
+            for param in &range_params {
+                sql_params.push(param);
+            }
+            return connection
+                .prepare(&sql)?
+                .query_row(&*sql_params, |row| row.get(0))
+                .map(|count: i64| count as usize);
+        }
+
         let query = range_to_query(key_range);
         let (sql, values) = sea_query::Query::select()
             .expr(Expr::col(object_data_model::Column::Key).count())
@@ -440,11 +675,22 @@ impl SqliteEngine {
             |row| Ok(object_store_model::Model::try_from(row).unwrap()),
         )?;
 
-        // Delete the index if it exists
-        let _ = connection.execute(
-            "DELETE FROM object_store_index WHERE name = ? AND object_store_id = ?",
-            params![index_name, object_store.id],
-        )?;
+        let index_id: Option<i32> = connection
+            .query_row(
+                "SELECT id FROM object_store_index WHERE name = ? AND object_store_id = ?",
+                params![index_name, object_store.id],
+                |row| row.get(0),
+            )
+            .optional()?;
+
+        if let Some(index_id) = index_id {
+            connection.execute("DELETE FROM index_data WHERE index_id = ?", params![index_id])?;
+            connection.execute(
+                "DELETE FROM unique_index_data WHERE index_id = ?",
+                params![index_id],
+            )?;
+            connection.execute("DELETE FROM object_store_index WHERE id = ?", params![index_id])?;
+        }
         Ok(())
     }
 }
@@ -554,6 +800,7 @@ impl KvsEngine for SqliteEngine {
                         value,
                         should_overwrite,
                         key_generator_current_number,
+                        index_values,
                     }) => {
                         let (key, key_generator_current_number) = match key {
                             Some(key) => (key, key_generator_current_number),
@@ -584,50 +831,92 @@ impl KvsEngine for SqliteEngine {
                                 )
                             },
                         };
-                        let _ = callback.send(
-                            Self::put_item(
-                                &connection,
-                                object_store,
-                                key,
-                                value,
-                                should_overwrite,
-                                key_generator_current_number,
-                            )
-                            .map_err(|e| BackendError::DbErr(format!("{:?}", e))),
-                        );
+                        let _ = callback.send(Self::put_item(
+                            &connection,
+                            object_store,
+                            key,
+                            value,
+                            should_overwrite,
+                            key_generator_current_number,
+                            index_values,
+                        ));
                     },
                     AsyncOperation::ReadOnly(AsyncReadOnlyOperation::GetItem {
                         callback,
                         key_range,
+                        index_name,
                     }) => {
                         let _ = callback.send(
-                            Self::get_item(&connection, object_store, key_range)
-                                .map_err(|e| BackendError::DbErr(format!("{:?}", e))),
+                            Self::retrieve_records(
+                                &connection,
+                                object_store,
+                                index_name.as_deref(),
+                                key_range,
+                                Some(1),
+                                IndexedDBDirection::Next,
+                            )
+                            .map(|mut records| records.pop().map(|r| r.value))
+                            .map_err(|e| BackendError::DbErr(format!("{:?}", e))),
                         );
                     },
                     AsyncOperation::ReadOnly(AsyncReadOnlyOperation::GetAllKeys {
                         callback,
                         key_range,
                         count,
+                        direction,
+                        index_name,
                     }) => {
                         let _ = callback.send(
-                            Self::get_all_keys(&connection, object_store, key_range, count)
-                                .map(|keys| {
-                                    keys.into_iter()
-                                        .map(|k| encoding::deserialize(&k).unwrap())
-                                        .collect()
-                                })
-                                .map_err(|e| BackendError::DbErr(format!("{:?}", e))),
+                            Self::retrieve_records(
+                                &connection,
+                                object_store,
+                                index_name.as_deref(),
+                                key_range,
+                                count,
+                                direction,
+                            )
+                            .map(|records| records.into_iter().map(|r| r.primary_key).collect())
+                            .map_err(|e| BackendError::DbErr(format!("{:?}", e))),
                         );
                     },
                     AsyncOperation::ReadOnly(AsyncReadOnlyOperation::GetAllItems {
                         callback,
                         key_range,
                         count,
+                        direction,
+                        index_name,
                     }) => {
                         let _ = callback.send(
-                            Self::get_all_items(&connection, object_store, key_range, count)
-                                .map_err(|e| BackendError::DbErr(format!("{:?}", e))),
+                            Self::retrieve_records(
+                                &connection,
+                                object_store,
+                                index_name.as_deref(),
+                                key_range,
+                                count,
+                                direction,
+                            )
+                            .map(|records| records.into_iter().map(|r| r.value).collect())
+                            .map_err(|e| BackendError::DbErr(format!("{:?}", e))),
+                        );
+                    },
+                    AsyncOperation::ReadOnly(AsyncReadOnlyOperation::GetAllRecords {
+                        callback,
+                        key_range,
+                        count,
+                        direction,
+                        index_name,
+                    }) => {
+                        let _ = callback.send(
+                            Self::retrieve_records(
+                                &connection,
+                                object_store,
+                                index_name.as_deref(),
+                                key_range,
+                                count,
+                                direction,
+                            )
+                            .map(IndexedDBRecords)
+                            .map_err(|e| BackendError::DbErr(format!("{:?}", e))),
                         );
                     },
                     AsyncOperation::ReadWrite(AsyncReadWriteOperation::RemoveItem {
@@ -642,9 +931,10 @@ impl KvsEngine for SqliteEngine {
                     AsyncOperation::ReadOnly(AsyncReadOnlyOperation::Count {
                         callback,
                         key_range,
+                        index_name,
                     }) => {
                         let _ = callback.send(
-                            Self::count(&connection, object_store, key_range)
+                            Self::count(&connection, object_store, key_range, index_name.as_deref())
                                 .map(|r| r as u64)
                                 .map_err(|e| BackendError::DbErr(format!("{:?}", e))),
                         );
@@ -652,20 +942,18 @@ impl KvsEngine for SqliteEngine {
                     AsyncOperation::ReadOnly(AsyncReadOnlyOperation::Iterate {
                         callback,
                         key_range,
+                        index_name,
                     }) => {
                         let _ = callback.send(
-                            Self::get_all_records(&connection, object_store, key_range)
-                                .map(|records| {
-                                    records
-                                        .into_iter()
-                                        .map(|(key, data)| IndexedDBRecord {
-                                            key: encoding::deserialize(&key).unwrap(),
-                                            primary_key: encoding::deserialize(&key).unwrap(),
-                                            value: data,
-                                        })
-                                        .collect()
-                                })
-                                .map_err(|e| BackendError::DbErr(format!("{:?}", e))),
+                            Self::retrieve_records(
+                                &connection,
+                                object_store,
+                                index_name.as_deref(),
+                                key_range,
+                                None,
+                                IndexedDBDirection::Next,
+                            )
+                            .map_err(|e| BackendError::DbErr(format!("{:?}", e))),
                         );
                     },
                     AsyncOperation::ReadWrite(AsyncReadWriteOperation::Clear(sender)) => {
@@ -677,11 +965,19 @@ impl KvsEngine for SqliteEngine {
                     AsyncOperation::ReadOnly(AsyncReadOnlyOperation::GetKey {
                         callback,
                         key_range,
+                        index_name,
                     }) => {
                         let _ = callback.send(
-                            Self::get_key(&connection, object_store, key_range)
-                                .map(|key| key.map(|k| encoding::deserialize(&k).unwrap()))
-                                .map_err(|e| BackendError::DbErr(format!("{:?}", e))),
+                            Self::retrieve_records(
+                                &connection,
+                                object_store,
+                                index_name.as_deref(),
+                                key_range,
+                                Some(1),
+                                IndexedDBDirection::Next,
+                            )
+                            .map(|mut records| records.pop().map(|r| r.primary_key))
+                            .map_err(|e| BackendError::DbErr(format!("{:?}", e))),
                         );
                     },
                     AsyncOperation::Schema(AsyncSchemaOperation::CreateIndex {
@@ -691,16 +987,68 @@ impl KvsEngine for SqliteEngine {
                         unique,
                         multi_entry
                     }) => {
-                        if let Err(error) = Self::create_index(
+                        match Self::create_index(
                             &connection,
                             &request.store_name,
                             index_name,
                             key_path,
                             unique,
-                            multi_entry
+                            multi_entry,
                         ) {
-                            let _ = callback.send(BackendError::DbErr(format!("{error:?}")));
+                            Ok(_) => {
+                                let rows = connection
+                                    .prepare("SELECT key, data FROM object_data WHERE object_store_id = ?")
+                                    .and_then(|mut stmt| {
+                                        stmt.query_and_then(params![object_store.id], |row| {
+                                            let key_bytes: Vec<u8> = row.get(0)?;
+                                            let data: Vec<u8> = row.get(1)?;
+                                            Ok::<_, Error>((key_bytes, data))
+                                        })?
+                                        .collect::<Result<Vec<_>, _>>()
+                                    });
+                                match rows {
+                                    Ok(rows) if rows.is_empty() => {
+                                        let _ = callback.send(CreateIndexStatus::Done(Ok(())));
+                                    },
+                                    Ok(rows) => {
+                                        let records = rows
+                                            .into_iter()
+                                            .filter_map(|(k, v)| {
+                                                encoding::deserialize(&k).map(|key| (key, v))
+                                            })
+                                            .collect::<Vec<_>>();
+                                        if records.is_empty() {
+                                            let _ = callback.send(CreateIndexStatus::Done(Ok(())));
+                                        } else {
+                                            let _ = callback
+                                                .send(CreateIndexStatus::NeedBackfill(records));
+                                        }
+                                    },
+                                    Err(error) => {
+                                        let _ = callback.send(CreateIndexStatus::Done(Err(
+                                            BackendError::DbErr(format!("{error:?}")),
+                                        )));
+                                    },
+                                }
+                            },
+                            Err(error) => {
+                                let _ = callback.send(CreateIndexStatus::Done(Err(
+                                    BackendError::DbErr(format!("{error:?}")),
+                                )));
+                            },
                         }
+                    },
+                    AsyncOperation::Schema(AsyncSchemaOperation::BackfillIndex {
+                        callback,
+                        index_name,
+                        entries,
+                    }) => {
+                        let _ = callback.send(Self::backfill_index(
+                            &connection,
+                            &object_store,
+                            &index_name,
+                            entries,
+                        ));
                     },
                     AsyncOperation::Schema(AsyncSchemaOperation::CreateObjectStore { .. }) => {
                         unreachable!("Should be handled above");
@@ -885,7 +1233,8 @@ mod tests {
     };
     use storage_traits::indexeddb::{
         AsyncOperation, AsyncReadOnlyOperation, AsyncReadWriteOperation, CreateObjectResult,
-        IndexedDBKeyRange, IndexedDBKeyType, IndexedDBTxnMode, KeyPath, PutItemResult,
+        IndexedDBDirection, IndexedDBKeyRange, IndexedDBKeyType, IndexedDBTxnMode, KeyPath,
+        PutItemResult,
     };
     use url::Host;
 
@@ -1139,6 +1488,7 @@ mod tests {
             vec![1, 2, 3],
             true,
             None,
+            vec![],
         )
         .expect("Failed to insert item");
 
@@ -1224,6 +1574,7 @@ mod tests {
                             value: vec![1, 2, 3],
                             should_overwrite: false,
                             key_generator_current_number: None,
+                            index_values: vec![],
                         }),
                     },
                     KvsOperation {
@@ -1234,6 +1585,7 @@ mod tests {
                             value: vec![4, 5, 6],
                             should_overwrite: false,
                             key_generator_current_number: None,
+                            index_values: vec![],
                         }),
                     },
                     KvsOperation {
@@ -1247,6 +1599,7 @@ mod tests {
                             value: vec![7, 8, 9],
                             should_overwrite: false,
                             key_generator_current_number: None,
+                            index_values: vec![],
                         }),
                     },
                     // Try to put a duplicate key without overwrite
@@ -1258,6 +1611,7 @@ mod tests {
                             value: vec![10, 11, 12],
                             should_overwrite: false,
                             key_generator_current_number: None,
+                            index_values: vec![],
                         }),
                     },
                     KvsOperation {
@@ -1268,6 +1622,7 @@ mod tests {
                             value: vec![13, 14, 15],
                             should_overwrite: true,
                             key_generator_current_number: None,
+                            index_values: vec![],
                         }),
                     },
                     KvsOperation {
@@ -1275,6 +1630,7 @@ mod tests {
                         operation: AsyncOperation::ReadOnly(AsyncReadOnlyOperation::GetItem {
                             callback: get_callback(get_item_some.0),
                             key_range: IndexedDBKeyRange::only(IndexedDBKeyType::Number(1.0)),
+                            index_name: None,
                         }),
                     },
                     KvsOperation {
@@ -1282,6 +1638,7 @@ mod tests {
                         operation: AsyncOperation::ReadOnly(AsyncReadOnlyOperation::GetItem {
                             callback: get_callback(get_item_none.0),
                             key_range: IndexedDBKeyRange::only(IndexedDBKeyType::Number(5.0)),
+                            index_name: None,
                         }),
                     },
                     KvsOperation {
@@ -1293,6 +1650,8 @@ mod tests {
                                 false,
                             ),
                             count: None,
+                            direction: IndexedDBDirection::Next,
+                            index_name: None,
                         }),
                     },
                     KvsOperation {
@@ -1300,6 +1659,7 @@ mod tests {
                         operation: AsyncOperation::ReadOnly(AsyncReadOnlyOperation::Count {
                             callback: get_callback(count.0),
                             key_range: IndexedDBKeyRange::only(IndexedDBKeyType::Number(1.0)),
+                            index_name: None,
                         }),
                     },
                     KvsOperation {
@@ -1384,6 +1744,7 @@ mod tests {
                     vec![key as u8],
                     false,
                     None,
+                    vec![],
                 )
                 .expect("Failed to seed object store");
             }
@@ -1400,14 +1761,21 @@ mod tests {
             )
             .expect("Failed to delete key range");
 
-            SqliteEngine::get_all_keys(&db.connection, store, IndexedDBKeyRange::default(), None)
-                .expect("Failed to read remaining keys")
-                .into_iter()
-                .map(|raw_key| match encoding::deserialize(&raw_key).unwrap() {
-                    IndexedDBKeyType::Number(number) => number as i32,
-                    other => panic!("Expected numeric key, got {other:?}"),
-                })
-                .collect()
+            SqliteEngine::retrieve_records(
+                &db.connection,
+                store,
+                None,
+                IndexedDBKeyRange::default(),
+                None,
+                IndexedDBDirection::Next,
+            )
+            .expect("Failed to read remaining keys")
+            .into_iter()
+            .map(|record| match record.primary_key {
+                IndexedDBKeyType::Number(number) => number as i32,
+                other => panic!("Expected numeric key, got {other:?}"),
+            })
+            .collect()
         }
 
         assert_eq!(
@@ -1425,6 +1793,126 @@ mod tests {
         assert_eq!(
             remaining_keys_after_delete(3, 8, true, true),
             vec![1, 2, 3, 8, 9, 10]
+        );
+    }
+
+    #[test]
+    fn test_index_retrieve_records_directions_and_count() {
+        let (_temp_dir, path, created, _proxy_map, _handle) = create_db("test_idx_db".to_string());
+        let db = SqliteEngine::new(
+            path,
+            created,
+            &IndexedDBDescription {
+                name: "test_idx_db".to_string(),
+                origin: test_origin(),
+            },
+            get_pool(),
+        )
+        .unwrap();
+        let store_name = "test_store";
+        db.create_store(store_name, None, false).unwrap();
+        SqliteEngine::create_index(
+            &db.connection,
+            store_name,
+            "idx".to_owned(),
+            KeyPath::String("k".to_owned()),
+            false,
+            false,
+        )
+        .unwrap();
+        let store = SqliteEngine::object_store_by_name(&db.connection, store_name).unwrap();
+
+        for (pk, idx_val) in [(1, "b"), (2, "a"), (3, "a"), (4, "c"), (5, "b")] {
+            SqliteEngine::put_item(
+                &db.connection,
+                store.clone(),
+                IndexedDBKeyType::Number(pk as f64),
+                vec![pk as u8],
+                false,
+                None,
+                vec![(
+                    "idx".to_owned(),
+                    vec![IndexedDBKeyType::String(idx_val.to_owned())],
+                )],
+            )
+            .unwrap();
+        }
+
+        let pairs = |dir: IndexedDBDirection, count: Option<u32>| {
+            SqliteEngine::retrieve_records(
+                &db.connection,
+                store.clone(),
+                Some("idx"),
+                IndexedDBKeyRange::default(),
+                count,
+                dir,
+            )
+            .unwrap()
+            .into_iter()
+            .map(|rec| {
+                let k = match rec.key {
+                    IndexedDBKeyType::String(s) => s,
+                    other => panic!("unexpected index key {other:?}"),
+                };
+                let pk = match rec.primary_key {
+                    IndexedDBKeyType::Number(n) => n as i32,
+                    other => panic!("unexpected primary key {other:?}"),
+                };
+                (k, pk)
+            })
+            .collect::<Vec<_>>()
+        };
+
+        assert_eq!(
+            pairs(IndexedDBDirection::Next, None),
+            vec![
+                ("a".to_owned(), 2),
+                ("a".to_owned(), 3),
+                ("b".to_owned(), 1),
+                ("b".to_owned(), 5),
+                ("c".to_owned(), 4),
+            ]
+        );
+        assert_eq!(pairs(IndexedDBDirection::Next, Some(0)).len(), 5);
+        assert_eq!(
+            pairs(IndexedDBDirection::Nextunique, None),
+            vec![
+                ("a".to_owned(), 2),
+                ("b".to_owned(), 1),
+                ("c".to_owned(), 4),
+            ]
+        );
+        assert_eq!(
+            pairs(IndexedDBDirection::Prev, None),
+            vec![
+                ("c".to_owned(), 4),
+                ("b".to_owned(), 5),
+                ("b".to_owned(), 1),
+                ("a".to_owned(), 3),
+                ("a".to_owned(), 2),
+            ]
+        );
+        assert_eq!(
+            pairs(IndexedDBDirection::Prevunique, None),
+            vec![
+                ("c".to_owned(), 4),
+                ("b".to_owned(), 1),
+                ("a".to_owned(), 2),
+            ]
+        );
+        assert_eq!(
+            pairs(IndexedDBDirection::Prevunique, Some(2)),
+            vec![("c".to_owned(), 4), ("b".to_owned(), 1)]
+        );
+        assert_eq!(
+            SqliteEngine::count(
+                &db.connection,
+                store,
+                IndexedDBKeyRange::only(IndexedDBKeyType::String("b".to_owned())),
+                Some("idx"),
+            )
+            .unwrap(),
+            2
         );
     }
 }

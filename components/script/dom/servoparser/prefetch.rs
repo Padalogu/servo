@@ -25,6 +25,7 @@ use servo_url::ServoUrl;
 use crate::dom::bindings::reflector::DomGlobal;
 use crate::dom::bindings::trace::{CustomTraceable, JSTraceable};
 use crate::dom::document::Document;
+use crate::dom::html::document_metadata::processingoptions::LinkProcessingOptions;
 use crate::dom::html::htmlscriptelement::script_fetch_request;
 use crate::dom::processingoptions::determine_cors_settings_for_token;
 use crate::fetch::fetch::create_a_potential_cors_request;
@@ -155,7 +156,10 @@ impl TokenSink for PrefetchSink {
                 TokenSinkResult::RawData(RawKind::ScriptData)
             },
             (TagKind::StartTag, &local_name!("img")) if self.prefetching.get() => {
-                if let Some(url) = self.get_url(tag, local_name!("src")) {
+                let is_lazy = self
+                    .get_attr(tag, local_name!("loading"))
+                    .is_some_and(|attr| attr.value.eq_ignore_ascii_case("lazy"));
+                if !is_lazy && let Some(url) = self.get_url(tag, local_name!("src")) {
                     debug!("Prefetch {} {}", tag.name, url);
                     let request = create_a_potential_cors_request(
                         Some(self.webview_id),
@@ -175,37 +179,79 @@ impl TokenSink for PrefetchSink {
                 }
                 TokenSinkResult::Continue
             },
-            (TagKind::StartTag, &local_name!("link")) if self.prefetching.get() => {
-                if let Some(rel) = self.get_attr(tag, local_name!("rel")) &&
-                    rel.value.eq_ignore_ascii_case("stylesheet") &&
-                    let Some(url) = self.get_url(tag, local_name!("href"))
-                {
-                    debug!("Prefetch {} {}", tag.name, url);
-                    let cors_setting = self.get_cors_settings(tag, local_name!("crossorigin"));
-                    let referrer_policy =
-                        self.get_referrer_policy(tag, local_name!("referrerpolicy"));
-                    let integrity_metadata = self
-                        .get_attr(tag, local_name!("integrity"))
-                        .map(|attr| String::from(&attr.value))
-                        .unwrap_or_default();
+            (TagKind::StartTag, &local_name!("link")) => {
+                if let Some(rel) = self.get_attr(tag, local_name!("rel")) {
+                    let has_warmup = rel.value.split_ascii_whitespace().any(|token| {
+                        token.eq_ignore_ascii_case("dns-prefetch") ||
+                            token.eq_ignore_ascii_case("preconnect")
+                    });
+                    if has_warmup && let Some(url) = self.get_url(tag, local_name!("href")) {
+                        let _ = self.resource_threads.send(CoreResourceMsg::WarmupOrigin {
+                            webview_id: Some(self.webview_id),
+                            url,
+                        });
+                    }
 
-                    // https://html.spec.whatwg.org/multipage/#default-fetch-and-process-the-linked-resource
-                    let request = create_a_potential_cors_request(
-                        Some(self.webview_id),
-                        url,
-                        Destination::Style,
-                        cors_setting,
-                        None,
-                        self.referrer.clone(),
-                    )
-                    .client(self.request_client.clone())
-                    .pipeline_id(Some(self.pipeline_id))
-                    .referrer_policy(referrer_policy)
-                    .integrity_metadata(integrity_metadata);
+                    if self.prefetching.get() {
+                        let is_stylesheet = rel
+                            .value
+                            .split_ascii_whitespace()
+                            .any(|token| token.eq_ignore_ascii_case("stylesheet"));
+                        let is_preload = rel
+                            .value
+                            .split_ascii_whitespace()
+                            .any(|token| token.eq_ignore_ascii_case("preload"));
 
-                    let _ = self
-                        .resource_threads
-                        .send(CoreResourceMsg::Fetch(request, FetchChannels::Prefetch));
+                        let preload_destination = if is_stylesheet {
+                            Some(Destination::Style)
+                        } else if is_preload && self.get_attr(tag, local_name!("imagesrcset")).is_none() {
+                            self.get_attr(tag, local_name!("as")).and_then(|attr| {
+                                let dest =
+                                    LinkProcessingOptions::translate_a_preload_destination(&attr.value)?;
+                                matches!(
+                                    dest,
+                                    Destination::Script |
+                                        Destination::Style |
+                                        Destination::Font |
+                                        Destination::Image
+                                )
+                                .then_some(dest)
+                            })
+                        } else {
+                            None
+                        };
+
+                        if let Some(destination) = preload_destination &&
+                            let Some(url) = self.get_url(tag, local_name!("href"))
+                        {
+                            debug!("Prefetch {} ({:?}) {}", tag.name, destination, url);
+                            let cors_setting = self.get_cors_settings(tag, local_name!("crossorigin"));
+                            let referrer_policy =
+                                self.get_referrer_policy(tag, local_name!("referrerpolicy"));
+                            let integrity_metadata = self
+                                .get_attr(tag, local_name!("integrity"))
+                                .map(|attr| String::from(&attr.value))
+                                .unwrap_or_default();
+
+                            // https://html.spec.whatwg.org/multipage/#default-fetch-and-process-the-linked-resource
+                            let request = create_a_potential_cors_request(
+                                Some(self.webview_id),
+                                url,
+                                destination,
+                                cors_setting,
+                                None,
+                                self.referrer.clone(),
+                            )
+                            .client(self.request_client.clone())
+                            .pipeline_id(Some(self.pipeline_id))
+                            .referrer_policy(referrer_policy)
+                            .integrity_metadata(integrity_metadata);
+
+                            let _ = self
+                                .resource_threads
+                                .send(CoreResourceMsg::Fetch(request, FetchChannels::Prefetch));
+                        }
+                    }
                 }
                 TokenSinkResult::Continue
             },

@@ -51,7 +51,7 @@ impl Convert<Error> for RulesMutateError {
 #[dom_struct]
 pub(crate) struct CSSRuleList {
     reflector_: Reflector,
-    created_by_rule: Option<Dom<CSSGroupingRule>>,
+    created_by_rule: Option<Dom<CSSRule>>,
     parent_stylesheet: Dom<CSSStyleSheet>,
     #[ignore_malloc_size_of = "Stylo"]
     rules: RefCell<RulesSource>,
@@ -64,27 +64,34 @@ pub(crate) enum RulesSource {
 }
 
 impl CSSRuleList {
-    #[cfg_attr(crown, expect(crown::unrooted_must_root))]
-    pub(crate) fn new_inherited(
-        created_by_rule: Option<&CSSGroupingRule>,
-        parent_stylesheet: &CSSStyleSheet,
-        rules: RulesSource,
-    ) -> CSSRuleList {
-        let guard = parent_stylesheet.shared_lock().read();
-        let dom_rules = match rules {
-            RulesSource::Rules(ref rules) => rules
-                .read_with(&guard)
+    fn create_lazy_dom_rules(
+        rules: &RulesSource,
+        guard: &SharedRwLockReadGuard,
+    ) -> Vec<MutNullableDom<CSSRule>> {
+        match rules {
+            RulesSource::Rules(rules) => rules
+                .read_with(guard)
                 .0
                 .iter()
                 .map(|_| MutNullableDom::new(None))
                 .collect(),
-            RulesSource::Keyframes(ref rules) => rules
-                .read_with(&guard)
+            RulesSource::Keyframes(rules) => rules
+                .read_with(guard)
                 .keyframes
                 .iter()
                 .map(|_| MutNullableDom::new(None))
                 .collect(),
-        };
+        }
+    }
+
+    #[cfg_attr(crown, expect(crown::unrooted_must_root))]
+    pub(crate) fn new_inherited(
+        created_by_rule: Option<&CSSRule>,
+        parent_stylesheet: &CSSStyleSheet,
+        rules: RulesSource,
+    ) -> CSSRuleList {
+        let guard = parent_stylesheet.shared_lock().read();
+        let dom_rules = Self::create_lazy_dom_rules(&rules, &guard);
 
         CSSRuleList {
             reflector_: Reflector::new(),
@@ -98,7 +105,7 @@ impl CSSRuleList {
     pub(crate) fn new(
         cx: &mut JSContext,
         window: &Window,
-        created_by_rule: Option<&CSSGroupingRule>,
+        created_by_rule: Option<&CSSRule>,
         parent_stylesheet: &CSSStyleSheet,
         rules: RulesSource,
     ) -> DomRoot<CSSRuleList> {
@@ -147,18 +154,11 @@ impl CSSRuleList {
         };
 
         let mut containing_rule_types = CssRuleTypes::default();
-        let mut current_rule = self
-            .created_by_rule
-            .as_ref()
-            .map(|rule| rule.upcast::<CSSRule>())
-            .map(DomRoot::from_ref);
+        let mut current_rule = self.created_by_rule.as_deref().map(DomRoot::from_ref);
         while let Some(containing_rule) = current_rule {
             containing_rule_types.insert(containing_rule.rule_type());
 
-            current_rule = containing_rule
-                .parent_rule()
-                .map(|rule| rule.upcast::<CSSRule>())
-                .map(DomRoot::from_ref);
+            current_rule = containing_rule.parent_rule().map(DomRoot::from_ref);
         }
 
         let new_rule = {
@@ -171,9 +171,7 @@ impl CSSRuleList {
                     parent_stylesheet.contents(&guard),
                     index,
                     containing_rule_types,
-                    self.created_by_rule
-                        .as_ref()
-                        .map(|rule| rule.upcast::<CSSRule>().rule_type()),
+                    self.created_by_rule.as_ref().map(|rule| rule.rule_type()),
                     loader.as_ref().map(|l| l as &dyn StyleStylesheetLoader),
                     allow_import_rules,
                 )
@@ -193,7 +191,9 @@ impl CSSRuleList {
         let dom_rule = CSSRule::new_specific(
             cx,
             window,
-            self.created_by_rule.as_deref(),
+            self.created_by_rule
+                .as_deref()
+                .and_then(Castable::downcast::<CSSGroupingRule>),
             parent_stylesheet,
             new_rule,
         );
@@ -262,7 +262,9 @@ impl CSSRuleList {
                         CSSRule::new_specific(
                             cx,
                             self.global().as_window(),
-                            self.created_by_rule.as_deref(),
+                            self.created_by_rule
+                                .as_deref()
+                                .and_then(Castable::downcast::<CSSGroupingRule>),
                             parent_stylesheet,
                             rule,
                         )
@@ -332,6 +334,19 @@ impl CSSRuleList {
         }
 
         *self.rules.borrow_mut() = rules;
+    }
+
+    /// Replace the backing rules list (e.g., via `CSSStyleSheet.replace()` / `replaceSync()`),
+    /// detaching any previously materialized DOM rules while keeping this `CSSRuleList` identity.
+    pub(super) fn replace_rules(&self, rules: RulesSource, guard: &SharedRwLockReadGuard) {
+        let new_dom_rules = Self::create_lazy_dom_rules(&rules, guard);
+        let old_dom_rules = std::mem::replace(&mut *self.dom_rules.borrow_mut(), new_dom_rules);
+        *self.rules.borrow_mut() = rules;
+        for rule in old_dom_rules {
+            if let Some(r) = rule.get() {
+                r.detach();
+            }
+        }
     }
 }
 

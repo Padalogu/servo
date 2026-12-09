@@ -82,6 +82,10 @@ impl SpecificCSSRule for CSSLayerBlockRule {
         let guard = self.css_grouping_rule.shared_lock().read();
         self.layer_block_rule.borrow().to_css_string(&guard).into()
     }
+
+    fn deparent_children(&self) {
+        self.css_grouping_rule.deparent_children();
+    }
 }
 
 impl CSSLayerBlockRuleMethods<crate::DomTypeHolder> for CSSLayerBlockRule {

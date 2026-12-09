@@ -20,7 +20,7 @@ use net_traits::{CookieSource, SiteDescriptor};
 use serde::{Deserialize, Serialize};
 use servo_url::ServoUrl;
 
-use crate::cookie::ServoCookie;
+use crate::cookie::{CookieRequestContext, ServoCookie};
 
 #[derive(Clone, Debug, Deserialize, Serialize, MallocSizeOf)]
 pub struct CookieStorage {
@@ -79,7 +79,8 @@ impl CookieStorage {
         let position = cookies.iter().position(|c| {
             c.cookie.domain() == cookie.cookie.domain() &&
                 c.cookie.path() == cookie.cookie.path() &&
-                c.cookie.name() == cookie.cookie.name()
+                c.cookie.name() == cookie.cookie.name() &&
+                c.partition_key == cookie.partition_key
         });
 
         if let Some(ind) = position {
@@ -105,17 +106,21 @@ impl CookieStorage {
         // practice, this implementation can be revised to use `retain`
         // together with a temporary `HashSet` of sites.
         for site in sites {
-            // TODO: We currently mark cookies as expired instead of removing
-            // them immediately (same behavior as in the functions below).
-            // This is safe because higher-level cookie accessors always call
-            // `remove_expired_cookies_for_url` / `remove_all_expired_cookies`.
-            // Consider whether we should instead delete the entries directly.
+            let reg = reg_host(site);
             if let Some(cookies) = self.cookies_map.get_mut(site) {
                 for cookie in cookies.iter_mut() {
                     cookie.set_expiry_time_in_past();
                 }
             }
+            if reg != *site &&
+                let Some(cookies) = self.cookies_map.get_mut(&reg)
+            {
+                for cookie in cookies.iter_mut() {
+                    cookie.set_expiry_time_in_past();
+                }
+            }
         }
+        self.remove_all_expired_cookies();
     }
 
     pub fn clear_session_cookies(&mut self) {
@@ -124,6 +129,7 @@ impl CookieStorage {
             .flat_map(|cookies| cookies.iter_mut())
             .filter(|cookie| !cookie.persistent)
             .for_each(|cookie| cookie.set_expiry_time_in_past());
+        self.remove_all_expired_cookies();
     }
 
     pub fn clear_storage(&mut self, url: Option<&ServoUrl>) {
@@ -134,6 +140,7 @@ impl CookieStorage {
                     cookie.set_expiry_time_in_past();
                 }
             }
+            self.remove_all_expired_cookies();
         } else {
             self.cookies_map.clear();
         }
@@ -148,10 +155,17 @@ impl CookieStorage {
                 }
             }
         }
+        self.remove_all_expired_cookies();
     }
 
     // http://tools.ietf.org/html/rfc6265#section-5.3
     pub fn push(&mut self, mut cookie: ServoCookie, url: &ServoUrl, source: CookieSource) {
+        if cookie.cookie.name().len() + cookie.cookie.value().len() >
+            crate::cookie::MAX_COOKIE_NAME_VALUE_BYTES
+        {
+            return;
+        }
+
         // https://www.ietf.org/id/draft-ietf-httpbis-cookie-alone-01.txt Step 1
         if cookie.cookie.secure().unwrap_or(false) && !url.is_secure_scheme() {
             return;
@@ -217,10 +231,35 @@ impl CookieStorage {
         });
     }
 
+    pub fn remove_oversized_cookies(&mut self) -> bool {
+        let mut removed = false;
+        self.cookies_map.retain(|_, cookies| {
+            let before = cookies.len();
+            cookies.retain(|c| {
+                c.cookie.name().len() + c.cookie.value().len() <=
+                    crate::cookie::MAX_COOKIE_NAME_VALUE_BYTES
+            });
+            if cookies.len() < before {
+                removed = true;
+            }
+            !cookies.is_empty()
+        });
+        removed
+    }
+
     // http://tools.ietf.org/html/rfc6265#section-5.4
     pub fn cookies_for_url(&mut self, url: &ServoUrl, source: CookieSource) -> Option<String> {
+        self.cookies_for_url_with_context(url, source, &CookieRequestContext::default())
+    }
+
+    pub fn cookies_for_url_with_context(
+        &mut self,
+        url: &ServoUrl,
+        source: CookieSource,
+        context: &CookieRequestContext,
+    ) -> Option<String> {
         // Let cookie-list be the set of cookies from the cookie store
-        let cookie_list = self.cookies_data_for_url(url, source);
+        let cookie_list = self.cookies_data_for_url_with_context(url, source, context);
 
         let reducer = |acc: String, cookie: Cookie<'static>| -> String {
             // Serialize the cookie-list into a cookie-string by processing each cookie in the cookie-list in order:
@@ -273,12 +312,22 @@ impl CookieStorage {
         url: &'a ServoUrl,
         source: CookieSource,
     ) -> impl Iterator<Item = cookie::Cookie<'static>> + 'a {
+        self.cookies_data_for_url_with_context(url, source, &CookieRequestContext::default())
+    }
+
+    pub fn cookies_data_for_url_with_context<'a>(
+        &'a mut self,
+        url: &'a ServoUrl,
+        source: CookieSource,
+        context: &CookieRequestContext,
+    ) -> impl Iterator<Item = cookie::Cookie<'static>> + use<'a> {
         let domain = reg_host(url.host_str().unwrap_or(""));
         let cookies = self.cookies_map.entry(domain).or_default();
+        let context = context.clone();
 
         cookies
             .iter_mut()
-            .filter(move |c| c.appropriate_for_url(url, source))
+            .filter(move |c| c.appropriate_for_url_with_context(url, source, &context))
             .sorted_by(|a: &&mut ServoCookie, b: &&mut ServoCookie| {
                 // The user agent SHOULD sort the cookie-list
                 CookieStorage::cookie_comparator(a, b)

@@ -94,6 +94,7 @@ pub struct InitSegment {
     pub bytes: Arc<Vec<u8>>,
     pub container: MseContainer,
     pub tracks: Vec<MseTrackInfo>,
+    pub duration: Option<f64>,
     pub init_data_cenc: Option<Vec<u8>>,
 }
 
@@ -303,7 +304,7 @@ fn iso_box_payload<'a>(data: &'a [u8], start: usize, header: IsoBoxHeader) -> Re
     Ok((payload, box_end))
 }
 
-fn parse_mvhd_timescale(payload: &[u8]) -> Result<u64, MseError> {
+fn parse_mvhd(payload: &[u8]) -> Result<(u64, Option<f64>), MseError> {
     let mut c = ByteCursor::new(payload);
     let version = c.read_u8()?;
     let _flags = c.read_u24_be()?;
@@ -315,7 +316,18 @@ fn parse_mvhd_timescale(payload: &[u8]) -> Result<u64, MseError> {
         return Err(MseError::InvalidData(format!("unsupported mvhd version {version}")));
     }
     let timescale = c.read_u32_be()? as u64;
-    Ok(timescale)
+    let duration = if timescale == 0 {
+        None
+    } else if version == 0 && c.remaining() >= 4 {
+        let raw = c.read_u32_be()?;
+        (raw > 0 && raw != u32::MAX).then_some(raw as f64 / timescale as f64)
+    } else if version == 1 && c.remaining() >= 8 {
+        let raw = c.read_u64_be()?;
+        (raw > 0 && raw != u64::MAX).then_some(raw as f64 / timescale as f64)
+    } else {
+        None
+    };
+    Ok((timescale, duration))
 }
 
 fn parse_tkhd_track_id(payload: &[u8]) -> Result<u32, MseError> {
@@ -427,6 +439,9 @@ fn parse_stsd_codec(payload: &[u8]) -> Result<Option<String>, MseError> {
                 }
             }
         }
+        return Err(MseError::InvalidData(
+            "protected sample entry missing sinf/frma box".to_owned(),
+        ));
     }
     let codec = String::from_utf8_lossy(&header.box_type).trim().to_string();
     Ok(if codec.is_empty() { None } else { Some(codec) })
@@ -553,23 +568,54 @@ fn parse_trex(payload: &[u8]) -> Result<TrexDefaults, MseError> {
     })
 }
 
-fn parse_mvex(payload: &[u8]) -> Result<Vec<TrexDefaults>, MseError> {
+fn parse_mehd(payload: &[u8], movie_timescale: u64) -> Result<Option<f64>, MseError> {
+    if movie_timescale == 0 {
+        return Ok(None);
+    }
+    let mut c = ByteCursor::new(payload);
+    let version = c.read_u8()?;
+    let _flags = c.read_u24_be()?;
+    let duration = if version == 0 {
+        let raw = c.read_u32_be()?;
+        (raw > 0 && raw != u32::MAX).then_some(raw as f64 / movie_timescale as f64)
+    } else if version == 1 {
+        let raw = c.read_u64_be()?;
+        (raw > 0 && raw != u64::MAX).then_some(raw as f64 / movie_timescale as f64)
+    } else {
+        None
+    };
+    Ok(duration)
+}
+
+fn parse_mvex(
+    payload: &[u8],
+    movie_timescale: u64,
+) -> Result<(Vec<TrexDefaults>, Option<f64>), MseError> {
     let mut defaults = Vec::new();
+    let mut mehd_duration = None;
     let mut offset = 0usize;
     while offset < payload.len() {
         let mut c = ByteCursor::new(&payload[offset..]);
         let header = read_iso_box_header(&mut c, Some(payload.len() - offset))?;
         let (box_payload, box_end) = iso_box_payload(payload, offset, header)?;
-        if &header.box_type == b"trex" {
-            defaults.push(parse_trex(box_payload)?);
+        match &header.box_type {
+            b"trex" => defaults.push(parse_trex(box_payload)?),
+            b"mehd" => {
+                if mehd_duration.is_none() {
+                    mehd_duration = parse_mehd(box_payload, movie_timescale)?;
+                }
+            },
+            _ => {},
         }
         offset = box_end;
     }
-    Ok(defaults)
+    Ok((defaults, mehd_duration))
 }
 
-fn parse_moov(payload: &[u8]) -> Result<Vec<MseTrackInfo>, MseError> {
+fn parse_moov(payload: &[u8]) -> Result<(Vec<MseTrackInfo>, Option<f64>), MseError> {
     let mut movie_timescale = 0u64;
+    let mut mvhd_duration = None;
+    let mut mehd_duration = None;
     let mut traks = Vec::new();
     let mut trex_list = Vec::new();
 
@@ -580,7 +626,11 @@ fn parse_moov(payload: &[u8]) -> Result<Vec<MseTrackInfo>, MseError> {
         let header = read_iso_box_header(&mut c, Some(payload.len() - offset))?;
         let (box_payload, box_end) = iso_box_payload(payload, offset, header)?;
         if &header.box_type == b"mvhd" {
-            movie_timescale = parse_mvhd_timescale(box_payload)?;
+            let (ts, dur) = parse_mvhd(box_payload)?;
+            movie_timescale = ts;
+            if mvhd_duration.is_none() {
+                mvhd_duration = dur;
+            }
         }
         offset = box_end;
     }
@@ -597,7 +647,11 @@ fn parse_moov(payload: &[u8]) -> Result<Vec<MseTrackInfo>, MseError> {
                 }
             },
             b"mvex" => {
-                trex_list.extend(parse_mvex(box_payload)?);
+                let (defaults, frag_dur) = parse_mvex(box_payload, movie_timescale)?;
+                trex_list.extend(defaults);
+                if mehd_duration.is_none() {
+                    mehd_duration = frag_dur;
+                }
             },
             _ => {},
         }
@@ -615,7 +669,7 @@ fn parse_moov(payload: &[u8]) -> Result<Vec<MseTrackInfo>, MseError> {
     if traks.is_empty() {
         return Err(MseError::InvalidData("moov contains no valid tracks".into()));
     }
-    Ok(traks)
+    Ok((traks, mehd_duration.or(mvhd_duration)))
 }
 
 fn validate_sidx(payload: &[u8]) -> Result<(), MseError> {
@@ -1621,6 +1675,7 @@ struct WebmParserState {
     init_bytes: Vec<u8>,
     timestamp_scale_ns: u64,
     parsed_info: bool,
+    parsed_duration: Option<f64>,
     parsed_tracks: Option<Vec<MseTrackInfo>>,
     init_emitted: bool,
     last_frame_duration: Option<f64>,
@@ -1695,7 +1750,19 @@ impl PendingSegmentBuffer {
         self.iso_media_prefix.clear();
         self.iso_pending_moof = None;
         self.webm.init_bytes.clear();
-        // Keep active_init, container, IDs, and audio_next_pts intact unless full reset.
+        self.webm.parsed_tracks = None;
+        self.webm.last_frame_duration = None;
+        // Keep active_init, container, IDs, timestamp_scale_ns, and audio_next_pts intact.
+        // After SourceBuffer.abort() in WebM, the next appended bytes may be a bare Cluster
+        // without repeating EBML/Segment headers.
+        if self
+            .active_init
+            .as_ref()
+            .is_some_and(|init| init.container == MseContainer::WebM)
+        {
+            self.webm.in_segment = true;
+            self.webm.init_emitted = true;
+        }
     }
 
     pub fn reset_for_change_type(&mut self) {
@@ -1841,7 +1908,7 @@ impl PendingSegmentBuffer {
                     self.iso_init_prefix.extend_from_slice(full_box);
                 },
                 b"moov" => {
-                    let tracks = parse_moov(payload)?;
+                    let (tracks, duration) = parse_moov(payload)?;
                     self.iso_media_prefix.clear();
                     let mut init_bytes = std::mem::take(&mut self.iso_init_prefix);
                     init_bytes.extend_from_slice(full_box);
@@ -1872,6 +1939,7 @@ impl PendingSegmentBuffer {
                         bytes: Arc::new(init_bytes),
                         container: MseContainer::IsoBmff,
                         tracks,
+                        duration,
                         init_data_cenc,
                     };
                     self.active_init = Some(init.clone());
@@ -1968,6 +2036,7 @@ impl PendingSegmentBuffer {
                     bytes: Arc::new(init_bytes),
                     container: MseContainer::WebM,
                     tracks,
+                    duration: self.webm.parsed_duration.take(),
                     init_data_cenc: None,
                 };
                 self.active_init = Some(init.clone());
@@ -1997,6 +2066,11 @@ impl PendingSegmentBuffer {
                     offset = pstart;
                     continue;
                 }
+                if id == EBML_ID_CLUSTER && self.active_init.is_some() {
+                    self.webm.in_segment = true;
+                    self.webm.init_emitted = true;
+                    continue;
+                }
                 let sz = size_opt.ok_or_else(|| {
                     MseError::InvalidData("unknown-size non-Segment top-level EBML element".into())
                 })?;
@@ -2013,6 +2087,7 @@ impl PendingSegmentBuffer {
                     self.webm.init_bytes.extend_from_slice(&self.buffer[offset..pend]);
                     self.webm.timestamp_scale_ns = 1_000_000;
                     self.webm.parsed_info = false;
+                    self.webm.parsed_duration = None;
                     self.webm.parsed_tracks = None;
                     self.webm.init_emitted = false;
                     self.webm.last_frame_duration = None;
@@ -2044,8 +2119,12 @@ impl PendingSegmentBuffer {
                     let pend = end_opt.ok_or_else(|| {
                         MseError::InvalidData("unknown-size WebM Info".into())
                     })?;
-                    let (ts_scale, _dur) = parse_webm_info(&self.buffer[pstart..pend])?;
+                    let (ts_scale, dur) = parse_webm_info(&self.buffer[pstart..pend])?;
                     self.webm.timestamp_scale_ns = ts_scale;
+                    self.webm.parsed_duration = dur.and_then(|ticks| {
+                        let secs = ticks * (ts_scale as f64) / 1_000_000_000.0;
+                        (secs.is_finite() && secs > 0.0).then_some(secs)
+                    });
                     self.webm.parsed_info = true;
                     if !self.webm.init_emitted {
                         self.webm.init_bytes.extend_from_slice(&self.buffer[offset..pend]);
@@ -2183,6 +2262,7 @@ impl PendingSegmentBuffer {
                         default_sample_size: 0,
                         default_sample_flags: 0,
                     }],
+                    duration: None,
                     init_data_cenc: None,
                 };
                 self.active_init = Some(init.clone());
@@ -2674,25 +2754,49 @@ impl MseTrackBuffer {
         Ok(removed_ids)
     }
 
+    fn contiguous_run_end_abr(&self, start_idx: usize) -> f64 {
+        let mut prev_end = self.media_segments[start_idx].end_pts;
+        for seg in &self.media_segments[start_idx + 1..] {
+            if seg.start_pts > prev_end + BUFFERED_ADJACENCY_TOLERANCE_SECS {
+                break;
+            }
+            prev_end = prev_end.max(seg.end_pts);
+        }
+        prev_end
+    }
+
     fn seek_keyframe_index(&self, target_time: f64) -> Option<usize> {
-        if !target_time.is_finite() || target_time < 0.0 {
+        if !target_time.is_finite() || target_time < 0.0 || self.media_segments.is_empty() {
             return None;
         }
+        let highest_end = self.media_segments.last().map_or(0.0, |seg| seg.end_pts);
+        let run_covers_target = |idx: usize| -> bool {
+            let run_end = self.contiguous_run_end_abr(idx);
+            if run_end + BUFFERED_ADJACENCY_TOLERANCE_SECS >= target_time {
+                return true;
+            }
+            // Allow clamping slightly past the final buffered segment at stream end.
+            run_end + 1e-6 >= highest_end && target_time <= highest_end + 0.25
+        };
+
         self.media_segments
             .iter()
             .enumerate()
             .rev()
-            .find(|(_, seg)| seg.is_keyframe && seg.start_pts <= target_time + 1e-6)
+            .find(|(idx, seg)| {
+                seg.is_keyframe && seg.start_pts <= target_time + 1e-6 && run_covers_target(*idx)
+            })
             .map(|(idx, _)| idx)
             .or_else(|| {
-                // Handle streams whose initial keyframe begins slightly after 0.0 (e.g. 0.04s).
+                // Handle streams whose initial keyframe begins slightly after target (e.g. 0.04s).
                 self.media_segments
                     .iter()
                     .enumerate()
-                    .find(|(_, seg)| {
+                    .find(|(idx, seg)| {
                         seg.is_keyframe
                             && seg.start_pts <= target_time + 0.25
                             && seg.end_pts > target_time - 0.05
+                            && run_covers_target(*idx)
                     })
                     .map(|(idx, _)| idx)
             })
@@ -3430,5 +3534,82 @@ mod tests {
         let kids = crate::cenc::extract_kids_from_cenc_pssh(&res.encrypted_init_data[0].1)
             .expect("valid synthesized pssh");
         assert_eq!(kids, vec![kid]);
+    }
+
+    #[test]
+    fn webm_abort_then_bare_cluster_append_preserves_segment_state() {
+        let mut buf = MseTrackBuffer::new_video();
+        let init = build_webm_init(1_000_000, "V_VP9");
+        assert_eq!(buf.append(&init).unwrap().init_segments_parsed, 1);
+
+        let mut blocks0 = build_webm_simple_block(1, 0, true, 16);
+        blocks0.extend_from_slice(&build_webm_simple_block(1, 500, false, 16));
+        let cluster0 = build_webm_cluster(0, &blocks0, false);
+        assert_eq!(buf.append(&cluster0).unwrap().media_segments_parsed, 1);
+
+        // Simulate incomplete append interrupted by SourceBuffer.abort() on seek.
+        buf.append(&[0x1F, 0x43, 0xB6, 0x75, 0x88]).unwrap();
+        buf.abort();
+
+        // Next append is a bare WebM finite-size Cluster (no EBML/Segment header).
+        let mut blocks1 = build_webm_simple_block(1, 0, true, 16);
+        blocks1.extend_from_slice(&build_webm_simple_block(1, 500, false, 16));
+        let cluster1 = build_webm_cluster(5000, &blocks1, false);
+        let r1 = buf.append(&cluster1).unwrap();
+        assert_eq!(r1.media_segments_parsed, 1);
+
+        // Second abort followed by an unknown-size bare Cluster closed on end_of_stream().
+        buf.abort();
+        let mut blocks2 = build_webm_simple_block(1, 0, true, 16);
+        blocks2.extend_from_slice(&build_webm_simple_block(1, 500, false, 16));
+        let cluster2 = build_webm_cluster(6000, &blocks2, true);
+        let r2_pending = buf.append(&cluster2).unwrap();
+        assert_eq!(r2_pending.media_segments_parsed, 0);
+        let r2_flushed = buf.end_of_stream().unwrap();
+        assert_eq!(r2_flushed.media_segments_parsed, 1);
+
+        assert_eq!(buf.buffered(), vec![0.0..1.0, 5.0..7.0]);
+    }
+
+    #[test]
+    fn unbuffered_forward_and_backward_seek_returns_empty_until_target_appended() {
+        let mut buf = MseTrackBuffer::new_video();
+        let init = build_webm_init(1_000_000, "V_VP9");
+        buf.append(&init).unwrap();
+
+        // Buffer [0.0..10.0] in two 5s clusters.
+        for t_ms in [0u32, 5000u32] {
+            let mut b = build_webm_simple_block(1, 0, true, 16);
+            b.extend_from_slice(&build_webm_simple_block(1, 2500, false, 16));
+            buf.append(&build_webm_cluster(t_ms, &b, false)).unwrap();
+        }
+        assert_eq!(buf.buffered(), vec![0.0..10.0]);
+
+        // Forward seek to unbuffered 60.0s must NOT match keyframe at 5.0s.
+        assert!(buf.seek_keyframe_start(60.0).is_none());
+        assert!(buf.segments_for_seek_abr(60.0).is_empty());
+        assert!(buf.segments_for_seek(60.0).is_none());
+
+        // Appending [58.0..63.0] unlocks seek(60.0) starting cleanly at keyframe 58.0s.
+        let mut b_far = build_webm_simple_block(1, 0, true, 16);
+        b_far.extend_from_slice(&build_webm_simple_block(1, 2500, false, 16));
+        buf.append(&build_webm_cluster(58_000, &b_far, false)).unwrap();
+        assert_eq!(buf.seek_keyframe_start(60.0), Some(58.0));
+        let abr_far = buf.segments_for_seek_abr(60.0);
+        assert_eq!(abr_far.len(), 1);
+        assert!((abr_far[0].1.start_pts - 58.0).abs() < 1e-6);
+
+        // Remove [0.0..10.0] and verify backward seek to unbuffered 3.0s returns empty
+        // until [0.0..5.0] is re-appended.
+        buf.remove(0.0, 10.0).unwrap();
+        assert_eq!(buf.buffered(), vec![58.0..63.0]);
+        assert!(buf.seek_keyframe_start(3.0).is_none());
+        assert!(buf.segments_for_seek_abr(3.0).is_empty());
+
+        let mut b0 = build_webm_simple_block(1, 0, true, 16);
+        b0.extend_from_slice(&build_webm_simple_block(1, 2500, false, 16));
+        buf.append(&build_webm_cluster(0, &b0, false)).unwrap();
+        assert_eq!(buf.seek_keyframe_start(3.0), Some(0.0));
+        assert_eq!(buf.segments_for_seek_abr(3.0).len(), 1);
     }
 }

@@ -5,17 +5,21 @@
 use std::cell::Cell;
 use std::collections::hash_map::Entry;
 use std::rc::Rc;
+use std::time::{Duration, Instant};
 
 use crossbeam_channel::Sender;
 use embedder_traits::{
     AnimationState, InputEvent, InputEventAndId, InputEventId, InputEventResult,
     PaintHitTestResult, Scroll, TouchEvent, TouchEventType, ViewportDetails, WebViewPoint,
-    WheelEvent,
+    WheelEvent, WheelMode,
 };
 use euclid::{Scale, Size2D, Vector2D};
 use log::{debug, warn};
 use malloc_size_of::MallocSizeOf;
-use paint_api::display_list::ScrollType;
+use paint_api::display_list::{
+    MandatorySnapGestureTracker, ScrollDeltaPreview, ScrollSnapStrictness, ScrollType,
+    SpatialTreeNodeInfo,
+};
 use paint_api::viewport_description::{
     DEFAULT_PAGE_ZOOM, MAX_PAGE_ZOOM, MIN_PAGE_ZOOM, ViewportDescription,
 };
@@ -37,11 +41,168 @@ use crate::paint::RepaintReason;
 use crate::painter::Painter;
 use crate::pinch_zoom::PinchZoom;
 use crate::pipeline_details::PipelineDetails;
-use crate::refresh_driver::BaseRefreshDriver;
+use crate::refresh_driver::{BaseRefreshDriver, RefreshDriverObserver};
 use crate::touch::{
     PanPolicyInput, PendingTouchInputEvent, TouchHandler, TouchIdMoveTracking, TouchMoveAllowed,
     TouchSequenceState,
 };
+
+const DISCRETE_WHEEL_TAU_SECS: f64 = 0.060;
+const DISCRETE_WHEEL_FIRST_FRAME_DT_SECS: f64 = 0.010;
+const DISCRETE_WHEEL_MIN_DT_SECS: f64 = 0.001;
+const DISCRETE_WHEEL_MAX_DT_SECS: f64 = 0.050;
+const DISCRETE_WHEEL_REMAINDER_SNAP_PX: f64 = 0.5;
+const DISCRETE_WHEEL_MIN_MAGNITUDE_PX: f64 = 38.0;
+const CONTINUOUS_WHEEL_HARD_THRESHOLD_PX: f64 = 58.0;
+const CONTINUOUS_WHEEL_STREAM_GAP: Duration = Duration::from_millis(45);
+const PROGRAMMATIC_SMOOTH_SCROLL_DURATION: Duration = Duration::from_millis(250);
+const PROGRAMMATIC_SMOOTH_SCROLL_EPSILON: f32 = 1e-4;
+const PROGRAMMATIC_SMOOTH_SCROLL_SAME_TARGET_EPSILON: f32 = 0.05;
+
+fn interpolate_wheel_axis(remaining: &mut f64, factor: f64) -> f64 {
+    if *remaining == 0.0 {
+        return 0.0;
+    }
+    if remaining.abs() < DISCRETE_WHEEL_REMAINDER_SNAP_PX {
+        let step = *remaining;
+        *remaining = 0.0;
+        return step;
+    }
+    let step = *remaining * factor;
+    *remaining -= step;
+    if remaining.abs() < DISCRETE_WHEEL_REMAINDER_SNAP_PX {
+        let rem = *remaining;
+        *remaining = 0.0;
+        step + rem
+    } else {
+        step
+    }
+}
+
+struct WheelScrollAnimation {
+    remaining_device_delta: Vector2D<f64, DevicePixel>,
+    cursor: DevicePoint,
+    target_pipeline_id: Option<PipelineId>,
+    target_external_scroll_id: Option<ExternalScrollId>,
+    last_tick_at: Option<Instant>,
+}
+
+impl WheelScrollAnimation {
+    fn new(cursor: DevicePoint) -> Self {
+        Self {
+            remaining_device_delta: Vector2D::zero(),
+            cursor,
+            target_pipeline_id: None,
+            target_external_scroll_id: None,
+            last_tick_at: None,
+        }
+    }
+
+    fn add_delta(&mut self, delta: DeviceVector2D, cursor: DevicePoint) {
+        let dx = f64::from(delta.x);
+        let dy = f64::from(delta.y);
+        if dx != 0.0 &&
+            self.remaining_device_delta.x != 0.0 &&
+            dx.signum() != self.remaining_device_delta.x.signum()
+        {
+            self.remaining_device_delta.x = 0.0;
+        }
+        if dy != 0.0 &&
+            self.remaining_device_delta.y != 0.0 &&
+            dy.signum() != self.remaining_device_delta.y.signum()
+        {
+            self.remaining_device_delta.y = 0.0;
+        }
+        self.remaining_device_delta.x += dx;
+        self.remaining_device_delta.y += dy;
+        self.cursor = cursor;
+    }
+
+    fn remaining_as_device_vector(&self) -> DeviceVector2D {
+        DeviceVector2D::new(
+            self.remaining_device_delta.x as f32,
+            self.remaining_device_delta.y as f32,
+        )
+    }
+
+    fn clamp_to_available_device_delta(&mut self, available: DeviceVector2D) {
+        let avail_x = f64::from(available.x);
+        let avail_y = f64::from(available.y);
+        if self.remaining_device_delta.x == 0.0 ||
+            avail_x == 0.0 ||
+            self.remaining_device_delta.x.signum() != avail_x.signum()
+        {
+            self.remaining_device_delta.x = 0.0;
+        } else if self.remaining_device_delta.x.abs() > avail_x.abs() {
+            self.remaining_device_delta.x = avail_x;
+        }
+        if self.remaining_device_delta.y == 0.0 ||
+            avail_y == 0.0 ||
+            self.remaining_device_delta.y.signum() != avail_y.signum()
+        {
+            self.remaining_device_delta.y = 0.0;
+        } else if self.remaining_device_delta.y.abs() > avail_y.abs() {
+            self.remaining_device_delta.y = avail_y;
+        }
+    }
+
+    fn is_empty(&self) -> bool {
+        self.remaining_device_delta.x == 0.0 && self.remaining_device_delta.y == 0.0
+    }
+
+    fn take_step(&mut self, now: Instant, is_initial_step: bool) -> DeviceVector2D {
+        let dt_secs = if is_initial_step {
+            DISCRETE_WHEEL_FIRST_FRAME_DT_SECS
+        } else {
+            match self.last_tick_at {
+                None => DISCRETE_WHEEL_FIRST_FRAME_DT_SECS,
+                Some(prev) => now
+                    .saturating_duration_since(prev)
+                    .as_secs_f64()
+                    .clamp(DISCRETE_WHEEL_MIN_DT_SECS, DISCRETE_WHEEL_MAX_DT_SECS),
+            }
+        };
+        self.last_tick_at = Some(now);
+        let factor = 1.0 - (-dt_secs / DISCRETE_WHEEL_TAU_SECS).exp();
+        let step_x = interpolate_wheel_axis(&mut self.remaining_device_delta.x, factor);
+        let step_y = interpolate_wheel_axis(&mut self.remaining_device_delta.y, factor);
+        DeviceVector2D::new(step_x as f32, step_y as f32)
+    }
+}
+
+struct WheelScrollRefreshDriverObserver {
+    webview_id: WebViewId,
+}
+
+impl RefreshDriverObserver for WheelScrollRefreshDriverObserver {
+    fn frame_started(&self, painter: &mut Painter) -> bool {
+        painter
+            .webview_renderer_mut(self.webview_id)
+            .is_some_and(WebViewRenderer::update_wheel_scroll_at_new_frame_start)
+    }
+}
+
+struct ProgrammaticSmoothScroll {
+    pipeline_id: PipelineId,
+    external_scroll_id: ExternalScrollId,
+    start_offset: LayoutVector2D,
+    target_offset: LayoutVector2D,
+    started_at: Instant,
+    duration: Duration,
+    did_step: bool,
+}
+
+struct ProgrammaticSmoothScrollRefreshDriverObserver {
+    webview_id: WebViewId,
+}
+
+impl RefreshDriverObserver for ProgrammaticSmoothScrollRefreshDriverObserver {
+    fn frame_started(&self, painter: &mut Painter) -> bool {
+        painter
+            .webview_renderer_mut(self.webview_id)
+            .is_some_and(WebViewRenderer::update_smooth_scroll_at_new_frame_start)
+    }
+}
 
 #[derive(Clone, Copy)]
 pub(crate) struct ScrollEvent {
@@ -99,12 +260,33 @@ pub(crate) struct WebViewRenderer {
     pub pipelines: FxHashMap<PipelineId, PipelineDetails>,
     /// Pending scroll/zoom events.
     pending_scroll_zoom_events: Vec<ScrollZoomEvent>,
+    /// Discrete mouse-wheel deltas awaiting hit-test / snap classification in `perform_updates`.
+    pending_discrete_wheel_scrolls: Vec<(DeviceVector2D, DevicePoint)>,
+    /// Active compositor-interpolated discrete wheel scroll for non-snap containers.
+    wheel_scroll_animation: Option<WheelScrollAnimation>,
+    /// Whether `WheelScrollRefreshDriverObserver` is currently registered with `BaseRefreshDriver`.
+    wheel_scroll_observer_registered: bool,
+    /// Active programmatic `{ behavior: "smooth" }` scroll animations keyed by node.
+    programmatic_smooth_scrolls: Vec<ProgrammaticSmoothScroll>,
+    /// Whether `ProgrammaticSmoothScrollRefreshDriverObserver` is currently registered.
+    smooth_scroll_observer_registered: bool,
+    /// Whether the refresh driver signalled a new frame for programmatic smooth scrolling.
+    smooth_scroll_frame_advance_pending: bool,
+    /// Nodes whose stepped programmatic smooth scroll was cancelled prior to reset/sync.
+    cancelled_stepped_smooth_scrolls: Vec<(PipelineId, ExternalScrollId)>,
+    /// Timestamp of the last handled `WheelEvent`, used to identify continuous touchpad streams.
+    last_wheel_handled_at: Option<Instant>,
+    /// Whether recent wheel events belong to a continuous 1:1 touchpad/coasting stream.
+    in_continuous_wheel_stream: bool,
     /// A map of pending wheel events. These are events that have been sent to script,
     /// but are waiting for processing. When they are handled by script, they may trigger
     /// scroll events depending on whether `preventDefault()` was called on the event.
     pending_wheel_events: FxHashMap<InputEventId, WheelEvent>,
     /// Touch input state machine
     touch_handler: TouchHandler,
+    /// Per-node mandatory scroll-snap gesture tracker that absorbs decaying
+    /// trailing deltas from the same wheel/touchpad gesture after snapping.
+    mandatory_snap_gestures: MandatorySnapGestureTracker,
     /// "Desktop-style" zoom that resizes the viewport to fit the window.
     pub page_zoom: Scale<f32, CSSPixel, DeviceIndependentPixel>,
     /// "Mobile-style" zoom that does not reflow the page. When there is no [`PinchZoom`] a
@@ -157,7 +339,17 @@ impl WebViewRenderer {
             rect,
             pipelines: Default::default(),
             touch_handler: TouchHandler::new(webview_id),
+            mandatory_snap_gestures: Default::default(),
             pending_scroll_zoom_events: Default::default(),
+            pending_discrete_wheel_scrolls: Default::default(),
+            wheel_scroll_animation: None,
+            wheel_scroll_observer_registered: false,
+            programmatic_smooth_scrolls: Vec::new(),
+            smooth_scroll_observer_registered: false,
+            smooth_scroll_frame_advance_pending: false,
+            cancelled_stepped_smooth_scrolls: Vec::new(),
+            last_wheel_handled_at: None,
+            in_continuous_wheel_stream: false,
             pending_wheel_events: Default::default(),
             page_zoom: DEFAULT_PAGE_ZOOM,
             pinch_zoom: PinchZoom::new(rect),
@@ -208,6 +400,10 @@ impl WebViewRenderer {
         let _ = self.embedder_to_constellation_sender.send(
             EmbedderToConstellationMessage::SetWebViewHidden(self.id, new_value),
         );
+        if new_value {
+            self.pending_discrete_wheel_scrolls.clear();
+            self.wheel_scroll_animation = None;
+        }
         self.update_animation_state();
         true
     }
@@ -246,8 +442,20 @@ impl WebViewRenderer {
 
         // Flush the LCP candidates when exiting pipeline.
         pipeline.get_mut().lcp_candidates.clear();
+        self.mandatory_snap_gestures
+            .remove_pipeline(pipeline_id.into());
+        if self
+            .wheel_scroll_animation
+            .as_ref()
+            .is_some_and(|anim| anim.target_pipeline_id == Some(pipeline_id))
+        {
+            self.wheel_scroll_animation = None;
+        }
+        self.programmatic_smooth_scrolls
+            .retain(|scroll| scroll.pipeline_id != pipeline_id);
 
         pipeline.remove_entry();
+        self.update_animation_state();
         true
     }
 
@@ -270,17 +478,28 @@ impl WebViewRenderer {
         pipeline_id: PipelineId,
         scrolled_node: ExternalScrollId,
     ) {
-        let Some(details) = self.pipelines.get(&pipeline_id) else {
-            return;
-        };
+        self.send_scroll_positions_to_layout_with_empty(pipeline_id, scrolled_node, false);
+    }
 
-        let offsets = details.scroll_tree.scroll_offsets();
+    fn send_scroll_positions_to_layout_with_empty(
+        &self,
+        pipeline_id: PipelineId,
+        scrolled_node: ExternalScrollId,
+        allow_empty_offsets: bool,
+    ) {
+        let smooth_scroll_active =
+            self.has_active_programmatic_smooth_scroll(pipeline_id, scrolled_node);
+        let offsets = self
+            .pipelines
+            .get(&pipeline_id)
+            .map(|details| details.scroll_tree.scroll_offsets())
+            .unwrap_or_default();
 
         // This might be true if we have not received a display list from the layout
         // associated with this pipeline yet. In that case, the layout is not ready to
         // receive scroll offsets anyway, so just save time and prevent other issues by
-        // not sending them.
-        if offsets.is_empty() {
+        // not sending them (unless clearing a smooth-scroll registration in Script).
+        if offsets.is_empty() && !allow_empty_offsets {
             return;
         }
 
@@ -290,9 +509,20 @@ impl WebViewRenderer {
                 ScrollStateUpdate {
                     scrolled_node,
                     offsets,
+                    smooth_scroll_active,
                 },
             ),
         );
+    }
+
+    fn has_active_programmatic_smooth_scroll(
+        &self,
+        pipeline_id: PipelineId,
+        external_scroll_id: ExternalScrollId,
+    ) -> bool {
+        self.programmatic_smooth_scrolls.iter().any(|scroll| {
+            scroll.pipeline_id == pipeline_id && scroll.external_scroll_id == external_scroll_id
+        })
     }
 
     pub(crate) fn set_frame_tree_on_pipeline_details(
@@ -368,7 +598,8 @@ impl WebViewRenderer {
     }
 
     fn update_animation_state(&mut self) {
-        self.animating = self.pipelines.values().any(PipelineDetails::animating);
+        self.animating = self.pipelines.values().any(PipelineDetails::animating) ||
+            self.has_active_programmatic_smooth_scrolls();
         self.webview.set_animating(self.animating());
     }
 
@@ -443,7 +674,7 @@ impl WebViewRenderer {
                             self.id
                         );
                     } else {
-                        warn!("Empty hit test result for input event, ignoring.");
+                        debug!("Empty hit test result for input event, ignoring.");
                     }
                     return false;
                 }
@@ -812,12 +1043,380 @@ impl WebViewRenderer {
         cursor: DevicePoint,
         scroll_type: ScrollType,
     ) {
+        if matches!(scroll, Scroll::Start | Scroll::End) {
+            self.pending_discrete_wheel_scrolls.clear();
+            self.wheel_scroll_animation = None;
+        }
         self.pending_scroll_zoom_events
             .push(ScrollZoomEvent::Scroll(ScrollEvent {
                 scroll,
                 point: cursor,
                 scroll_type,
             }));
+    }
+
+    fn is_snap_constrained_on_delta(
+        preview: &ScrollDeltaPreview,
+        layout_delta: LayoutVector2D,
+    ) -> bool {
+        (preview.x_strictness != ScrollSnapStrictness::None && layout_delta.x.abs() > 0.0) ||
+            (preview.y_strictness != ScrollSnapStrictness::None && layout_delta.y.abs() > 0.0)
+    }
+
+    fn preview_discrete_wheel_target(
+        &self,
+        render_api: &RenderApi,
+        point: DevicePoint,
+        delta: DeviceVector2D,
+    ) -> Option<(PipelineId, ScrollDeltaPreview)> {
+        let device_pixels_per_page = self.device_pixels_per_page_pixel();
+        let layout_delta = (delta / device_pixels_per_page).cast_unit();
+        let hit_test_results = self.hit_test(render_api, point);
+        let mut previous_pipeline_id = None;
+        for hit_test_result in hit_test_results {
+            if previous_pipeline_id.replace(hit_test_result.pipeline_id) ==
+                Some(hit_test_result.pipeline_id)
+            {
+                continue;
+            }
+            let Some(pipeline_details) = self.pipelines.get(&hit_test_result.pipeline_id) else {
+                continue;
+            };
+            if let Some(preview) = pipeline_details
+                .scroll_tree
+                .preview_scroll_delta_node_or_ancestor(
+                    hit_test_result.external_scroll_id,
+                    layout_delta,
+                    ScrollType::InputEvents,
+                )
+            {
+                return Some((hit_test_result.pipeline_id, preview));
+            }
+        }
+        None
+    }
+
+    pub(crate) fn update_smooth_scroll_at_new_frame_start(&mut self) -> bool {
+        if self.programmatic_smooth_scrolls.is_empty() {
+            self.smooth_scroll_observer_registered = false;
+            self.smooth_scroll_frame_advance_pending = false;
+            return false;
+        }
+        self.smooth_scroll_frame_advance_pending = true;
+        true
+    }
+
+    pub(crate) fn start_programmatic_smooth_scroll(
+        &mut self,
+        pipeline_id: PipelineId,
+        external_scroll_id: ExternalScrollId,
+        target_offset: LayoutVector2D,
+    ) -> bool {
+        let Some(node_info) = self.pipelines.get(&pipeline_id).and_then(|details| {
+            details.scroll_tree.nodes.iter().find_map(|node| match &node.info {
+                SpatialTreeNodeInfo::Scroll(info) if info.external_id == external_scroll_id => Some((
+                    info.offset,
+                    info.content_rect.size() - info.clip_rect.size(),
+                    info.scroll_sensitivity,
+                )),
+                _ => None,
+            })
+        }) else {
+            self.cancel_programmatic_smooth_scroll(pipeline_id, external_scroll_id);
+            self.send_scroll_positions_to_layout_with_empty(pipeline_id, external_scroll_id, true);
+            return false;
+        };
+
+        let (start_offset, scrollable_size, scroll_sensitivity) = node_info;
+        let clamped_x = if scrollable_size.width > 0.0 &&
+            scroll_sensitivity.x.contains(ScrollType::Script)
+        {
+            target_offset.x.clamp(0.0, scrollable_size.width)
+        } else {
+            start_offset.x
+        };
+        let clamped_y = if scrollable_size.height > 0.0 &&
+            scroll_sensitivity.y.contains(ScrollType::Script)
+        {
+            target_offset.y.clamp(0.0, scrollable_size.height)
+        } else {
+            start_offset.y
+        };
+        let clamped_target = LayoutVector2D::new(clamped_x, clamped_y);
+        if self.programmatic_smooth_scrolls.iter().any(|scroll| {
+            scroll.pipeline_id == pipeline_id &&
+                scroll.external_scroll_id == external_scroll_id &&
+                (scroll.target_offset - clamped_target).length() <
+                    PROGRAMMATIC_SMOOTH_SCROLL_SAME_TARGET_EPSILON
+        }) {
+            return false;
+        }
+
+        let had_stepped =
+            self.cancel_programmatic_smooth_scroll(pipeline_id, external_scroll_id) |
+                self.take_cancelled_stepped_smooth_scroll(pipeline_id, external_scroll_id);
+        if (clamped_target - start_offset).length() < PROGRAMMATIC_SMOOTH_SCROLL_EPSILON {
+            self.send_scroll_positions_to_layout_with_empty(pipeline_id, external_scroll_id, true);
+            return false;
+        }
+
+        self.programmatic_smooth_scrolls
+            .push(ProgrammaticSmoothScroll {
+                pipeline_id,
+                external_scroll_id,
+                start_offset,
+                target_offset: clamped_target,
+                started_at: Instant::now(),
+                duration: PROGRAMMATIC_SMOOTH_SCROLL_DURATION,
+                did_step: had_stepped,
+            });
+        if !self.smooth_scroll_observer_registered {
+            self.smooth_scroll_observer_registered = true;
+            self.refresh_driver
+                .add_observer(Rc::new(ProgrammaticSmoothScrollRefreshDriverObserver {
+                    webview_id: self.id,
+                }));
+        }
+        self.update_animation_state();
+        true
+    }
+
+    pub(crate) fn cancel_programmatic_smooth_scroll(
+        &mut self,
+        pipeline_id: PipelineId,
+        external_scroll_id: ExternalScrollId,
+    ) -> bool {
+        let mut cancelled_any = false;
+        let mut cancelled_stepped = false;
+        self.programmatic_smooth_scrolls.retain(|scroll| {
+            let matches = scroll.pipeline_id == pipeline_id &&
+                scroll.external_scroll_id == external_scroll_id;
+            if matches {
+                cancelled_any = true;
+                cancelled_stepped |= scroll.did_step;
+            }
+            !matches
+        });
+        if cancelled_any {
+            self.update_animation_state();
+        }
+        cancelled_stepped
+    }
+
+    pub(crate) fn record_cancelled_stepped_smooth_scroll(
+        &mut self,
+        pipeline_id: PipelineId,
+        external_scroll_id: ExternalScrollId,
+    ) {
+        if !self
+            .cancelled_stepped_smooth_scrolls
+            .contains(&(pipeline_id, external_scroll_id))
+        {
+            self.cancelled_stepped_smooth_scrolls
+                .push((pipeline_id, external_scroll_id));
+        }
+    }
+
+    pub(crate) fn take_cancelled_stepped_smooth_scroll(
+        &mut self,
+        pipeline_id: PipelineId,
+        external_scroll_id: ExternalScrollId,
+    ) -> bool {
+        let len_before = self.cancelled_stepped_smooth_scrolls.len();
+        self.cancelled_stepped_smooth_scrolls
+            .retain(|&id| id != (pipeline_id, external_scroll_id));
+        self.cancelled_stepped_smooth_scrolls.len() != len_before
+    }
+
+    pub(crate) fn has_active_programmatic_smooth_scrolls(&self) -> bool {
+        !self.programmatic_smooth_scrolls.is_empty()
+    }
+
+    pub(crate) fn programmatic_smooth_scroll_ids(
+        &self,
+        pipeline_id: PipelineId,
+    ) -> Vec<ExternalScrollId> {
+        self.programmatic_smooth_scrolls
+            .iter()
+            .filter(|scroll| scroll.pipeline_id == pipeline_id)
+            .map(|scroll| scroll.external_scroll_id)
+            .collect()
+    }
+
+    pub(crate) fn take_smooth_scroll_frame_advance_pending(&mut self) -> bool {
+        std::mem::replace(&mut self.smooth_scroll_frame_advance_pending, false)
+    }
+
+    pub(crate) fn advance_programmatic_smooth_scrolls(
+        &mut self,
+        now: Instant,
+    ) -> Vec<ScrollResult> {
+        if self.programmatic_smooth_scrolls.is_empty() {
+            return Vec::new();
+        }
+
+        let active = std::mem::take(&mut self.programmatic_smooth_scrolls);
+        let mut remaining = Vec::with_capacity(active.len());
+        let mut results = Vec::new();
+        let mut step_notifications = Vec::new();
+        let mut completions = Vec::new();
+
+        for mut scroll in active {
+            let Some(pipeline_details) = self.pipelines.get_mut(&scroll.pipeline_id) else {
+                continue;
+            };
+            let elapsed = now.saturating_duration_since(scroll.started_at);
+            let finished = elapsed >= scroll.duration;
+            let next_offset = if finished {
+                scroll.target_offset
+            } else {
+                let progress =
+                    (elapsed.as_secs_f64() / scroll.duration.as_secs_f64()).clamp(0.0, 1.0);
+                let inv = 1.0 - progress;
+                let eased = (1.0 - inv * inv * inv) as f32;
+                LayoutVector2D::new(
+                    scroll.start_offset.x + (scroll.target_offset.x - scroll.start_offset.x) * eased,
+                    scroll.start_offset.y + (scroll.target_offset.y - scroll.start_offset.y) * eased,
+                )
+            };
+
+            if let Some(offset) = pipeline_details
+                .scroll_tree
+                .set_scroll_offset_for_node_with_external_scroll_id(
+                    scroll.external_scroll_id,
+                    next_offset,
+                    ScrollType::Script,
+                )
+            {
+                scroll.did_step = true;
+                results.push(ScrollResult {
+                    hit_test_result: PaintHitTestResult {
+                        pipeline_id: scroll.pipeline_id,
+                        point_in_viewport: Default::default(),
+                        external_scroll_id: scroll.external_scroll_id,
+                    },
+                    external_scroll_id: scroll.external_scroll_id,
+                    offset,
+                });
+                if !finished {
+                    step_notifications.push((scroll.pipeline_id, scroll.external_scroll_id));
+                }
+            }
+
+            if finished {
+                completions.push((scroll.pipeline_id, scroll.external_scroll_id));
+            } else {
+                remaining.push(scroll);
+            }
+        }
+
+        self.programmatic_smooth_scrolls = remaining;
+        if self.programmatic_smooth_scrolls.is_empty() {
+            self.update_animation_state();
+        }
+        for (pipeline_id, external_scroll_id) in step_notifications {
+            self.send_scroll_positions_to_layout_for_pipeline(pipeline_id, external_scroll_id);
+        }
+        for (pipeline_id, external_scroll_id) in completions {
+            self.send_scroll_positions_to_layout_with_empty(pipeline_id, external_scroll_id, true);
+        }
+
+        results
+    }
+
+    pub(crate) fn update_wheel_scroll_at_new_frame_start(&mut self) -> bool {
+        let device_pixels_per_page = self.device_pixels_per_page_pixel();
+        let Some(mut anim) = self.wheel_scroll_animation.take() else {
+            self.wheel_scroll_observer_registered = false;
+            return false;
+        };
+
+        if let (Some(pipeline_id), Some(external_id)) =
+            (anim.target_pipeline_id, anim.target_external_scroll_id)
+        {
+            let full_layout_delta =
+                (anim.remaining_as_device_vector() / device_pixels_per_page).cast_unit();
+            let Some(details) = self.pipelines.get(&pipeline_id) else {
+                self.wheel_scroll_observer_registered = false;
+                return false;
+            };
+            let Some(preview) = details.scroll_tree.preview_scroll_delta_node_or_ancestor(
+                external_id,
+                full_layout_delta,
+                ScrollType::InputEvents,
+            ) else {
+                self.wheel_scroll_observer_registered = false;
+                return false;
+            };
+            if Self::is_snap_constrained_on_delta(&preview, full_layout_delta) {
+                let remaining = anim.remaining_as_device_vector();
+                self.on_scroll_window_event(
+                    Scroll::Delta(remaining.into()),
+                    anim.cursor,
+                    ScrollType::InputEvents,
+                );
+                self.wheel_scroll_observer_registered = false;
+                return false;
+            }
+            let avail_device =
+                (preview.new_offset - preview.old_offset).cast_unit() * device_pixels_per_page;
+            anim.clamp_to_available_device_delta(avail_device);
+            anim.target_external_scroll_id = Some(preview.external_id);
+        }
+
+        if anim.is_empty() {
+            self.wheel_scroll_observer_registered = false;
+            return false;
+        }
+
+        let step = anim.take_step(Instant::now(), false);
+        let cursor = anim.cursor;
+        if step != DeviceVector2D::zero() {
+            self.on_scroll_window_event(
+                Scroll::Delta(step.into()),
+                cursor,
+                ScrollType::InputEvents,
+            );
+        }
+
+        if anim.is_empty() {
+            self.wheel_scroll_observer_registered = false;
+            false
+        } else {
+            self.wheel_scroll_animation = Some(anim);
+            true
+        }
+    }
+
+    fn classify_discrete_wheel(&mut self, wheel_event: &WheelEvent, now: Instant) -> bool {
+        if wheel_event.delta.mode != WheelMode::DeltaPixel {
+            self.in_continuous_wheel_stream = false;
+            self.last_wheel_handled_at = Some(now);
+            return true;
+        }
+        let abs_x = wheel_event.delta.x.abs();
+        let abs_y = wheel_event.delta.y.abs();
+        let max_abs = abs_x.max(abs_y);
+        if max_abs == 0.0 || !abs_x.is_finite() || !abs_y.is_finite() {
+            return false;
+        }
+        let gap = self
+            .last_wheel_handled_at
+            .map(|prev| now.saturating_duration_since(prev));
+        self.last_wheel_handled_at = Some(now);
+        let is_fractional = abs_x.fract() >= 0.01 || abs_y.fract() >= 0.01;
+        let recent_continuous = self.in_continuous_wheel_stream &&
+            gap.is_some_and(|g| g < CONTINUOUS_WHEEL_STREAM_GAP);
+
+        if max_abs < DISCRETE_WHEEL_MIN_MAGNITUDE_PX ||
+            (recent_continuous && (max_abs < CONTINUOUS_WHEEL_HARD_THRESHOLD_PX || is_fractional))
+        {
+            self.in_continuous_wheel_stream = true;
+            false
+        } else {
+            self.in_continuous_wheel_stream = false;
+            true
+        }
     }
 
     /// Process pending scroll events for this [`WebViewRenderer`]. Returns a tuple containing:
@@ -830,7 +1429,9 @@ impl WebViewRenderer {
         &mut self,
         render_api: &RenderApi,
     ) -> (PinchZoomResult, Option<ScrollResult>) {
-        if self.pending_scroll_zoom_events.is_empty() {
+        if self.pending_scroll_zoom_events.is_empty() &&
+            self.pending_discrete_wheel_scrolls.is_empty()
+        {
             return (PinchZoomResult::DidNotPinchZoom, None);
         }
 
@@ -839,6 +1440,95 @@ impl WebViewRenderer {
         let mut combined_scroll_event: Option<ScrollEvent> = None;
         let mut new_pinch_zoom = self.pinch_zoom;
         let device_pixels_per_page_pixel = self.device_pixels_per_page_pixel();
+
+        let pending_discrete = std::mem::take(&mut self.pending_discrete_wheel_scrolls);
+        let mut had_new_discrete = false;
+        for (raw_delta, point) in pending_discrete {
+            let delta = if new_pinch_zoom.zoom_factor().0 > 1.0 + f32::EPSILON {
+                let mut pan_scroll = Scroll::Delta(raw_delta.into());
+                new_pinch_zoom.pan(&mut pan_scroll, device_pixels_per_page_pixel);
+                let Scroll::Delta(rem) = pan_scroll else {
+                    continue;
+                };
+                rem.as_device_vector(device_pixels_per_page_pixel)
+            } else {
+                raw_delta
+            };
+            if delta == DeviceVector2D::zero() {
+                continue;
+            }
+            let Some((pipeline_id, preview)) =
+                self.preview_discrete_wheel_target(render_api, point, delta)
+            else {
+                continue;
+            };
+            let layout_delta = (delta / device_pixels_per_page_pixel).cast_unit();
+            if Self::is_snap_constrained_on_delta(&preview, layout_delta) {
+                self.wheel_scroll_animation = None;
+                self.on_scroll_window_event(
+                    Scroll::Delta(delta.into()),
+                    point,
+                    ScrollType::InputEvents,
+                );
+                continue;
+            }
+            let anim = self
+                .wheel_scroll_animation
+                .get_or_insert_with(|| WheelScrollAnimation::new(point));
+            anim.add_delta(delta, point);
+            anim.target_pipeline_id = Some(pipeline_id);
+            anim.target_external_scroll_id = Some(preview.external_id);
+            let full_layout_delta =
+                (anim.remaining_as_device_vector() / device_pixels_per_page_pixel).cast_unit();
+            if let Some(details) = self.pipelines.get(&pipeline_id) &&
+                let Some(clamped_preview) = details.scroll_tree.preview_scroll_delta_node_or_ancestor(
+                    preview.external_id,
+                    full_layout_delta,
+                    ScrollType::InputEvents,
+                )
+            {
+                if Self::is_snap_constrained_on_delta(&clamped_preview, full_layout_delta) {
+                    let full_delta = anim.remaining_as_device_vector();
+                    self.wheel_scroll_animation = None;
+                    self.on_scroll_window_event(
+                        Scroll::Delta(full_delta.into()),
+                        point,
+                        ScrollType::InputEvents,
+                    );
+                } else {
+                    let avail_device = (clamped_preview.new_offset - clamped_preview.old_offset)
+                        .cast_unit() *
+                        device_pixels_per_page_pixel;
+                    anim.clamp_to_available_device_delta(avail_device);
+                    anim.target_external_scroll_id = Some(clamped_preview.external_id);
+                    had_new_discrete = true;
+                }
+            } else {
+                self.wheel_scroll_animation = None;
+            }
+        }
+
+        if had_new_discrete && let Some(mut anim) = self.wheel_scroll_animation.take() {
+            let step = anim.take_step(Instant::now(), true);
+            let cursor = anim.cursor;
+            if step != DeviceVector2D::zero() {
+                self.on_scroll_window_event(
+                    Scroll::Delta(step.into()),
+                    cursor,
+                    ScrollType::InputEvents,
+                );
+            }
+            if !anim.is_empty() {
+                self.wheel_scroll_animation = Some(anim);
+                if !self.wheel_scroll_observer_registered {
+                    self.wheel_scroll_observer_registered = true;
+                    self.refresh_driver
+                        .add_observer(Rc::new(WheelScrollRefreshDriverObserver {
+                            webview_id: self.id,
+                        }));
+                }
+            }
+        }
 
         for scroll_event in self.pending_scroll_zoom_events.drain(..) {
             match scroll_event {
@@ -957,12 +1647,46 @@ impl WebViewRenderer {
             if previous_pipeline_id.replace(hit_test_result.pipeline_id) !=
                 Some(hit_test_result.pipeline_id)
             {
+                let mut snap_preview = None;
+                let mut snap_now = None;
+                if scroll_type == ScrollType::InputEvents &&
+                    let ScrollLocation::Delta(delta) = scroll_location
+                {
+                    let Some(preview) = pipeline_details
+                        .scroll_tree
+                        .preview_scroll_delta_node_or_ancestor(
+                            hit_test_result.external_scroll_id,
+                            delta,
+                            scroll_type,
+                        )
+                    else {
+                        continue;
+                    };
+                    let now = Instant::now();
+                    if self
+                        .mandatory_snap_gestures
+                        .should_absorb(preview.external_id, delta, now)
+                    {
+                        return None;
+                    }
+                    snap_preview = Some((preview, delta));
+                    snap_now = Some(now);
+                }
+
                 let scroll_result = pipeline_details.scroll_tree.scroll_node_or_ancestor(
                     hit_test_result.external_scroll_id,
                     scroll_location,
                     scroll_type,
                 );
                 if let Some((external_scroll_id, offset)) = scroll_result {
+                    self.cancel_programmatic_smooth_scroll(
+                        hit_test_result.pipeline_id,
+                        external_scroll_id,
+                    );
+                    if let (Some((preview, delta)), Some(now)) = (snap_preview, snap_now) {
+                        self.mandatory_snap_gestures
+                            .record_if_mandatory_snap(&preview, delta, now);
+                    }
                     // We would like to cache the hit test for the node that that actually scrolls
                     // while panning, which we don't know until right now (as some nodes
                     // might be at the end of their scroll area). In particular, directionality of
@@ -1030,6 +1754,7 @@ impl WebViewRenderer {
             external_scroll_id,
         };
 
+        self.cancel_programmatic_smooth_scroll(root_pipeline_id, external_scroll_id);
         self.send_scroll_positions_to_layout_for_pipeline(root_pipeline_id, external_scroll_id);
 
         if pinch_zoom_result == PinchZoomResult::DidPinchZoom {
@@ -1221,10 +1946,21 @@ impl WebViewRenderer {
         if let Some(wheel_event) = self.pending_wheel_events.remove(&id) &&
             !result.contains(InputEventResult::DefaultPrevented)
         {
+            let now = Instant::now();
             // A scroll delta for a wheel event is the inverse of the wheel delta.
             let scroll_delta =
                 DeviceVector2D::new(-wheel_event.delta.x as f32, -wheel_event.delta.y as f32);
-            self.notify_scroll_event(Scroll::Delta(scroll_delta.into()), wheel_event.point);
+            if self.classify_discrete_wheel(&wheel_event, now) {
+                let point = wheel_event
+                    .point
+                    .as_device_point(self.device_pixels_per_page_pixel());
+                self.pending_discrete_wheel_scrolls
+                    .push((scroll_delta, point));
+            } else {
+                self.pending_discrete_wheel_scrolls.clear();
+                self.wheel_scroll_animation = None;
+                self.notify_scroll_event(Scroll::Delta(scroll_delta.into()), wheel_event.point);
+            }
         }
     }
 

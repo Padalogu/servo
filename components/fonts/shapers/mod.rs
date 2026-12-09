@@ -6,7 +6,7 @@ mod harfbuzz;
 
 use app_units::Au;
 use euclid::default::Point2D;
-use fonts_traits::FontFaceRuleInfo;
+use fonts_traits::{FontFaceRuleInfo, FontTemplateDescriptor};
 pub(crate) use harfbuzz::Shaper;
 use read_fonts::types::Tag;
 use rustc_hash::FxHashMap;
@@ -77,6 +77,7 @@ pub(crate) trait GlyphShapingResult {
 /// <https://drafts.csswg.org/css-fonts-4/#apply-font-matching-variations>.
 pub(crate) fn compute_used_font_features(
     options: &ShapingOptions,
+    template_descriptor: &FontTemplateDescriptor,
     font_face_rule: Option<&FontFaceRuleInfo>,
 ) -> impl Iterator<Item = (Tag, u32)> {
     let mut features = FxHashMap::default();
@@ -92,7 +93,15 @@ pub(crate) fn compute_used_font_features(
 
     // Step 7. If the font is defined via an @font-face rule, the font features implied
     // by the font-feature-settings descriptor in the @font-face rule are applied.
-    if let Some(font_feature_settings) =
+    if let Some(extras) = template_descriptor
+        .extras
+        .as_ref()
+        .filter(|extras| !extras.feature_settings.is_empty())
+    {
+        for &(tag, value) in &extras.feature_settings {
+            add_feature(Tag::from_u32(tag), value);
+        }
+    } else if let Some(font_feature_settings) =
         font_face_rule.and_then(|rule| rule.descriptors.font_feature_settings.as_ref())
     {
         for feature_setting in font_feature_settings.0.iter() {

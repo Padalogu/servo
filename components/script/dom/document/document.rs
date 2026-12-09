@@ -13,7 +13,7 @@ use std::ops::Deref;
 use std::rc::Rc;
 use std::str::FromStr;
 use std::sync::{Arc as StdArc, LazyLock};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use atomic_refcell::{AtomicRef, AtomicRefCell};
 use bitflags::bitflags;
@@ -38,13 +38,16 @@ use js::jsapi::JSObject;
 use js::realm::CurrentRealm;
 use js::rust::{HandleObject, HandleValue};
 use layout_api::{
-    ContainerTimingRecord, LCPCandidate, PendingRestyle, ReflowGoal, ReflowPhasesRun,
+    ContainerTimingRecord, LCPCandidate, PendingRestyle, QueryMsg, ReflowGoal, ReflowPhasesRun,
     ReflowStatistics, RestyleReason, ScrollContainerQueryFlags, TrustedNodeAddress,
 };
 use malloc_size_of::MallocSizeOfOps;
 use metrics::{InteractiveFlag, InteractiveWindow, ProgressiveWebMetrics};
+use net_traits::CookieContext;
 use net_traits::CookieSource::NonHTTP;
-use net_traits::CoreResourceMsg::{GetCookieStringForUrl, SetCookiesForUrl};
+use net_traits::CoreResourceMsg::{
+    GetVersionedCookieStringForUrlWithContext, SetCookiesForUrlWithContext,
+};
 use net_traits::image_cache::ImageCache;
 use net_traits::policy_container::PolicyContainer;
 use net_traits::pub_domains::{Site, is_pub_domain, is_same_site};
@@ -79,11 +82,15 @@ use servo_constellation_traits::{
 };
 use servo_media::{ClientContextId, ServoMedia};
 use servo_url::{ImmutableOrigin, MutableOrigin, ServoUrl};
+use style::animation::{AnimationSetKey, AnimationState as StyleAnimationState, KeyframesIterationState};
 use style::attr::AttrValue;
 use style::context::QuirksMode;
 use style::dom::OpaqueNode;
 use style::invalidation::element::restyle_hints::RestyleHint;
-use style::selector_parser::Snapshot;
+use style::properties::PropertyId;
+use style::properties::longhands::animation_direction::computed_value::single_value::T as StyleAnimationDirection;
+use style::properties::longhands::animation_fill_mode::computed_value::single_value::T as StyleAnimationFillMode;
+use style::selector_parser::{PseudoElement, Snapshot};
 use style::shared_lock::{SharedRwLock, SharedRwLockReadGuard};
 use style::str::{split_html_space_chars, str_join};
 use style::stylesheet_set::DocumentStylesheetSet;
@@ -92,21 +99,36 @@ use style::stylist::Stylist;
 use stylo_atoms::Atom;
 use time::Duration as TimeDuration;
 use url::{Host, Position};
+use webrender_api::ExternalScrollId;
+use webrender_api::units::LayoutVector2D;
 
 use crate::css::stylesheet_loader::StylesheetContextId;
 use crate::css::stylesheet_set::StylesheetSetRef;
 use crate::dom::animation::Animation;
+use crate::dom::animationplaybackevent::AnimationPlaybackEvent;
+use crate::dom::animations::animation::{CssAnimEventKind, CssAnimationBinding};
+use crate::dom::animations::keyframeeffect::{
+    KeyframeEffect, pseudo_element_selector_from_style,
+};
 use crate::dom::animationtimeline::AnimationTimeline;
 use crate::dom::attr::Attr;
 use crate::dom::beforeunloadevent::BeforeUnloadEvent;
 use crate::dom::bindings::callback::{ExceptionHandling, TracedCallback};
+use crate::dom::bindings::codegen::Bindings::AnimationBinding::{
+    AnimationPlayState, AnimationReplaceState,
+};
+use crate::dom::bindings::codegen::Bindings::AnimationEffectBinding::{
+    FillMode, OptionalEffectTiming, PlaybackDirection,
+};
 use crate::dom::bindings::codegen::Bindings::AnimationFrameProviderBinding::FrameRequestCallback;
+use crate::dom::bindings::codegen::Bindings::AnimationPlaybackEventBinding::AnimationPlaybackEventInit;
 use crate::dom::bindings::codegen::Bindings::BeforeUnloadEventBinding::BeforeUnloadEvent_Binding::BeforeUnloadEventMethods;
 use crate::dom::bindings::codegen::Bindings::DocumentBinding::{
     DocumentMethods, DocumentReadyState, DocumentVisibilityState, ElementCreationOptions,
     NamedPropertyValue,
 };
 use crate::dom::bindings::codegen::Bindings::ElementBinding::ScrollLogicalPosition;
+use crate::dom::bindings::codegen::Bindings::EventBinding::EventInit;
 use crate::dom::bindings::codegen::Bindings::EventBinding::Event_Binding::EventMethods;
 use crate::dom::bindings::codegen::Bindings::HTMLElementBinding::HTMLElementMethods;
 use crate::dom::bindings::codegen::Bindings::HTMLIFrameElementBinding::HTMLIFrameElement_Binding::HTMLIFrameElementMethods;
@@ -119,11 +141,13 @@ use crate::dom::bindings::codegen::Bindings::PermissionStatusBinding::Permission
 use crate::dom::bindings::codegen::Bindings::SanitizerBinding::{
     SetHTMLOptions, SetHTMLUnsafeOptions,
 };
+use crate::dom::bindings::codegen::Bindings::ShadowRootBinding::ShadowRoot_Binding::ShadowRootMethods;
 use crate::dom::bindings::codegen::Bindings::WindowBinding::{ScrollBehavior, WindowMethods};
 use crate::dom::bindings::codegen::Bindings::XPathEvaluatorBinding::XPathEvaluatorMethods;
 use crate::dom::bindings::codegen::Bindings::XPathNSResolverBinding::XPathNSResolver;
 use crate::dom::bindings::codegen::UnionTypes::{
-    BooleanOrImportNodeOptions, NodeOrString, StringOrElementCreationOptions, TrustedHTMLOrString,
+    BooleanOrImportNodeOptions, HTMLScriptElementOrSVGScriptElement, NodeOrString,
+    StringOrElementCreationOptions, TrustedHTMLOrString, UnrestrictedDoubleOrString,
 };
 use crate::dom::bindings::domname::{
     self, is_valid_attribute_local_name, is_valid_element_local_name, namespace_from_domstring,
@@ -149,7 +173,9 @@ use crate::dom::css::stylesheetlist::{StyleSheetList, StyleSheetListOwner};
 use crate::dom::customelementregistry::{CustomElementReactionStack, CustomElementRegistry};
 use crate::dom::customevent::CustomEvent;
 use crate::dom::document::accessibility_data::AccessibilityData;
-use crate::dom::document::animation_manager::AnimationManager;
+use crate::dom::document::animation_manager::{
+    AnimationManager, TrackedCssAnimationKey, TransitionOrAnimationEventType,
+};
 use crate::dom::document::focus::{DocumentFocusHandler, FocusableArea};
 use crate::dom::document::iframe_collection::IFrameCollection;
 use crate::dom::document::tree_ordered_index_map::TreeOrderedIndexMap;
@@ -189,7 +215,10 @@ use crate::dom::html::htmlhtmlelement::HTMLHtmlElement;
 use crate::dom::html::htmliframeelement::HTMLIFrameElement;
 use crate::dom::html::htmlimageelement::HTMLImageElement;
 use crate::dom::html::htmlmediaelement::{HTMLMediaElement, MediaElementTracker};
-use crate::dom::html::htmlscriptelement::{HTMLScriptElement, ScriptResult, TracedScriptResult};
+use crate::dom::html::htmlscriptelement::{
+    DomScriptElement, HTMLScriptElement, RootedScriptElement, ScriptElement, ScriptResult,
+    TracedScriptResult,
+};
 use crate::dom::html::htmltitleelement::HTMLTitleElement;
 use crate::dom::htmldetailselement::DetailsNameGroups;
 use crate::dom::intersectionobserver::IntersectionObserver;
@@ -217,6 +246,8 @@ use crate::dom::selection::Selection;
 use crate::dom::servoparser::ServoParser;
 use crate::dom::shadowroot::shadowroot::ShadowRoot;
 use crate::dom::storageevent::StorageEvent;
+use crate::dom::svg::svgelement::SVGElement;
+use crate::dom::svg::svgsvgelement::SVGSVGElement;
 use crate::dom::text::Text;
 use crate::dom::textevent::TextEvent;
 use crate::dom::touchevent::TouchEvent as DomTouchEvent;
@@ -224,6 +255,7 @@ use crate::dom::touchlist::TouchList;
 use crate::dom::trustedtypes::trustedhtml::TrustedHTML;
 use crate::dom::types::{HTMLCanvasElement, VisibilityStateEntry};
 use crate::dom::uievent::UIEvent;
+use crate::dom::visualviewport::VisualViewport;
 use crate::dom::window::Window;
 use crate::dom::window::scrolling_box::{ScrollAxisState, ScrollingBox};
 use crate::dom::windowproxy::WindowProxy;
@@ -237,6 +269,7 @@ use crate::fetch::fetch::DeferredFetchRecordInvokeState;
 use crate::fetch::network_listener::FetchResponseListener;
 use crate::mime::{APPLICATION, CHARSET};
 use crate::navigation::navigate;
+use crate::realms::enter_auto_realm;
 use crate::runtime::script_runtime::compute_size;
 use crate::scripting::script_module::{ModuleRequest, ModuleStatus};
 use crate::tasks::task_manager::TaskManager;
@@ -397,6 +430,22 @@ impl PendingScrollEvent {
     }
 }
 
+#[derive(JSTraceable, MallocSizeOf)]
+#[cfg_attr(crown, crown::unrooted_must_root_lint::must_root)]
+struct ActiveSmoothScroll {
+    #[no_trace]
+    #[ignore_malloc_size_of = "Defined in webrender_api"]
+    external_scroll_id: ExternalScrollId,
+    target: Dom<EventTarget>,
+    #[no_trace]
+    #[ignore_malloc_size_of = "Defined in euclid"]
+    last_offset: LayoutVector2D,
+    #[no_trace]
+    #[ignore_malloc_size_of = "Defined in euclid"]
+    target_offset: LayoutVector2D,
+    did_scroll: bool,
+}
+
 /// Reasons why a [`Document`] might need a rendering update that is otherwise
 /// untracked via other [`Document`] properties.
 #[derive(Clone, Copy, Debug, Default, JSTraceable, MallocSizeOf)]
@@ -441,6 +490,52 @@ pub(crate) struct NavigationTiming {
     pub(crate) load_event_end: Cell<Option<CrossProcessInstant>>,
     /// Servo-only timing for when top-level content (not iframes) is complete
     pub(crate) top_level_dom_complete: Cell<Option<CrossProcessInstant>>,
+}
+
+#[derive(MallocSizeOf)]
+struct CachedDocumentCookie {
+    version: u64,
+    url: ServoUrl,
+    value: String,
+    cached_at: Instant,
+}
+
+#[derive(JSTraceable, MallocSizeOf)]
+#[cfg_attr(crown, crown::unrooted_must_root_lint::must_root)]
+struct PendingWebAnimationEvent {
+    animation: Dom<Animation>,
+    #[no_trace]
+    event_type: Atom,
+    current_time: Option<f64>,
+    timeline_time: Option<f64>,
+}
+
+#[derive(JSTraceable, MallocSizeOf)]
+#[cfg_attr(crown, crown::unrooted_must_root_lint::must_root)]
+struct CssAnimationEntry {
+    #[no_trace]
+    node: OpaqueNode,
+    animation: Dom<Animation>,
+}
+
+struct CssAnimSnapshot {
+    node: OpaqueNode,
+    pseudo: Option<PseudoElement>,
+    is_transition: bool,
+    name: String,
+    occurrence_or_start_bits: u64,
+    set_index: usize,
+    is_pending: bool,
+    is_fresh: bool,
+    is_paused: bool,
+    start_time_ms: Option<f64>,
+    hold_time_ms: Option<f64>,
+    delay_ms: f64,
+    duration_ms: f64,
+    iterations: f64,
+    fill: FillMode,
+    direction: PlaybackDirection,
+    relevant_when_new: bool,
 }
 
 /// <https://dom.spec.whatwg.org/#document>
@@ -500,7 +595,7 @@ pub(crate) struct Document {
     stylesheet_list: MutNullableDom<StyleSheetList>,
     ready_state: Cell<DocumentReadyState>,
     /// The script element that is currently executing.
-    current_script: MutNullableDom<HTMLScriptElement>,
+    current_script: DomRefCell<Option<DomScriptElement>>,
     #[no_trace]
     current_the_end_loading_phase: Cell<TheEndLoadingPhase>,
     /// <https://html.spec.whatwg.org/multipage/#pending-parsing-blocking-script>
@@ -516,7 +611,7 @@ pub(crate) struct Document {
     /// <https://html.spec.whatwg.org/multipage/#list-of-scripts-that-will-execute-in-order-as-soon-as-possible>
     asap_in_order_scripts_list: PendingInOrderScriptVec,
     /// <https://html.spec.whatwg.org/multipage/#set-of-scripts-that-will-execute-as-soon-as-possible>
-    asap_scripts_set: DomRefCell<Vec<Dom<HTMLScriptElement>>>,
+    asap_scripts_set: DomRefCell<Vec<DomScriptElement>>,
     /// <https://html.spec.whatwg.org/multipage/#animation-frame-callback-identifier>
     /// Current identifier of animation frame callback
     animation_frame_ident: Cell<u32>,
@@ -536,6 +631,9 @@ pub(crate) struct Document {
     base_element: MutNullableDom<HTMLBaseElement>,
     /// The cached first `base` element, used for its target (doesn't need a href)
     target_base_element: MutNullableDom<HTMLBaseElement>,
+    /// Computed base URL snapshotted from a cloned document that had no `<base>` element in the clone.
+    #[no_trace]
+    copied_base_url: DomRefCell<Option<ServoUrl>>,
     /// This field is set to the document itself for inert documents.
     /// <https://html.spec.whatwg.org/multipage/#appropriate-template-contents-owner-document>
     appropriate_template_contents_owner_document: MutNullableDom<Document>,
@@ -602,6 +700,8 @@ pub(crate) struct Document {
     fired_unload: Cell<bool>,
     /// List of responsive images
     responsive_images: DomRefCell<Vec<Dom<HTMLImageElement>>>,
+    /// Deferred `loading="lazy"` images awaiting viewport proximity.
+    lazy_images: DomRefCell<Vec<Dom<HTMLImageElement>>>,
 
     /// [`NavigationTiming`] information for this [`Document`].
     /// <https://html.spec.whatwg.org/multipage/#load-timing-info>
@@ -644,6 +744,16 @@ pub(crate) struct Document {
     timeline: Dom<DocumentTimeline>,
     /// Animations for this Document
     animation_manager: AnimationManager,
+    /// Script-created Web Animations tracked by this Document
+    web_animations: DomRefCell<Vec<Dom<Animation>>>,
+    /// Cached `Animation` wrappers backed by Stylo CSS `@keyframes` animations and transitions
+    css_animations: DomRefCell<Vec<CssAnimationEntry>>,
+    /// Pending `AnimationPlaybackEvent` notifications (`finish`, `cancel`, `remove`)
+    pending_web_animation_events: DomRefCell<Vec<PendingWebAnimationEvent>>,
+    /// SVG descendants whose animation target dirtied without a `NoGC` token
+    pending_svg_dirty_nodes: DomRefCell<Vec<Dom<SVGElement>>>,
+    /// Set when an `<svg>` subtree was serialized during Pass 1 reflow of `update_the_rendering`
+    svg_serialized_in_reflow: Cell<bool>,
     /// The nearest inclusive ancestors to all the nodes that require a restyle.
     dirty_root: MutNullableDom<Element>,
     /// <https://html.spec.whatwg.org/multipage/#will-declaratively-refresh>
@@ -713,6 +823,8 @@ pub(crate) struct Document {
     /// > Each Document has an associated list of pending scroll events, which stores
     /// > pairs of (EventTarget, DOMString), initially empty.
     pending_scroll_events: DomRefCell<Vec<PendingScrollEvent>>,
+    /// Active programmatic `{ behavior: "smooth" }` scrolls awaiting completion from `Paint`.
+    active_smooth_scrolls: DomRefCell<Vec<ActiveSmoothScroll>>,
     /// Other reasons that a rendering update might be required for this [`Document`].
     rendering_update_reasons: Cell<RenderingUpdateReason>,
     /// Whether or not this [`Document`] is waiting on canvas image updates. If it is
@@ -785,6 +897,9 @@ pub(crate) struct Document {
     /// <https://w3c.github.io/editing/docs/execCommand/#css-styling-flag>
     css_styling_flag: Cell<bool>,
 
+    /// Re-entrancy guard for `document.execCommand()` calls.
+    exec_command_in_progress: Cell<bool>,
+
     /// Data necessary for maintaining the accessibility tree.
     accessibility_data: DomRefCell<AccessibilityData>,
 
@@ -842,6 +957,18 @@ pub(crate) struct Document {
     /// <https://html.spec.whatwg.org/multipage/#concept-settings-object-module-map>
     #[ignore_malloc_size_of = "mozjs"]
     module_map: DomRefCell<HashMapTracedValues<ModuleRequest, ModuleStatus>>,
+
+    /// Versioned cache for `document.cookie` reads, invalidated via `SharedCookieVersion`.
+    #[no_trace]
+    cookie_cache: DomRefCell<Option<CachedDocumentCookie>>,
+}
+
+pub(crate) struct ExecCommandGuard<'a>(&'a Cell<bool>);
+
+impl Drop for ExecCommandGuard<'_> {
+    fn drop(&mut self) {
+        self.0.set(false);
+    }
 }
 
 impl Document {
@@ -1270,6 +1397,12 @@ impl Document {
         // This function should only be called on documents with a browsing context
         assert!(self.has_browsing_context);
         if activity == self.activity.get() {
+            if activity == DocumentActivity::FullyActive &&
+                !self.window_detached() &&
+                self.window().window_proxy().currently_active() != Some(self.window().pipeline_id())
+            {
+                self.window().resume(cx);
+            }
             return;
         }
 
@@ -1334,6 +1467,24 @@ impl Document {
                 event.set_trusted(true);
                 window.dispatch_event_with_target_override(cx, event);
             }))
+    }
+
+    /// Deactivate an outgoing document during a same-thread navigation before
+    /// the incoming document takes over the shared `WindowProxy`, avoiding a
+    /// transient opaque `DissimilarOriginWindow` transplant.
+    pub(crate) fn deactivate_for_same_thread_navigation(&self) {
+        assert!(self.has_browsing_context);
+        if self.activity.get() == DocumentActivity::Inactive {
+            return;
+        }
+        self.activity.set(DocumentActivity::Inactive);
+        if !self.window_detached() {
+            self.window().as_global_scope().suspend();
+        }
+        let pipeline_id = self.window().pipeline_id();
+        let client_context_id =
+            ClientContextId::build(pipeline_id.namespace_id.0, pipeline_id.index.0.get());
+        ServoMedia::get().suspend(&client_context_id);
     }
 
     pub(crate) fn origin(&self) -> Ref<'_, MutableOrigin> {
@@ -1411,11 +1562,25 @@ impl Document {
         document_url
     }
 
+    pub(crate) fn set_copied_base_url(&self, copied_base_url: Option<ServoUrl>) {
+        *self.copied_base_url.borrow_mut() = copied_base_url;
+    }
+
+    pub(crate) fn copied_base_url(&self) -> Option<ServoUrl> {
+        self.copied_base_url.borrow().clone()
+    }
+
+    pub(crate) fn content_type_mime(&self) -> Mime {
+        self.content_type.clone()
+    }
+
     /// <https://html.spec.whatwg.org/multipage/#document-base-url>
     pub(crate) fn base_url(&self) -> ServoUrl {
         match self.base_element() {
             // Step 1.
-            None => self.fallback_base_url(),
+            None => self
+                .copied_base_url()
+                .unwrap_or_else(|| self.fallback_base_url()),
             // Step 2.
             Some(base) => base.frozen_base_url(),
         }
@@ -1466,7 +1631,9 @@ impl Document {
     pub(crate) fn can_serve_cached_resolved_style_for_element(&self, el: &Element) -> bool {
         if self.has_global_restyle_reason() ||
             !el.is_styled() ||
-            self.animation_manager().running_animation_count() > 0
+            self.animation_manager().running_animation_count() > 0 ||
+            self.has_active_web_animations() ||
+            self.animation_manager().sets().has_dirty_web_animations()
         {
             return false;
         }
@@ -1584,6 +1751,7 @@ impl Document {
                     .has_attribute(&local_name!("href"))
             });
         if let Some(ref new_base_element) = new_base_element {
+            *self.copied_base_url.borrow_mut() = None;
             new_base_element.set_frozen_base_url(cx);
         }
         self.base_element.set(new_base_element.as_deref());
@@ -1973,6 +2141,20 @@ impl Document {
         }
     }
 
+    pub(crate) fn invalidate_svgs_for_font_change(&self, no_gc: &NoGC) {
+        let Some(root) = self.GetDocumentElement() else {
+            return;
+        };
+        for node in root
+            .upcast::<Node>()
+            .traverse_preorder_unrooted(no_gc, ShadowIncluding::Yes)
+        {
+            if let Some(svg) = node.downcast::<SVGSVGElement>() {
+                svg.invalidate_cached_serialized_subtree_and_rasterization_result(no_gc);
+            }
+        }
+    }
+
     /// <https://drafts.csswg.org/cssom-view/#document-run-the-scroll-steps>
     pub(crate) fn run_the_scroll_steps(&self, cx: &mut JSContext) {
         // Step 1: For each scrolling box `box` that was scrolled:
@@ -2001,10 +2183,18 @@ impl Document {
             // let doc be the VisualViewport’s associated document and target be the
             // VisualViewport. Otherwise, box belongs to an element and let doc be the
             // element’s node document and target be the element.
-            let Some(element) = target.downcast::<Element>() else {
+            // Step 1.2: Wait: support Element, Document, and VisualViewport scrollend.
+            let document = if let Some(element) = target.downcast::<Element>() {
+                element.owner_document()
+            } else if target.is::<Document>() || target.is::<VisualViewport>() {
+                DomRoot::from_ref(self)
+            } else {
                 continue;
             };
-            let document = element.owner_document();
+
+            if document.has_active_smooth_scroll_for_target(&target) {
+                continue;
+            }
 
             // Step 1.2: If box belongs to a snap container, snapcontainer, run the
             // update scrollsnapchange targets steps for snapcontainer.
@@ -2101,6 +2291,115 @@ impl Document {
             });
     }
 
+    pub(crate) fn start_smooth_scroll(
+        &self,
+        external_scroll_id: ExternalScrollId,
+        target: &EventTarget,
+        current_offset: LayoutVector2D,
+        target_offset: LayoutVector2D,
+    ) {
+        let mut scrolls = self.active_smooth_scrolls.borrow_mut();
+        if let Some(existing) = scrolls
+            .iter_mut()
+            .find(|scroll| scroll.external_scroll_id == external_scroll_id)
+        {
+            existing.target = Dom::from_ref(target);
+            existing.last_offset = current_offset;
+            existing.target_offset = target_offset;
+        } else {
+            scrolls.push(ActiveSmoothScroll {
+                external_scroll_id,
+                target: Dom::from_ref(target),
+                last_offset: current_offset,
+                target_offset,
+                did_scroll: false,
+            });
+        }
+    }
+
+    pub(crate) fn is_smooth_scroll_active(&self, external_scroll_id: ExternalScrollId) -> bool {
+        self.active_smooth_scrolls
+            .borrow()
+            .iter()
+            .any(|scroll| scroll.external_scroll_id == external_scroll_id)
+    }
+
+    pub(crate) fn is_smooth_scroll_active_with_target(
+        &self,
+        external_scroll_id: ExternalScrollId,
+        target_offset: LayoutVector2D,
+    ) -> bool {
+        self.active_smooth_scrolls.borrow().iter().any(|scroll| {
+            scroll.external_scroll_id == external_scroll_id &&
+                (scroll.target_offset - target_offset).length() < 0.05
+        })
+    }
+
+    fn has_active_smooth_scroll_for_target(&self, target: &EventTarget) -> bool {
+        self.active_smooth_scrolls
+            .borrow()
+            .iter()
+            .any(|scroll| &*scroll.target == target)
+    }
+
+    pub(crate) fn advance_or_finish_smooth_scroll_from_renderer(
+        &self,
+        external_scroll_id: ExternalScrollId,
+        new_offset: Option<LayoutVector2D>,
+        smooth_scroll_active: bool,
+    ) -> bool {
+        let mut scrolls = self.active_smooth_scrolls.borrow_mut();
+        let Some(index) = scrolls
+            .iter()
+            .position(|scroll| scroll.external_scroll_id == external_scroll_id)
+        else {
+            return false;
+        };
+        let moved = new_offset.is_some_and(|offset| offset != scrolls[index].last_offset);
+        if moved {
+            if let Some(offset) = new_offset {
+                scrolls[index].last_offset = offset;
+            }
+            scrolls[index].did_scroll = true;
+        }
+        if smooth_scroll_active {
+            return moved;
+        }
+        let finished = scrolls.remove(index);
+        drop(scrolls);
+        if !moved && finished.did_scroll {
+            self.queue_pending_scrollend_if_needed(&finished.target);
+        }
+        moved
+    }
+
+    pub(crate) fn cancel_smooth_scroll(&self, external_scroll_id: ExternalScrollId) -> bool {
+        let mut scrolls = self.active_smooth_scrolls.borrow_mut();
+        let Some(index) = scrolls
+            .iter()
+            .position(|scroll| scroll.external_scroll_id == external_scroll_id)
+        else {
+            return false;
+        };
+        scrolls.remove(index).did_scroll
+    }
+
+    pub(crate) fn queue_pending_scrollend_if_needed(&self, target: &EventTarget) {
+        let scroll_event = "scroll".into();
+        let scrollend_event = "scrollend".into();
+        let mut pending_scroll_events = self.pending_scroll_events.borrow_mut();
+        if pending_scroll_events.iter().any(|existing| {
+            existing.equivalent(target, &scroll_event) ||
+                existing.equivalent(target, &scrollend_event)
+        }) {
+            return;
+        }
+        pending_scroll_events.push(PendingScrollEvent {
+            target: Dom::from_ref(target),
+            event: scrollend_event,
+        });
+    }
+
     /// <https://dom.spec.whatwg.org/#converting-nodes-into-a-node>
     pub(crate) fn node_from_nodes_and_strings(
         &self,
@@ -2153,8 +2452,15 @@ impl Document {
         }
     }
 
-    pub(crate) fn set_current_script(&self, script: Option<&HTMLScriptElement>) {
-        self.current_script.set(script);
+    pub(crate) fn get_current_script_element(&self) -> Option<RootedScriptElement> {
+        self.current_script
+            .borrow()
+            .as_ref()
+            .map(DomScriptElement::as_rooted)
+    }
+
+    pub(crate) fn set_current_script(&self, script: Option<ScriptElement<'_>>) {
+        *self.current_script.borrow_mut() = script.map(|script| script.to_dom());
     }
 
     /// <https://html.spec.whatwg.org/multipage/#has-a-style-sheet-that-is-blocking-scripts>
@@ -2625,7 +2931,7 @@ impl Document {
 
     /// <https://html.spec.whatwg.org/multipage/#unload-a-document>
     pub(crate) fn unload(&self, cx: &mut JSContext, recursive_flag: bool) {
-        if self.window_detached() {
+        if self.window_detached() || (self.fired_unload.get() && !self.page_showing.get()) {
             return;
         }
 
@@ -2680,10 +2986,11 @@ impl Document {
             let iframes: Vec<_> = self.iframes().iter().collect();
             for iframe in &iframes {
                 // TODO: handle the case of cross origin iframes.
-                let document = iframe.owner_document();
-                document.unload(cx, true);
-                if !document.salvageable() {
-                    self.salvageable.set(false);
+                if let Some(content_doc) = iframe.GetContentDocument() && &*content_doc != self {
+                    content_doc.unload(cx, true);
+                    if !content_doc.salvageable() {
+                        self.salvageable.set(false);
+                    }
                 }
             }
         }
@@ -2870,7 +3177,7 @@ impl Document {
     /// <https://html.spec.whatwg.org/multipage/#pending-parsing-blocking-script>
     pub(crate) fn set_pending_parsing_blocking_script(
         &self,
-        script: &HTMLScriptElement,
+        script: ScriptElement<'_>,
         load: Option<ScriptResult>,
     ) {
         assert!(!self.has_pending_parsing_blocking_script());
@@ -2886,14 +3193,14 @@ impl Document {
     /// <https://html.spec.whatwg.org/multipage/#prepare-a-script> step 22.d.
     pub(crate) fn pending_parsing_blocking_script_loaded(
         &self,
-        element: &HTMLScriptElement,
+        element: ScriptElement<'_>,
         result: ScriptResult,
         cx: &mut JSContext,
     ) {
         {
             let mut blocking_script = self.pending_parsing_blocking_script.borrow_mut();
             let entry = blocking_script.as_mut().unwrap();
-            assert!(&*entry.element == element);
+            assert!(entry.element.matches(element));
             entry.loaded(result);
         }
         self.process_pending_parsing_blocking_script(cx);
@@ -2917,10 +3224,8 @@ impl Document {
     }
 
     /// <https://html.spec.whatwg.org/multipage/#set-of-scripts-that-will-execute-as-soon-as-possible>
-    pub(crate) fn add_asap_script(&self, script: &HTMLScriptElement) {
-        self.asap_scripts_set
-            .borrow_mut()
-            .push(Dom::from_ref(script));
+    pub(crate) fn add_asap_script(&self, script: ScriptElement<'_>) {
+        self.asap_scripts_set.borrow_mut().push(script.to_dom());
     }
 
     /// <https://html.spec.whatwg.org/multipage/#the-end> step 5.
@@ -2928,14 +3233,14 @@ impl Document {
     pub(crate) fn asap_script_loaded(
         &self,
         cx: &mut JSContext,
-        element: &HTMLScriptElement,
+        element: ScriptElement<'_>,
         result: ScriptResult,
     ) {
         {
             let mut scripts = self.asap_scripts_set.borrow_mut();
             let idx = scripts
                 .iter()
-                .position(|entry| &**entry == element)
+                .position(|entry| entry.matches(element))
                 .unwrap();
             scripts.swap_remove(idx);
         }
@@ -2944,7 +3249,7 @@ impl Document {
     }
 
     /// <https://html.spec.whatwg.org/multipage/#list-of-scripts-that-will-execute-in-order-as-soon-as-possible>
-    pub(crate) fn push_asap_in_order_script(&self, script: &HTMLScriptElement) {
+    pub(crate) fn push_asap_in_order_script(&self, script: ScriptElement<'_>) {
         self.asap_in_order_scripts_list.push(script);
     }
 
@@ -2953,7 +3258,7 @@ impl Document {
     pub(crate) fn asap_in_order_script_loaded(
         &self,
         cx: &mut JSContext,
-        element: &HTMLScriptElement,
+        element: ScriptElement<'_>,
         result: ScriptResult,
     ) {
         self.asap_in_order_scripts_list.loaded(element, result);
@@ -2961,14 +3266,14 @@ impl Document {
             .asap_in_order_scripts_list
             .take_next_ready_to_be_executed()
         {
-            element.execute(cx, result);
+            element.as_script_element().execute(cx, result);
         }
 
         self.wait_until_asap_scripts_have_executed();
     }
 
     /// <https://html.spec.whatwg.org/multipage/#list-of-scripts-that-will-execute-when-the-document-has-finished-parsing>
-    pub(crate) fn add_deferred_script(&self, script: &HTMLScriptElement) {
+    pub(crate) fn add_deferred_script(&self, script: ScriptElement<'_>) {
         self.deferred_scripts.push(script);
     }
 
@@ -2977,7 +3282,7 @@ impl Document {
     pub(crate) fn deferred_script_loaded(
         &self,
         cx: &mut JSContext,
-        element: &HTMLScriptElement,
+        element: ScriptElement<'_>,
         result: ScriptResult,
     ) {
         self.deferred_scripts.loaded(element, result);
@@ -3009,7 +3314,7 @@ impl Document {
             {
                 // Step 5.2. Execute the script element given by the first script in the list of
                 // scripts that will execute when the document has finished parsing.
-                element.execute(cx, result);
+                element.as_script_element().execute(cx, result);
             } else {
                 break;
             }
@@ -3503,6 +3808,48 @@ impl Document {
         }
     }
 
+    pub(crate) fn register_lazy_image(&self, img: &HTMLImageElement) {
+        {
+            let mut lazy = self.lazy_images.borrow_mut();
+            if lazy.iter().any(|existing| **existing == *img) {
+                return;
+            }
+            lazy.push(Dom::from_ref(img));
+        }
+        self.add_rendering_update_reason(
+            RenderingUpdateReason::IntersectionObserverStartedObservingTarget,
+        );
+    }
+
+    pub(crate) fn unregister_lazy_image(&self, img: &HTMLImageElement) {
+        self.lazy_images.borrow_mut().retain(|x| **x != *img);
+    }
+
+    pub(crate) fn has_lazy_images(&self) -> bool {
+        !self.lazy_images.borrow().is_empty()
+    }
+
+    pub(crate) fn update_lazy_images_steps(&self, cx: &mut JSContext) {
+        if self.lazy_images.borrow().is_empty() {
+            return;
+        }
+        self.window()
+            .reflow_for_non_flushing_update_the_rendering_queries(cx);
+
+        let candidates: Vec<DomRoot<HTMLImageElement>> = self
+            .lazy_images
+            .borrow()
+            .iter()
+            .map(Dom::as_rooted)
+            .collect();
+        for img in candidates {
+            let _ = img.try_load_deferred_lazy_image(cx);
+        }
+        self.lazy_images
+            .borrow_mut()
+            .retain(|img| img.upcast::<Node>().is_in_a_document_tree() && img.has_deferred_lazy_url());
+    }
+
     pub(crate) fn register_media_controls(&self, id: &str, controls: &ShadowRoot) {
         let did_have_these_media_controls = self
             .media_controls
@@ -3567,6 +3914,9 @@ impl Document {
         if self.window().has_pending_media_query_evaluation() {
             return true;
         }
+        if self.has_pending_svg_dirty_nodes() {
+            return true;
+        }
         if self
             .selection()
             .is_some_and(|selection| selection.visible_selection_dirty())
@@ -3601,6 +3951,8 @@ impl Document {
         assert!(!self.is_render_blocked());
         // Step 21. For each doc of docs, mark paint timing for doc.
         self.mark_paint_timing();
+        self.svg_serialized_in_reflow.set(false);
+        self.flush_pending_svg_dirty_nodes(cx.no_gc());
 
         // Step 22: For each doc of docs, update the rendering or user interface of
         // doc and its node navigable to reflect the current state.
@@ -3642,8 +3994,21 @@ impl Document {
 
         self.focus_handler().flush_pending_focus_scroll(cx);
 
-        let (reflow_phases, statistics) = self.window().reflow(cx, ReflowGoal::UpdateTheRendering);
-        let phases = phases.union(reflow_phases);
+        let (reflow_phases, mut statistics) = self.window().reflow(cx, ReflowGoal::UpdateTheRendering);
+        let mut phases = phases.union(reflow_phases);
+        if self.svg_serialized_in_reflow.replace(false) {
+            let (pass2_phases, pass2_stats) =
+                self.window().reflow(cx, ReflowGoal::UpdateTheRendering);
+            phases = phases.union(pass2_phases);
+            statistics.rebuilt_fragment_count += pass2_stats.rebuilt_fragment_count;
+            statistics.restyle_fragment_count += pass2_stats.restyle_fragment_count;
+            statistics.only_descendants_changed_count += pass2_stats.only_descendants_changed_count;
+            statistics.nodes_updated_from_dom += pass2_stats.nodes_updated_from_dom;
+            statistics.nodes_updated_from_tree += pass2_stats.nodes_updated_from_tree;
+            statistics.nodes_updated_bounds += pass2_stats.nodes_updated_bounds;
+            statistics.nodes_in_tree_update += pass2_stats.nodes_in_tree_update;
+        }
+        self.sync_css_animations_if_active(cx, false);
 
         self.window().paint_api().update_epoch(
             self.webview_id(),
@@ -3716,6 +4081,10 @@ impl Document {
             .push(Dom::from_ref(resize_observer));
     }
 
+    pub(crate) fn has_resize_observers(&self) -> bool {
+        !self.resize_observers.borrow().is_empty()
+    }
+
     pub(crate) fn rooted_clone_of_resize_observers(&self) -> Vec<DomRoot<ResizeObserver>> {
         self.resize_observers
             .borrow()
@@ -3731,6 +4100,12 @@ impl Document {
         cx: &mut JSContext,
         depth: &ResizeObservationDepth,
     ) -> bool {
+        if self.resize_observers.borrow().is_empty() {
+            return false;
+        }
+        // Flush layout once per pass before querying all observed elements without reflow.
+        self.window.layout_reflow(cx, QueryMsg::BoxArea);
+
         // As the interior of the loop can trigger garbage collection, we must clone the resize observers
         // before iterating them.
         let mut has_active_resize_observations = false;
@@ -3774,7 +4149,7 @@ impl Document {
         };
         self.window
             .as_global_scope()
-            .report_an_error(cx, error_info, HandleValue::null());
+            .report_an_error_internal(cx, error_info, HandleValue::null(), false);
     }
 
     pub(crate) fn status_code(&self) -> Option<u16> {
@@ -4514,6 +4889,7 @@ impl Document {
             current_parser: Default::default(),
             base_element: Default::default(),
             target_base_element: Default::default(),
+            copied_base_url: Default::default(),
             ancestor_origins_list: Default::default(),
             internal_ancestor_origin_objects_list: Default::default(),
             appropriate_template_contents_owner_document: Default::default(),
@@ -4540,6 +4916,7 @@ impl Document {
             active_parser_was_aborted: Cell::new(false),
             fired_unload: Cell::new(false),
             responsive_images: Default::default(),
+            lazy_images: Default::default(),
             navigation_timing: Default::default(),
             resource_fetch_timing: RefCell::new(None),
             completely_loaded: Cell::new(false),
@@ -4554,6 +4931,11 @@ impl Document {
             selection: MutNullableDom::new(None),
             timeline: Dom::from_ref(timeline),
             animation_manager: AnimationManager::new(),
+            web_animations: Default::default(),
+            css_animations: Default::default(),
+            pending_web_animation_events: Default::default(),
+            pending_svg_dirty_nodes: Default::default(),
+            svg_serialized_in_reflow: Cell::new(false),
             dirty_root: Default::default(),
             declarative_refresh: Default::default(),
             resize_observers: Default::default(),
@@ -4576,6 +4958,7 @@ impl Document {
             container_first_render_times: DomRefCell::new(Default::default()),
             adopted_stylesheets: Default::default(),
             pending_scroll_events: Default::default(),
+            active_smooth_scrolls: Default::default(),
             rendering_update_reasons: Default::default(),
             waiting_on_canvas_image_updates: Cell::new(false),
             root_removal_noted: Cell::new(true),
@@ -4595,6 +4978,7 @@ impl Document {
             value_override: Default::default(),
             default_single_line_container_name: Default::default(),
             css_styling_flag: Default::default(),
+            exec_command_in_progress: Default::default(),
             accessibility_data: Default::default(),
             iframe_load_in_progress: Default::default(),
             mute_iframe_load: Default::default(),
@@ -4613,6 +4997,7 @@ impl Document {
             window_detached: Default::default(),
             live_ranges: Default::default(),
             module_map: Default::default(),
+            cookie_cache: Default::default(),
         }
     }
 
@@ -4835,6 +5220,7 @@ impl Document {
             let node = document.upcast::<Node>();
             node.set_owner_doc(&document);
         }
+        timeline.set_document(&document);
         document
     }
 
@@ -5439,6 +5825,10 @@ impl Document {
         self.shadow_roots_styles_changed.set(true);
     }
 
+    pub(crate) fn has_shadow_roots_styles_changed(&self) -> bool {
+        self.shadow_roots_styles_changed.get()
+    }
+
     pub(crate) fn flush_shadow_root_stylesheets_if_necessary_for_layout(
         &self,
         stylist: &mut Stylist,
@@ -5622,14 +6012,74 @@ impl Document {
     pub(crate) fn advance_animation_timeline_for_testing(&self, delta: TimeDuration) {
         self.timeline.advance_specific(delta);
         let current_timeline_value = self.current_animation_timeline_value();
-        self.animation_manager
-            .update_for_new_timeline_value(&self.window, current_timeline_value);
+        let tracked_css = self.tracked_css_keys();
+        self.animation_manager.update_for_new_timeline_value(
+            &self.window,
+            current_timeline_value,
+            &tracked_css,
+        );
+    }
+
+    pub(crate) fn mark_svg_serialized_in_reflow(&self) {
+        self.svg_serialized_in_reflow.set(true);
+    }
+
+    fn flush_pending_svg_dirty_nodes(&self, no_gc: &NoGC) {
+        let mut pending = self.pending_svg_dirty_nodes.borrow_mut();
+        if pending.is_empty() {
+            return;
+        }
+        let nodes: Vec<_> = pending.drain(..).collect();
+        drop(pending);
+        for svg_el in nodes {
+            svg_el.force_invalidate_enclosing_svgs(no_gc);
+        }
+    }
+
+    pub(crate) fn has_pending_svg_dirty_nodes(&self) -> bool {
+        !self.pending_svg_dirty_nodes.borrow().is_empty()
     }
 
     pub(crate) fn maybe_mark_animating_nodes_as_dirty(&self, no_gc: &NoGC) {
+        self.flush_pending_svg_dirty_nodes(no_gc);
         let current_timeline_value = self.current_animation_timeline_value();
         self.animation_manager
             .mark_animating_nodes_as_dirty(no_gc, current_timeline_value);
+        for anim in self.web_animations.borrow().iter() {
+            if (anim.is_relevant() || anim.is_pending())
+                && let Some(effect) = anim.effect_ref()
+                && let Some(kf) = effect.downcast::<KeyframeEffect>()
+                && let Some(target) = kf.target_element()
+            {
+                target.upcast::<Node>().dirty(no_gc, NodeDamage::Style);
+                if let Some(svg_el) = target.downcast::<SVGElement>() {
+                    svg_el.force_invalidate_enclosing_svgs(no_gc);
+                }
+            }
+        }
+    }
+
+    pub(crate) fn note_pending_svg_dirty_node(&self, svg_el: &SVGElement) {
+        let mut pending = self.pending_svg_dirty_nodes.borrow_mut();
+        if !pending.iter().any(|existing| &**existing == svg_el) {
+            pending.push(Dom::from_ref(svg_el));
+        }
+        drop(pending);
+        let script_thread = self.window.script_thread();
+        if !script_thread.is_updating_rendering() {
+            script_thread.set_needs_rendering_update();
+        }
+    }
+
+    pub(crate) fn mark_web_animation_target_dirty(&self, el: &Element) {
+        if el.upcast::<Node>().is_connected() {
+            self.ensure_pending_restyle(el)
+                .hint
+                .insert(RestyleHint::RESTYLE_SELF);
+            if let Some(svg_el) = el.downcast::<SVGElement>() {
+                self.note_pending_svg_dirty_node(svg_el);
+            }
+        }
     }
 
     pub(crate) fn current_animation_timeline_value(&self) -> f64 {
@@ -5642,14 +6092,108 @@ impl Document {
         &self.animation_manager
     }
 
-    pub(crate) fn update_animations_post_reflow(&self) {
-        let current_timeline_value = self.current_animation_timeline_value();
-        self.animation_manager
-            .do_post_reflow_update(&self.window, current_timeline_value);
+    fn tracked_css_keys(&self) -> FxHashSet<TrackedCssAnimationKey> {
+        let entries = self.css_animations.borrow();
+        let mut tracked = FxHashSet::default();
+        for entry in entries.iter() {
+            if !entry.animation.is_css_removed_by_css()
+                && let Some(binding) = entry.animation.css_binding_clone()
+            {
+                tracked.insert(TrackedCssAnimationKey {
+                    node: binding.node,
+                    pseudo_element: binding.pseudo_element,
+                    is_transition: binding.is_transition,
+                    name: binding.name,
+                    occurrence_or_start_bits: binding.occurrence_or_start_bits.get(),
+                });
+            }
+        }
+        tracked
     }
 
-    pub(crate) fn cancel_animations_for_node(&self, node: &Node) {
+    pub(crate) fn ensure_css_animation_tracked(&self, anim: &Animation, node: OpaqueNode) {
+        let mut entries = self.css_animations.borrow_mut();
+        if !entries.iter().any(|entry| &*entry.animation == anim) {
+            entries.push(CssAnimationEntry {
+                node,
+                animation: Dom::from_ref(anim),
+            });
+        }
+    }
+
+    pub(crate) fn queue_css_animation_event(
+        &self,
+        target: Option<&Node>,
+        key: AnimationSetKey,
+        name: String,
+        kind: CssAnimEventKind,
+        elapsed_time: f64,
+    ) {
+        let event_type = match kind {
+            CssAnimEventKind::Start => TransitionOrAnimationEventType::AnimationStart,
+            CssAnimEventKind::Iteration => TransitionOrAnimationEventType::AnimationIteration,
+            CssAnimEventKind::End => TransitionOrAnimationEventType::AnimationEnd,
+            CssAnimEventKind::Cancel => TransitionOrAnimationEventType::AnimationCancel,
+        };
+        self.animation_manager.queue_css_animation_event(
+            &self.window,
+            target,
+            key,
+            name,
+            event_type,
+            elapsed_time,
+        );
+    }
+
+    pub(crate) fn update_animations_post_reflow(&self, cx: &mut JSContext, ran_layout: bool) {
+        let current_timeline_value = self.current_animation_timeline_value();
+        let tracked_css = self.tracked_css_keys();
+        self.animation_manager.do_post_reflow_update(
+            cx.no_gc(),
+            &self.window,
+            current_timeline_value,
+            &tracked_css,
+            ran_layout,
+        );
+        self.sync_css_animations_if_active(cx, false);
+    }
+
+    pub(crate) fn cancel_animations_for_node(&self, cx: &mut JSContext, node: &Node) {
         self.animation_manager.cancel_animations_for_node(node);
+        if let Some(svg_el) = node.downcast::<SVGElement>() {
+            svg_el.invalidate_enclosing_svgs(cx.no_gc());
+        }
+        let opaque = node.to_opaque();
+        self.animation_manager
+            .sets()
+            .clear_web_animations_for_node(opaque);
+        let mut removed_css: Vec<DomRoot<Animation>> = Vec::new();
+        self.css_animations.borrow_mut().retain(|entry| {
+            if entry.node == opaque {
+                removed_css.push(DomRoot::from_ref(&*entry.animation));
+                false
+            } else {
+                true
+            }
+        });
+        if !removed_css.is_empty() {
+            let mut realm = enter_auto_realm(cx, &*self.window);
+            let cx = &mut realm.current_realm();
+            for anim in removed_css {
+                if !anim.is_css_removed_by_css() && !anim.is_css_canceled_by_js() {
+                    if let Some(binding) = anim.css_binding_clone()
+                        && !binding.is_transition
+                    {
+                        self.animation_manager.mark_css_cancel_handled(
+                            binding.node,
+                            binding.pseudo_element,
+                            binding.name,
+                        );
+                    }
+                    anim.cancel_from_css(cx);
+                }
+            }
+        }
     }
 
     /// Clear style and layout data on this [`Node`] and all descendants. This is used to clean
@@ -5685,6 +6229,889 @@ impl Document {
         node.set_flag(NodeFlags::HAS_DIRTY_LAYOUT_DESCENDANTS, false);
     }
 
+    pub(crate) fn register_web_animation(&self, animation: &Animation) {
+        if animation.is_css_backed() {
+            return;
+        }
+        let mut animations = self.web_animations.borrow_mut();
+        if !animations.iter().any(|existing| &**existing == animation) {
+            animations.push(Dom::from_ref(animation));
+        }
+    }
+
+    pub(crate) fn queue_web_animation_event(
+        &self,
+        animation: &Animation,
+        event_type: Atom,
+        current_time: Option<f64>,
+        timeline_time: Option<f64>,
+    ) {
+        self.pending_web_animation_events
+            .borrow_mut()
+            .push(PendingWebAnimationEvent {
+                animation: Dom::from_ref(animation),
+                event_type,
+                current_time,
+                timeline_time,
+            });
+        self.register_web_animation(animation);
+    }
+
+    pub(crate) fn has_active_web_animations(&self) -> bool {
+        if !self.pending_web_animation_events.borrow().is_empty()
+            || self.animation_manager.has_pending_events()
+        {
+            return true;
+        }
+        self.web_animations
+            .borrow()
+            .iter()
+            .any(|anim| anim.needs_frame_tick())
+            || self
+                .css_animations
+                .borrow()
+                .iter()
+                .any(|entry| entry.animation.needs_css_tick())
+    }
+
+    fn update_web_animations(&self, cx: &mut CurrentRealm) {
+        self.sync_css_animations_if_active(cx, false);
+
+        let mut animations: Vec<DomRoot<Animation>> = self
+            .web_animations
+            .borrow()
+            .iter()
+            .map(|a| DomRoot::from_ref(&**a))
+            .collect();
+        animations.extend(
+            self.css_animations
+                .borrow()
+                .iter()
+                .map(|entry| DomRoot::from_ref(&*entry.animation)),
+        );
+        animations.sort_by_key(|a| a.sequence_number());
+
+        let prev_active_svg_targets: Vec<DomRoot<SVGElement>> = animations
+            .iter()
+            .filter(|anim| anim.is_relevant() || anim.is_pending())
+            .filter_map(|anim| anim.effect_ref())
+            .filter_map(|effect| effect.downcast::<KeyframeEffect>().map(DomRoot::from_ref))
+            .filter_map(|kf| kf.target_element())
+            .filter_map(|target| target.downcast::<SVGElement>().map(DomRoot::from_ref))
+            .collect();
+
+        for anim in animations {
+            let owned_by_this_timeline = anim.timeline_ref().is_none_or(|tl| {
+                tl.associated_document()
+                    .is_none_or(|doc| &*doc == self)
+            });
+            if !owned_by_this_timeline {
+                continue;
+            }
+            if let Some(ready_time) = anim.timeline_current_time_ms()
+                && anim.can_resolve_pending_task()
+            {
+                anim.resolve_pending_task(cx, ready_time);
+            }
+            anim.update_finished_state(cx, false, false);
+            anim.flush_css_animation_events(self);
+        }
+
+        let no_gc = cx.no_gc();
+        for svg_el in prev_active_svg_targets {
+            svg_el.invalidate_enclosing_svgs(no_gc);
+        }
+    }
+
+    fn remove_replaced_web_animations(&self) {
+        let snapshot: Vec<DomRoot<Animation>> = self
+            .web_animations
+            .borrow()
+            .iter()
+            .map(|a| DomRoot::from_ref(&**a))
+            .collect();
+
+        type GroupKey = (OpaqueNode, Option<String>);
+        type GroupEntry = (DomRoot<Animation>, Vec<PropertyId>, bool);
+        let mut groups: FxHashMap<GroupKey, Vec<GroupEntry>> = FxHashMap::default();
+
+        for anim in snapshot {
+            if anim.replace_state_value() == AnimationReplaceState::Removed {
+                continue;
+            }
+            if anim.play_state() != AnimationPlayState::Finished {
+                continue;
+            }
+            if anim.timeline_current_time_ms().is_none() {
+                continue;
+            }
+            if !anim.effect_ref().is_some_and(|e| e.is_in_effect()) {
+                continue;
+            }
+            let Some((target_node, pseudo, props, is_replace)) = anim.target_key_and_properties()
+            else {
+                continue;
+            };
+            if props.is_empty() {
+                continue;
+            }
+            groups
+                .entry((target_node, pseudo))
+                .or_default()
+                .push((anim, props, is_replace));
+        }
+
+        let mut removed: Vec<DomRoot<Animation>> = Vec::new();
+        for (_group_key, mut entries) in groups {
+            entries.sort_by(|a, b| b.0.sequence_number().cmp(&a.0.sequence_number()));
+            let mut covered: Vec<PropertyId> = Vec::new();
+            for (anim, props, is_replace) in entries {
+                if anim.replace_state_value() == AnimationReplaceState::Active
+                    && props.iter().all(|p| covered.contains(p))
+                {
+                    anim.mark_removed();
+                    removed.push(anim);
+                    continue;
+                }
+                if is_replace {
+                    for p in props {
+                        if !covered.contains(&p) {
+                            covered.push(p);
+                        }
+                    }
+                }
+            }
+        }
+
+        removed.sort_by_key(|a| a.sequence_number());
+        for anim in removed {
+            anim.remove_from_document_animation_set(None);
+            anim.queue_playback_event(
+                Atom::from("remove"),
+                anim.current_time_ms(),
+                anim.timeline_current_time_ms(),
+            );
+        }
+    }
+
+    fn send_pending_web_animation_events(&self, cx: &mut CurrentRealm) {
+        let mut events = std::mem::take(&mut *self.pending_web_animation_events.borrow_mut());
+        let remove_atom = Atom::from("remove");
+        events.sort_by_key(|event| event.event_type == remove_atom);
+        for event in events {
+            let init = AnimationPlaybackEventInit {
+                parent: EventInit {
+                    bubbles: false,
+                    cancelable: false,
+                    composed: false,
+                },
+                currentTime: event.current_time.and_then(Finite::new),
+                timelineTime: event.timeline_time.and_then(Finite::new),
+            };
+            AnimationPlaybackEvent::new(cx, &self.window, event.event_type, &init)
+                .upcast::<Event>()
+                .fire(cx, event.animation.upcast());
+        }
+    }
+
+    fn prune_web_animations(&self) {
+        self.web_animations.borrow_mut().retain(|anim| {
+            let keep = anim.is_relevant()
+                || anim.is_pending()
+                || matches!(
+                    anim.play_state(),
+                    AnimationPlayState::Running | AnimationPlayState::Paused
+                );
+            if !keep {
+                anim.remove_from_document_animation_set(None);
+            }
+            keep
+        });
+    }
+
+    fn prune_canceled_css_animations(&self) {
+        self.css_animations.borrow_mut().retain(|entry| {
+            !entry.animation.is_css_removed_by_css()
+                && (!entry.animation.is_css_canceled_by_js()
+                    || entry.animation.is_css_kept_after_js_cancel())
+        });
+    }
+
+    fn snapshot_css_animations(&self) -> Vec<CssAnimSnapshot> {
+        let mut snapshots = Vec::new();
+        let sets = self.animation_manager.sets();
+        let read_sets = sets.sets.read();
+        for (key, set) in read_sets.iter() {
+            for (set_index, tr) in set.transitions.iter().enumerate() {
+                if tr.state == StyleAnimationState::Canceled {
+                    continue;
+                }
+                let name: String = tr.property_animation.property_id().name().into();
+                let is_fresh = tr.is_new
+                    || self.animation_manager.is_freshly_started(&TrackedCssAnimationKey {
+                        node: key.node,
+                        pseudo_element: key.pseudo_element.clone(),
+                        is_transition: true,
+                        name: name.clone(),
+                        occurrence_or_start_bits: tr.start_time.to_bits(),
+                    });
+                let is_pending = tr.state == StyleAnimationState::Pending && is_fresh;
+                let is_paused = matches!(tr.state, StyleAnimationState::Paused(_));
+                let is_finished = tr.state == StyleAnimationState::Finished;
+                let delay_ms = tr.delay * 1000.0;
+                let dur_ms = tr.property_animation.duration * 1000.0;
+                let (start_time_ms, hold_time_ms) = match tr.state {
+                    StyleAnimationState::Paused(p) => (
+                        None,
+                        Some((tr.delay + p * tr.property_animation.duration) * 1000.0),
+                    ),
+                    StyleAnimationState::Pending if is_fresh => (None, Some(0.0)),
+                    StyleAnimationState::Finished => (
+                        Some((tr.start_time - tr.delay) * 1000.0),
+                        Some((delay_ms + dur_ms).max(0.0)),
+                    ),
+                    _ => (Some((tr.start_time - tr.delay) * 1000.0), None),
+                };
+                snapshots.push(CssAnimSnapshot {
+                    node: key.node,
+                    pseudo: key.pseudo_element.clone(),
+                    is_transition: true,
+                    name,
+                    occurrence_or_start_bits: tr.start_time.to_bits(),
+                    set_index,
+                    is_pending,
+                    is_fresh,
+                    is_paused,
+                    start_time_ms,
+                    hold_time_ms,
+                    delay_ms,
+                    duration_ms: dur_ms.max(0.0),
+                    iterations: 1.0,
+                    fill: FillMode::Backwards,
+                    direction: PlaybackDirection::Normal,
+                    relevant_when_new: !is_finished,
+                });
+            }
+
+            let mut occ_counts: FxHashMap<Atom, u64> = FxHashMap::default();
+            for (set_index, anim) in set.animations.iter().enumerate() {
+                if anim.state == StyleAnimationState::Canceled {
+                    continue;
+                }
+                let occ = {
+                    let count = occ_counts.entry(anim.name.clone()).or_insert(0);
+                    let current = *count;
+                    *count += 1;
+                    current
+                };
+                let name = anim.name.to_string();
+                let is_fresh = anim.is_new
+                    || self.animation_manager.is_freshly_started(&TrackedCssAnimationKey {
+                        node: key.node,
+                        pseudo_element: key.pseudo_element.clone(),
+                        is_transition: false,
+                        name: name.clone(),
+                        occurrence_or_start_bits: occ,
+                    });
+                let is_pending = anim.state == StyleAnimationState::Pending && is_fresh;
+                let is_paused = matches!(anim.state, StyleAnimationState::Paused(_));
+                let (cur_iter, iterations) = match anim.iteration_state {
+                    KeyframesIterationState::Infinite(c) => (c, f64::INFINITY),
+                    KeyframesIterationState::Finite(c, max) => (c, max),
+                };
+                let fill = match anim.fill_mode {
+                    StyleAnimationFillMode::None => FillMode::None,
+                    StyleAnimationFillMode::Forwards => FillMode::Forwards,
+                    StyleAnimationFillMode::Backwards => FillMode::Backwards,
+                    StyleAnimationFillMode::Both => FillMode::Both,
+                };
+                let direction = match anim.direction {
+                    StyleAnimationDirection::Normal => PlaybackDirection::Normal,
+                    StyleAnimationDirection::Reverse => PlaybackDirection::Reverse,
+                    StyleAnimationDirection::Alternate => PlaybackDirection::Alternate,
+                    StyleAnimationDirection::AlternateReverse => {
+                        PlaybackDirection::Alternate_reverse
+                    },
+                };
+                let is_finished = anim.state == StyleAnimationState::Finished;
+                let relevant_when_new = !is_finished
+                    || matches!(
+                        anim.fill_mode,
+                        StyleAnimationFillMode::Forwards | StyleAnimationFillMode::Both
+                    );
+                let delay_ms = anim.delay * 1000.0;
+                let dur_ms = anim.duration * 1000.0;
+                let (start_time_ms, hold_time_ms) = match anim.state {
+                    StyleAnimationState::Paused(p) => (
+                        None,
+                        Some((anim.delay + (cur_iter + p) * anim.duration) * 1000.0),
+                    ),
+                    StyleAnimationState::Pending if is_fresh => (None, Some(0.0)),
+                    StyleAnimationState::Finished => {
+                        let end_s = if iterations.is_finite() {
+                            anim.delay + iterations * anim.duration
+                        } else {
+                            anim.delay
+                        };
+                        (
+                            Some((anim.started_at - cur_iter * anim.duration - anim.delay) * 1000.0),
+                            Some((end_s * 1000.0).max(0.0)),
+                        )
+                    },
+                    _ => (
+                        Some((anim.started_at - cur_iter * anim.duration - anim.delay) * 1000.0),
+                        None,
+                    ),
+                };
+                snapshots.push(CssAnimSnapshot {
+                    node: key.node,
+                    pseudo: key.pseudo_element.clone(),
+                    is_transition: false,
+                    name,
+                    occurrence_or_start_bits: occ,
+                    set_index,
+                    is_pending,
+                    is_fresh,
+                    is_paused,
+                    start_time_ms,
+                    hold_time_ms,
+                    delay_ms,
+                    duration_ms: dur_ms.max(0.0),
+                    iterations,
+                    fill,
+                    direction,
+                    relevant_when_new,
+                });
+            }
+        }
+        snapshots
+    }
+
+    pub(crate) fn sync_css_animations_if_active(&self, cx: &mut JSContext, materialize: bool) {
+        if !materialize && self.css_animations.borrow().is_empty() {
+            return;
+        }
+        let has_sets = {
+            let sets = self.animation_manager.sets();
+            let read_sets = sets.sets.read();
+            !read_sets.is_empty()
+        };
+        if !has_sets && self.css_animations.borrow().is_empty() {
+            return;
+        }
+        let snapshots = self.snapshot_css_animations();
+        if snapshots.is_empty() && self.css_animations.borrow().is_empty() {
+            return;
+        }
+        let mut realm = enter_auto_realm(cx, &*self.window);
+        let cx = &mut realm.current_realm();
+        self.apply_css_animation_snapshots(cx, snapshots, materialize);
+    }
+
+    fn compare_shadow_including_nodes(no_gc: &NoGC, a: &Node, b: &Node) -> Ordering {
+        if a == b {
+            return Ordering::Equal;
+        }
+        let chain = |n: &Node| -> Vec<DomRoot<Node>> {
+            let mut out = Vec::new();
+            let mut cur = DomRoot::from_ref(n);
+            loop {
+                out.push(cur.clone());
+                let Some(sr) = cur.containing_shadow_root() else {
+                    break;
+                };
+                cur = DomRoot::upcast(ShadowRootMethods::Host(&*sr));
+            }
+            out.reverse();
+            out
+        };
+        let ca = chain(a);
+        let cb = chain(b);
+        for (na, nb) in ca.iter().zip(cb.iter()) {
+            if na != nb {
+                return if na.is_before(no_gc, nb) {
+                    Ordering::Less
+                } else if nb.is_before(no_gc, na) {
+                    Ordering::Greater
+                } else {
+                    na.to_opaque().0.cmp(&nb.to_opaque().0)
+                };
+            }
+        }
+        ca.len().cmp(&cb.len())
+    }
+
+    fn apply_css_animation_snapshots(
+        &self,
+        cx: &mut JSContext,
+        mut snapshots: Vec<CssAnimSnapshot>,
+        materialize: bool,
+    ) {
+        let existing = std::mem::take(&mut *self.css_animations.borrow_mut());
+        let existing_bindings: Vec<Option<CssAnimationBinding>> = existing
+            .iter()
+            .map(|entry| {
+                (!entry.animation.is_css_removed_by_css())
+                    .then(|| entry.animation.css_binding_clone())
+                    .flatten()
+            })
+            .collect();
+
+        let mut resolved_targets: FxHashMap<OpaqueNode, DomRoot<Element>> = FxHashMap::default();
+        for entry in &existing {
+            if let Some(elem) = entry.animation.css_target_element() {
+                resolved_targets.insert(entry.node, elem);
+            }
+        }
+
+        if materialize {
+            let mut needed_nodes: FxHashSet<OpaqueNode> = FxHashSet::default();
+            for snap in &snapshots {
+                if snap.relevant_when_new && !resolved_targets.contains_key(&snap.node) {
+                    needed_nodes.insert(snap.node);
+                }
+            }
+            if !needed_nodes.is_empty() {
+                for node in self.upcast::<Node>().traverse_preorder(ShadowIncluding::Yes) {
+                    let opaque = node.to_opaque();
+                    if needed_nodes.remove(&opaque) {
+                        if let Some(elem) = node.downcast::<Element>() {
+                            resolved_targets.insert(opaque, DomRoot::from_ref(elem));
+                        }
+                        if needed_nodes.is_empty() {
+                            break;
+                        }
+                    }
+                }
+            }
+        } else {
+            snapshots.retain(|snap| resolved_targets.contains_key(&snap.node));
+        }
+
+        let mut node_list: Vec<(OpaqueNode, DomRoot<Element>)> = resolved_targets
+            .iter()
+            .map(|(k, v)| (*k, v.clone()))
+            .collect();
+        let no_gc = cx.no_gc();
+        node_list.sort_by(|(_, a), (_, b)| {
+            Self::compare_shadow_including_nodes(no_gc, a.upcast::<Node>(), b.upcast::<Node>())
+        });
+        let node_order: FxHashMap<OpaqueNode, usize> = node_list
+            .iter()
+            .enumerate()
+            .map(|(idx, (k, _))| (*k, idx))
+            .collect();
+
+        // Compute CSS `animation-name` declaration order per (node, None) element.
+        let mut decl_order_for_snap = vec![usize::MAX; snapshots.len()];
+        let mut style_names_by_node: FxHashMap<OpaqueNode, Vec<String>> = FxHashMap::default();
+        for (opaque, elem) in &resolved_targets {
+            if let Some(style) = elem.style_without_reflow() {
+                let names: Vec<String> = style
+                    .get_ui()
+                    .animation_name_iter()
+                    .filter_map(|name| name.as_atom().map(|a| a.to_string()))
+                    .collect();
+                style_names_by_node.insert(*opaque, names);
+            }
+        }
+        let mut used_decl_slots: FxHashMap<OpaqueNode, Vec<bool>> = style_names_by_node
+            .iter()
+            .map(|(k, v)| (*k, vec![false; v.len()]))
+            .collect();
+        for (si, snap) in snapshots.iter().enumerate() {
+            if snap.is_transition || snap.pseudo.is_some() {
+                decl_order_for_snap[si] = snap.set_index;
+                continue;
+            }
+            if let Some(names) = style_names_by_node.get(&snap.node)
+                && let Some(used) = used_decl_slots.get_mut(&snap.node)
+                && let Some(pos) = names
+                    .iter()
+                    .enumerate()
+                    .position(|(di, dname)| !used[di] && dname == &snap.name)
+            {
+                used[pos] = true;
+                decl_order_for_snap[si] = pos;
+            }
+        }
+
+        let mut order: Vec<usize> = (0..snapshots.len()).collect();
+        let pseudo_rank = |pseudo: &Option<PseudoElement>| -> u8 {
+            match pseudo {
+                None => 0,
+                Some(PseudoElement::Marker | PseudoElement::Before) => 1,
+                Some(PseudoElement::After) => 2,
+                Some(_) => 3,
+            }
+        };
+        order.sort_by(|&ia, &ib| {
+            let a = &snapshots[ia];
+            let b = &snapshots[ib];
+            a.is_transition
+                .cmp(&b.is_transition)
+                .reverse()
+                .then_with(|| {
+                    node_order
+                        .get(&a.node)
+                        .copied()
+                        .unwrap_or(usize::MAX)
+                        .cmp(&node_order.get(&b.node).copied().unwrap_or(usize::MAX))
+                })
+                .then_with(|| pseudo_rank(&a.pseudo).cmp(&pseudo_rank(&b.pseudo)))
+                .then_with(|| decl_order_for_snap[ia].cmp(&decl_order_for_snap[ib]))
+                .then_with(|| a.set_index.cmp(&b.set_index))
+        });
+        let snapshots: Vec<CssAnimSnapshot> = order
+            .into_iter()
+            .map(|idx| CssAnimSnapshot {
+                node: snapshots[idx].node,
+                pseudo: snapshots[idx].pseudo.clone(),
+                is_transition: snapshots[idx].is_transition,
+                name: std::mem::take(&mut snapshots[idx].name),
+                occurrence_or_start_bits: snapshots[idx].occurrence_or_start_bits,
+                set_index: snapshots[idx].set_index,
+                is_pending: snapshots[idx].is_pending,
+                is_fresh: snapshots[idx].is_fresh,
+                is_paused: snapshots[idx].is_paused,
+                start_time_ms: snapshots[idx].start_time_ms,
+                hold_time_ms: snapshots[idx].hold_time_ms,
+                delay_ms: snapshots[idx].delay_ms,
+                duration_ms: snapshots[idx].duration_ms,
+                iterations: snapshots[idx].iterations,
+                fill: snapshots[idx].fill,
+                direction: snapshots[idx].direction,
+                relevant_when_new: snapshots[idx].relevant_when_new,
+            })
+            .collect();
+
+        let mut matched_existing: Vec<Option<usize>> = vec![None; snapshots.len()];
+        let mut used_existing = vec![false; existing.len()];
+
+        // Transitions keep strict identity by start_time bits so retargets replace rather than reuse.
+        for (si, snap) in snapshots.iter().enumerate() {
+            if !snap.is_transition {
+                continue;
+            }
+            if let Some(ei) = existing_bindings.iter().enumerate().position(|(ei, b)| {
+                !used_existing[ei]
+                    && b.as_ref().is_some_and(|b| {
+                        b.is_transition
+                            && b.node == snap.node
+                            && b.pseudo_element == snap.pseudo
+                            && b.name == snap.name
+                            && b.occurrence_or_start_bits.get() == snap.occurrence_or_start_bits
+                    })
+            }) {
+                used_existing[ei] = true;
+                matched_existing[si] = Some(ei);
+            }
+        }
+
+        // CSS Animations match right-to-left for duplicate names per CSS Animations 2.
+        for si in (0..snapshots.len()).rev() {
+            let snap = &snapshots[si];
+            if snap.is_transition {
+                continue;
+            }
+            if let Some(real_ei) =
+                existing_bindings
+                    .iter()
+                    .enumerate()
+                    .rev()
+                    .find_map(|(ei, b)| {
+                        (!used_existing[ei]
+                            && b.as_ref().is_some_and(|b| {
+                                !b.is_transition
+                                    && b.node == snap.node
+                                    && b.pseudo_element == snap.pseudo
+                                    && b.name == snap.name
+                            }))
+                        .then_some(ei)
+                    })
+            {
+                used_existing[real_ei] = true;
+                matched_existing[si] = Some(real_ei);
+            }
+        }
+
+        let mut new_entries = Vec::with_capacity(snapshots.len() + existing.len());
+        let has_pending_events = self.animation_manager.has_pending_events();
+        for (ei, entry) in existing.iter().enumerate() {
+            if used_existing[ei] {
+                continue;
+            }
+            if entry.animation.is_css_kept_after_js_cancel() {
+                new_entries.push(CssAnimationEntry {
+                    node: entry.node,
+                    animation: Dom::from_ref(&*entry.animation),
+                });
+            } else if entry.animation.is_css_removed_by_css()
+                || entry.animation.is_css_canceled_by_js()
+            {
+                if has_pending_events {
+                    new_entries.push(CssAnimationEntry {
+                        node: entry.node,
+                        animation: Dom::from_ref(&*entry.animation),
+                    });
+                }
+            } else {
+                entry.animation.cancel_from_css(cx);
+                new_entries.push(CssAnimationEntry {
+                    node: entry.node,
+                    animation: Dom::from_ref(&*entry.animation),
+                });
+            }
+        }
+        for (si, snap) in snapshots.into_iter().enumerate() {
+            let timing = OptionalEffectTiming {
+                delay: Finite::new(snap.delay_ms).or_else(|| Finite::new(0.0)),
+                direction: Some(snap.direction),
+                duration: Some(UnrestrictedDoubleOrString::UnrestrictedDouble(
+                    snap.duration_ms,
+                )),
+                easing: None,
+                endDelay: None,
+                fill: Some(snap.fill),
+                iterationStart: None,
+                iterations: Some(snap.iterations),
+            };
+
+            if let Some(ei) = matched_existing[si] {
+                let anim = DomRoot::from_ref(&*existing[ei].animation);
+                anim.update_css_binding_occurrence(snap.occurrence_or_start_bits);
+                anim.sync_from_css(
+                    cx,
+                    &timing,
+                    snap.start_time_ms,
+                    snap.hold_time_ms,
+                    snap.is_pending,
+                    snap.is_paused,
+                );
+                new_entries.push(CssAnimationEntry {
+                    node: snap.node,
+                    animation: Dom::from_ref(&*anim),
+                });
+                continue;
+            }
+
+            if !materialize || !snap.relevant_when_new {
+                continue;
+            }
+
+            let Some(target_elem) = resolved_targets.get(&snap.node) else {
+                continue;
+            };
+            if !target_elem.upcast::<Node>().is_connected() {
+                continue;
+            }
+            let pseudo_selector = snap.pseudo.as_ref().map(pseudo_element_selector_from_style);
+            let effect = KeyframeEffect::new_for_css(
+                cx,
+                &self.window,
+                target_elem,
+                pseudo_selector,
+                &timing,
+            );
+            let tracked_key = TrackedCssAnimationKey {
+                node: snap.node,
+                pseudo_element: snap.pseudo.clone(),
+                is_transition: snap.is_transition,
+                name: snap.name.clone(),
+                occurrence_or_start_bits: snap.occurrence_or_start_bits,
+            };
+            let is_fresh = self.animation_manager.consume_freshly_started(&tracked_key)
+                || snap.is_fresh;
+            let paused_started =
+                !snap.is_transition && self.animation_manager.consume_paused_started(&tracked_key);
+            let binding = CssAnimationBinding {
+                node: snap.node,
+                pseudo_element: snap.pseudo,
+                is_transition: snap.is_transition,
+                name: snap.name,
+                occurrence_or_start_bits: Cell::new(snap.occurrence_or_start_bits),
+            };
+            let anim = Animation::new_for_css(
+                cx,
+                self.window.upcast(),
+                self.timeline.upcast::<AnimationTimeline>(),
+                effect.upcast(),
+                target_elem.upcast(),
+                binding,
+                snap.start_time_ms,
+                snap.hold_time_ms,
+                snap.is_pending,
+                is_fresh,
+                paused_started,
+            );
+            new_entries.push(CssAnimationEntry {
+                node: snap.node,
+                animation: Dom::from_ref(&*anim),
+            });
+        }
+
+        *self.css_animations.borrow_mut() = new_entries;
+    }
+
+    pub(crate) fn tracked_css_animation_for_event(
+        &self,
+        node: OpaqueNode,
+        pseudo: Option<&PseudoElement>,
+        is_transition: bool,
+        name: &str,
+    ) -> Option<DomRoot<Animation>> {
+        let entries = self.css_animations.borrow();
+        if entries.is_empty() {
+            return None;
+        }
+        entries.iter().rfind(|entry| {
+            entry.animation.css_binding_clone().is_some_and(|b| {
+                b.node == node
+                    && b.pseudo_element.as_ref() == pseudo
+                    && b.is_transition == is_transition
+                    && b.name == name
+            })
+        }).map(|entry| DomRoot::from_ref(&*entry.animation))
+    }
+
+    fn collect_matching_animations<F>(&self, mut matches_target: F) -> Vec<DomRoot<Animation>>
+    where
+        F: FnMut(&Element, &KeyframeEffect) -> bool,
+    {
+        let mut filter_relevant = |anim: DomRoot<Animation>| -> Option<DomRoot<Animation>> {
+            if !anim.is_relevant() {
+                return None;
+            }
+            let effect = anim.effect_ref()?;
+            let kf = effect.downcast::<KeyframeEffect>()?;
+            let target = kf.target_element()?;
+            matches_target(&target, kf).then_some(anim)
+        };
+
+        let mut transitions = Vec::new();
+        let mut css_anims = Vec::new();
+        for entry in self.css_animations.borrow().iter() {
+            let anim = DomRoot::from_ref(&*entry.animation);
+            if let Some(anim) = filter_relevant(anim) {
+                if anim.is_css_transition() {
+                    transitions.push(anim);
+                } else {
+                    css_anims.push(anim);
+                }
+            }
+        }
+
+        let mut web_anims: Vec<DomRoot<Animation>> = self
+            .web_animations
+            .borrow()
+            .iter()
+            .filter_map(|anim| filter_relevant(DomRoot::from_ref(&**anim)))
+            .collect();
+        web_anims.sort_by_key(|anim| anim.sequence_number());
+
+        transitions.extend(css_anims);
+        transitions.extend(web_anims);
+        transitions
+    }
+
+    pub(crate) fn web_animations_for_document(&self) -> Vec<DomRoot<Animation>> {
+        self.collect_matching_animations(|target, _| {
+            let node = target.upcast::<Node>();
+            node.is_in_a_document_tree() && &*target.owner_document() == self
+        })
+    }
+
+    pub(crate) fn web_animations_for_shadow_root(
+        &self,
+        shadow_root: &ShadowRoot,
+    ) -> Vec<DomRoot<Animation>> {
+        self.collect_matching_animations(|target, _| {
+            target
+                .upcast::<Node>()
+                .containing_shadow_root()
+                .is_some_and(|sr| &*sr == shadow_root)
+        })
+    }
+
+    pub(crate) fn web_animations_for_element(
+        &self,
+        element: &Element,
+        subtree: bool,
+        pseudo: Option<&str>,
+    ) -> Vec<DomRoot<Animation>> {
+        let elem_node = element.upcast::<Node>();
+        self.collect_matching_animations(|target, kf| {
+            let target_matches = if subtree {
+                elem_node.is_inclusive_ancestor_of(target.upcast::<Node>())
+            } else {
+                target == element
+            };
+            if !target_matches {
+                return false;
+            }
+            match pseudo {
+                Some(req) => kf.pseudo_element_selector().as_deref() == Some(req),
+                None if subtree => true,
+                None => kf.pseudo_element_selector().is_none(),
+            }
+        })
+    }
+
+    fn align_pending_css_transitions_before_tick(&self, now_s: f64) {
+        let pending_transitions: Vec<(CssAnimationBinding, DomRoot<Animation>, f64)> = {
+            let entries = self.css_animations.borrow();
+            if entries.is_empty() {
+                return;
+            }
+            entries
+                .iter()
+                .filter_map(|entry| {
+                    let anim = DomRoot::from_ref(&*entry.animation);
+                    if anim.is_css_removed_by_css()
+                        || !anim.has_pending_play_task()
+                        || !anim.can_resolve_pending_task()
+                    {
+                        return None;
+                    }
+                    let owned_by_this_timeline = anim.timeline_ref().is_none_or(|tl| {
+                        tl.associated_document().is_none_or(|doc| &*doc == self)
+                    });
+                    if !owned_by_this_timeline {
+                        return None;
+                    }
+                    let binding = anim.css_binding_clone()?;
+                    if !binding.is_transition {
+                        return None;
+                    }
+                    let ct_s = anim.current_time_ms().unwrap_or(0.0) / 1000.0;
+                    Some((binding, anim, ct_s))
+                })
+                .collect()
+        };
+        if pending_transitions.is_empty() {
+            return;
+        }
+
+        let sets = self.animation_manager.sets();
+        let mut write_sets = sets.sets.write();
+        for (binding, anim, ct_s) in pending_transitions {
+            let key = AnimationSetKey::new(binding.node, binding.pseudo_element.clone());
+            let target_bits = binding.occurrence_or_start_bits.get();
+            let Some(set) = write_sets.get_mut(&key) else {
+                continue;
+            };
+            if let Some(tr) = set.transitions.iter_mut().find(|tr| {
+                tr.state == StyleAnimationState::Pending
+                    && tr.property_animation.property_id().name().as_ref() == binding.name
+                    && tr.start_time.to_bits() == target_bits
+            }) {
+                let new_start = now_s + tr.delay - ct_s;
+                tr.start_time = new_start;
+                anim.update_css_binding_occurrence(new_start.to_bits());
+            }
+        }
+    }
+
     /// An implementation of <https://drafts.csswg.org/web-animations-1/#update-animations-and-send-events>.
     pub(crate) fn update_animations_and_send_events(&self, cx: &mut CurrentRealm) {
         // Only update the time if it isn't being managed by a test.
@@ -5699,16 +7126,27 @@ impl Document {
         // We still want to update the animations, because our timeline
         // value might have been advanced previously via the TestBinding.
         let current_timeline_value = self.current_animation_timeline_value();
-        self.animation_manager
-            .update_for_new_timeline_value(&self.window, current_timeline_value);
+        self.align_pending_css_transitions_before_tick(current_timeline_value);
+        let tracked_css = self.tracked_css_keys();
+        self.animation_manager.update_for_new_timeline_value(
+            &self.window,
+            current_timeline_value,
+            &tracked_css,
+        );
+        self.update_web_animations(cx);
+        self.remove_replaced_web_animations();
         self.maybe_mark_animating_nodes_as_dirty(cx.no_gc());
 
         // > 3. Perform a microtask checkpoint.
         self.window().perform_a_microtask_checkpoint(cx);
 
-        // Steps 4 through 7 occur inside `send_pending_events().`
+        self.send_pending_web_animation_events(cx);
+        self.prune_web_animations();
+
+        // Steps 4 through 7 for CSS animations/transitions occur inside `send_pending_events().`
         self.animation_manager()
             .send_pending_events(self.window(), cx);
+        self.prune_canceled_css_animations();
     }
 
     pub(crate) fn set_has_pending_animated_image_update(&self) {
@@ -5937,6 +7375,19 @@ impl Document {
 
     /// <https://privacycg.github.io/storage-access/#has-storage-access>
     fn has_storage_access_granted(&self) -> bool {
+        self.check_ancestors_origin(is_same_site)
+    }
+
+    /// Returns true if this document's immutable origin is non-opaque and matches every ancestor document's
+    /// immutable origin.
+    pub(crate) fn is_same_origin_with_ancestors(&self) -> bool {
+        self.check_ancestors_origin(|origin, ancestor| origin == ancestor)
+    }
+
+    fn check_ancestors_origin(
+        &self,
+        predicate: impl Fn(&ImmutableOrigin, &ImmutableOrigin) -> bool,
+    ) -> bool {
         if !self.is_fully_active() || !self.origin().is_tuple() {
             return false;
         }
@@ -5950,7 +7401,7 @@ impl Document {
         {
             return ancestors
                 .iter()
-                .all(|anc_origin| is_same_site(self.origin().immutable(), anc_origin));
+                .all(|anc_origin| predicate(self.origin().immutable(), anc_origin));
         }
 
         // Fall back to walking WindowProxy ancestors when `internal_ancestor_origin_objects_list`
@@ -5973,9 +7424,7 @@ impl Document {
             let Some(parent_origin) = parent_origin else {
                 return false;
             };
-            if !parent_origin.is_tuple() ||
-                !is_same_site(self.origin().immutable(), &parent_origin)
-            {
+            if !parent_origin.is_tuple() || !predicate(self.origin().immutable(), &parent_origin) {
                 return false;
             }
             cursor = Some(DomRoot::from_ref(parent_proxy));
@@ -5991,7 +7440,7 @@ impl Document {
                 .map(|url| url.origin())
         });
         top_level_origin.is_some_and(|top_origin| {
-            top_origin.is_tuple() && is_same_site(self.origin().immutable(), &top_origin)
+            top_origin.is_tuple() && predicate(self.origin().immutable(), &top_origin)
         })
     }
 
@@ -6118,6 +7567,14 @@ impl Document {
         self.css_styling_flag.set(value)
     }
 
+    pub(crate) fn try_enter_exec_command(&self) -> Option<ExecCommandGuard<'_>> {
+        if self.exec_command_in_progress.replace(true) {
+            None
+        } else {
+            Some(ExecCommandGuard(&self.exec_command_in_progress))
+        }
+    }
+
     pub(crate) fn mute_iframe_load_flag(&self) -> bool {
         self.mute_iframe_load.get()
     }
@@ -6184,6 +7641,14 @@ impl Document {
             .networking_task_source()
             .queue_simple_event(window.upcast::<EventTarget>(), event_name);
         global_scope.set_network_online_state_on_dedicated_workers(online);
+    }
+
+    fn cookie_context(&self) -> CookieContext {
+        CookieContext {
+            is_cross_site: !self.check_ancestors_origin(is_same_site),
+            partition_key: self.determine_the_network_partition_key(),
+            enforce_partition: true,
+        }
     }
 }
 
@@ -7103,8 +8568,9 @@ impl DocumentMethods<crate::DomTypeHolder> for Document {
     }
 
     /// <https://html.spec.whatwg.org/multipage/#dom-document-currentscript>
-    fn GetCurrentScript(&self) -> Option<DomRoot<HTMLScriptElement>> {
-        self.current_script.get()
+    fn GetCurrentScript(&self) -> Option<HTMLScriptElementOrSVGScriptElement> {
+        self.get_current_script_element()
+            .map(RootedScriptElement::into_current_script_union)
     }
 
     /// <https://html.spec.whatwg.org/multipage/#dom-document-body>
@@ -7353,15 +8819,35 @@ impl DocumentMethods<crate::DomTypeHolder> for Document {
         }
 
         let url = self.url();
+        let resource_threads = self.window.as_global_scope().resource_threads();
+        let current_ver = resource_threads.cookie_version().load();
+        if let Some(cached) = self.cookie_cache.borrow().as_ref() &&
+            cached.version == current_ver &&
+            cached.url == url &&
+            cached.cached_at.elapsed() < Duration::from_millis(250)
+        {
+            return Ok(DOMString::from(cached.value.clone()));
+        }
+
         let (tx, rx) =
             profile_generic_channel::channel(self.global().time_profiler_chan().clone()).unwrap();
-        let _ = self
-            .window
-            .as_global_scope()
-            .resource_threads()
-            .send(GetCookieStringForUrl(url, tx, NonHTTP));
-        let cookies = rx.recv().unwrap();
-        Ok(cookies.map_or(DOMString::new(), DOMString::from))
+        let _ = resource_threads.send(GetVersionedCookieStringForUrlWithContext(
+            url.clone(),
+            tx,
+            NonHTTP,
+            self.cookie_context(),
+        ));
+        let (ver, cookies) = rx.recv().unwrap();
+        let value = cookies.unwrap_or_default();
+        if resource_threads.cookie_version().load() == ver {
+            *self.cookie_cache.borrow_mut() = Some(CachedDocumentCookie {
+                version: ver,
+                url,
+                value: value.clone(),
+                cached_at: Instant::now(),
+            });
+        }
+        Ok(DOMString::from(value))
     }
 
     /// <https://html.spec.whatwg.org/multipage/#dom-document-cookie>
@@ -7384,11 +8870,15 @@ impl DocumentMethods<crate::DomTypeHolder> for Document {
             vec![]
         };
 
-        let _ = self
-            .window
-            .as_global_scope()
-            .resource_threads()
-            .send(SetCookiesForUrl(self.url(), cookies, NonHTTP));
+        *self.cookie_cache.borrow_mut() = None;
+        let resource_threads = self.window.as_global_scope().resource_threads();
+        resource_threads.cookie_version().bump();
+        let _ = resource_threads.send(SetCookiesForUrlWithContext(
+            self.url(),
+            cookies,
+            NonHTTP,
+            self.cookie_context(),
+        ));
         Ok(())
     }
 
@@ -8051,10 +9541,10 @@ impl DocumentMethods<crate::DomTypeHolder> for Document {
     }
 
     /// <https://drafts.csswg.org/web-animations-1/#dom-documentorshadowroot-getanimations>
-    fn GetAnimations(&self) -> Vec<DomRoot<Animation>> {
-        self.Timeline()
-            .upcast::<AnimationTimeline>()
-            .active_animations()
+    fn GetAnimations(&self, cx: &mut JSContext) -> Vec<DomRoot<Animation>> {
+        self.window().layout_reflow(cx, QueryMsg::StyleQuery);
+        self.sync_css_animations_if_active(cx, true);
+        self.web_animations_for_document()
     }
 }
 
@@ -8104,22 +9594,22 @@ impl PendingInOrderScriptVec {
         self.scripts.borrow().is_empty()
     }
 
-    fn push(&self, element: &HTMLScriptElement) {
+    fn push(&self, element: ScriptElement<'_>) {
         self.scripts
             .borrow_mut()
             .push_back(PendingScript::new(element));
     }
 
-    fn loaded(&self, element: &HTMLScriptElement, result: ScriptResult) {
+    fn loaded(&self, element: ScriptElement<'_>, result: ScriptResult) {
         let mut scripts = self.scripts.borrow_mut();
         let entry = scripts
             .iter_mut()
-            .find(|entry| &*entry.element == element)
+            .find(|entry| entry.element.matches(element))
             .unwrap();
         entry.loaded(result);
     }
 
-    fn take_next_ready_to_be_executed(&self) -> Option<(DomRoot<HTMLScriptElement>, ScriptResult)> {
+    fn take_next_ready_to_be_executed(&self) -> Option<(RootedScriptElement, ScriptResult)> {
         let mut scripts = self.scripts.borrow_mut();
         let pair = scripts.front_mut()?.take_result()?;
         scripts.pop_front();
@@ -8134,21 +9624,21 @@ impl PendingInOrderScriptVec {
 #[derive(JSTraceable, MallocSizeOf)]
 #[cfg_attr(crown, crown::unrooted_must_root_lint::must_root)]
 struct PendingScript {
-    element: Dom<HTMLScriptElement>,
+    element: DomScriptElement,
     load: Option<TracedScriptResult>,
 }
 
 impl PendingScript {
-    fn new(element: &HTMLScriptElement) -> Self {
+    fn new(element: ScriptElement<'_>) -> Self {
         Self {
-            element: Dom::from_ref(element),
+            element: element.to_dom(),
             load: None,
         }
     }
 
-    fn new_with_load(element: &HTMLScriptElement, load: Option<ScriptResult>) -> Self {
+    fn new_with_load(element: ScriptElement<'_>, load: Option<ScriptResult>) -> Self {
         Self {
-            element: Dom::from_ref(element),
+            element: element.to_dom(),
             load: load.map(|result| result.map(Into::into)),
         }
     }
@@ -8158,10 +9648,10 @@ impl PendingScript {
         self.load = Some(result.map(Into::into));
     }
 
-    fn take_result(&mut self) -> Option<(DomRoot<HTMLScriptElement>, ScriptResult)> {
+    fn take_result(&mut self) -> Option<(RootedScriptElement, ScriptResult)> {
         self.load
             .take()
-            .map(|result| (DomRoot::from_ref(&*self.element), result.map(Into::into)))
+            .map(|result| (self.element.as_rooted(), result.map(Into::into)))
     }
 }
 

@@ -12,8 +12,10 @@ use servo_canvas_traits::canvas::{
     CanvasGradientStop, FillOrStrokeStyle, LinearGradientStyle, RadialGradientStyle,
 };
 
-use super::canvas_state::parse_color;
-use crate::dom::bindings::codegen::Bindings::CanvasRenderingContext2DBinding::CanvasGradientMethods;
+use super::canvas_state::{color_in_canvas_space, parse_color};
+use crate::dom::bindings::codegen::Bindings::CanvasRenderingContext2DBinding::{
+    CanvasGradientMethods, PredefinedColorSpace,
+};
 use crate::dom::bindings::error::{Error, ErrorResult};
 use crate::dom::bindings::num::Finite;
 use crate::dom::bindings::root::DomRoot;
@@ -74,12 +76,20 @@ impl CanvasGradientMethods<crate::DomTypeHolder> for CanvasGradient {
 }
 
 pub(crate) trait ToFillOrStrokeStyle {
-    fn to_fill_or_stroke_style(self) -> FillOrStrokeStyle;
+    fn to_fill_or_stroke_style(self, color_space: PredefinedColorSpace) -> FillOrStrokeStyle;
 }
 
 impl ToFillOrStrokeStyle for &CanvasGradient {
-    fn to_fill_or_stroke_style(self) -> FillOrStrokeStyle {
-        let gradient_stops = self.stops.borrow().clone();
+    fn to_fill_or_stroke_style(self, color_space: PredefinedColorSpace) -> FillOrStrokeStyle {
+        let gradient_stops = self
+            .stops
+            .borrow()
+            .iter()
+            .map(|stop| CanvasGradientStop {
+                offset: stop.offset,
+                color: color_in_canvas_space(stop.color, color_space),
+            })
+            .collect();
         match self.style {
             CanvasGradientStyle::Linear(ref gradient) => {
                 FillOrStrokeStyle::LinearGradient(LinearGradientStyle::new(

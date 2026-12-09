@@ -29,9 +29,7 @@ use crate::geom::{
     PhysicalSize, PhysicalVec, ToLogical, ToLogicalWithContainingBlock,
 };
 use crate::layout_box_base::{IndependentFormattingContextLayoutResult, LayoutBoxBase};
-use crate::sizing::{
-    LazySize, NonReplacedAspectRatioBlockSize, Size, SizeConstraint, Sizes,
-};
+use crate::sizing::{LazySize, NonReplacedAspectRatioBlockSize, Size, SizeConstraint, Sizes};
 use crate::style_ext::{Clamp, ComputedValuesExt, ContentBoxSizesAndPBM, DisplayInside};
 use crate::{
     ConstraintSpace, ContainingBlock, ContainingBlockSize, DefiniteContainingBlock,
@@ -581,7 +579,17 @@ impl IndependentFormattingContext {
         } = layout_style.content_box_sizes_and_padding_border_margin(&containing_block.into());
         let is_table = layout_style.is_table();
         let is_table_or_replaced = is_table || self.is_replaced();
-        let preferred_aspect_ratio = self.preferred_aspect_ratio(&pbm.padding_border_sums);
+        let is_orthogonal =
+            style.writing_mode.is_horizontal() != containing_block_writing_mode.is_horizontal();
+        let pbm_in_self_writing_mode = if is_orthogonal {
+            LogicalVec2 {
+                inline: pbm.padding_border_sums.block,
+                block: pbm.padding_border_sums.inline,
+            }
+        } else {
+            pbm.padding_border_sums
+        };
+        let preferred_aspect_ratio = self.preferred_aspect_ratio(&pbm_in_self_writing_mode);
 
         let box_offset = style.box_offsets(containing_block.style.writing_mode);
 
@@ -593,7 +601,7 @@ impl IndependentFormattingContext {
             false => resolved_alignment.inline,
         };
 
-        let inline_axis_solver = AbsoluteAxisSolver {
+        let mut inline_axis_solver = AbsoluteAxisSolver {
             axis: LogicalAxis::Inline,
             containing_size: cbis,
             padding_border_sum: pbm.padding_border_sums.inline,
@@ -607,6 +615,7 @@ impl IndependentFormattingContext {
             flip_anchor: original_parent_writing_mode.is_bidi_ltr() !=
                 containing_block_writing_mode.is_bidi_ltr(),
             is_table_or_replaced,
+            suppress_normal_stretch: false,
         };
 
         // When the "static-position rect" doesn't come into play, we re-resolve "align-self"
@@ -616,7 +625,7 @@ impl IndependentFormattingContext {
             true => style.get_align_self().0,
             false => resolved_alignment.block,
         };
-        let block_axis_solver = AbsoluteAxisSolver {
+        let mut block_axis_solver = AbsoluteAxisSolver {
             axis: LogicalAxis::Block,
             containing_size: cbbs,
             padding_border_sum: pbm.padding_border_sums.block,
@@ -629,84 +638,106 @@ impl IndependentFormattingContext {
             alignment: block_alignment,
             flip_anchor: false,
             is_table_or_replaced,
+            suppress_normal_stretch: false,
         };
+
+        let (self_inline_solver, self_block_solver) = if is_orthogonal {
+            (&mut block_axis_solver, &mut inline_axis_solver)
+        } else {
+            (&mut inline_axis_solver, &mut block_axis_solver)
+        };
+        self_block_solver.suppress_normal_stretch = !is_table_or_replaced &&
+            preferred_aspect_ratio.is_some() &&
+            !self_inline_solver.computed_sizes.preferred.is_initial();
 
         // The block size can depend on layout results, so we only solve it tentatively,
         // we may have to resolve it properly later on.
-        let block_automatic_size = block_axis_solver.automatic_size();
-        let block_stretch_size = Some(block_axis_solver.stretch_size());
-        let inline_stretch_size = Some(inline_axis_solver.stretch_size());
-        let tentative_block_content_size =
-            self.tentative_block_content_size(preferred_aspect_ratio, inline_stretch_size);
-        let tentative_block_size = if let Some(block_content_size) = tentative_block_content_size {
-            SizeConstraint::Definite(block_axis_solver.computed_sizes.resolve(
-                LogicalAxis::Block,
-                block_automatic_size,
-                Au::zero,
-                block_stretch_size,
-                || block_content_size,
-                is_table,
-            ))
-        } else {
-            block_axis_solver.computed_sizes.resolve_extrinsic(
-                block_automatic_size,
-                Au::zero(),
-                block_stretch_size,
-            )
-        };
+        let self_block_automatic_size = self_block_solver.automatic_size();
+        let self_block_stretch_size = Some(self_block_solver.stretch_size());
+        let self_inline_stretch_size = Some(self_inline_solver.stretch_size());
+        let tentative_self_block_content_size =
+            self.tentative_block_content_size(preferred_aspect_ratio, self_inline_stretch_size);
+        let tentative_self_block_size =
+            if let Some(block_content_size) = tentative_self_block_content_size {
+                SizeConstraint::Definite(self_block_solver.computed_sizes.resolve(
+                    LogicalAxis::Block,
+                    self_block_automatic_size,
+                    Au::zero,
+                    self_block_stretch_size,
+                    || block_content_size,
+                    is_table,
+                ))
+            } else {
+                self_block_solver.computed_sizes.resolve_extrinsic(
+                    self_block_automatic_size,
+                    Au::zero(),
+                    self_block_stretch_size,
+                )
+            };
 
-        // The inline axis can be fully resolved, computing intrinsic sizes using the
-        // extrinsic block size.
-        let get_inline_content_size = || {
+        self_inline_solver.suppress_normal_stretch = !is_table_or_replaced &&
+            preferred_aspect_ratio.is_some() &&
+            tentative_self_block_size.is_definite() &&
+            (!matches!(
+                self_block_solver.computed_sizes.preferred,
+                Size::Initial | Size::MinContent | Size::MaxContent | Size::FitContent
+            ) || self_block_solver.alignment.value() == AlignFlags::STRETCH);
+
+        // The box's own inline axis can be fully resolved, computing intrinsic sizes using
+        // the extrinsic size along its own block axis.
+        let get_self_inline_content_size = || {
             let constraint_space =
-                ConstraintSpace::new(tentative_block_size, &style, preferred_aspect_ratio);
+                ConstraintSpace::new(tentative_self_block_size, &style, preferred_aspect_ratio);
             self.inline_content_sizes(layout_context, &constraint_space)
                 .sizes
         };
-        let inline_size = inline_axis_solver.computed_sizes.resolve(
-            LogicalAxis::Inline,
-            inline_axis_solver.automatic_size(),
-            Au::zero,
-            inline_stretch_size,
-            get_inline_content_size,
-            is_table,
-        );
+        let self_inline_size = self_inline_solver
+            .computed_sizes
+            .resolve_with_non_replaced_aspect_ratio(
+                &style,
+                self_inline_solver.automatic_size(),
+                self_inline_stretch_size,
+                get_self_inline_content_size,
+                is_table,
+                self.is_replaced(),
+                preferred_aspect_ratio,
+                tentative_self_block_size,
+            );
 
-        let aspect_ratio_block_size = (!is_table_or_replaced)
+        let aspect_ratio_self_block_size = (!is_table_or_replaced)
             .then(|| {
                 NonReplacedAspectRatioBlockSize::from_style(
                     &style,
                     preferred_aspect_ratio,
-                    &block_axis_solver.computed_sizes,
-                    block_stretch_size,
-                    tentative_block_size,
-                    inline_size,
+                    &self_block_solver.computed_sizes,
+                    self_block_stretch_size,
+                    tentative_self_block_size,
+                    self_inline_size,
                 )
             })
             .flatten();
 
         let containing_block_for_children = ContainingBlock {
             size: ContainingBlockSize {
-                inline: inline_size,
-                block: aspect_ratio_block_size.map_or(tentative_block_size, |ar| {
+                inline: self_inline_size,
+                block: aspect_ratio_self_block_size.map_or(tentative_self_block_size, |ar| {
                     SizeConstraint::Definite(ar.clamped_ratio_block_size)
                 }),
             },
             style: &style,
         };
-        // TODO: https://drafts.csswg.org/css-writing-modes/#orthogonal-flows
 
         let mut positioning_context = PositioningContext::default();
-        let mut lazy_block_size = LazySize::new(
-            &block_axis_solver.computed_sizes,
+        let mut lazy_self_block_size = LazySize::new(
+            &self_block_solver.computed_sizes,
             LogicalAxis::Block,
-            block_automatic_size,
+            self_block_automatic_size,
             Au::zero,
-            block_stretch_size,
+            self_block_stretch_size,
             is_table,
         );
-        if let Some(ar) = aspect_ratio_block_size {
-            lazy_block_size.set_aspect_ratio(ar);
+        if let Some(ar) = aspect_ratio_self_block_size {
+            lazy_self_block_size.set_aspect_ratio(ar);
         }
 
         let containing_block = &containing_block.into();
@@ -716,7 +747,7 @@ impl IndependentFormattingContext {
             &containing_block_for_children,
             containing_block,
             preferred_aspect_ratio,
-            &lazy_block_size,
+            &lazy_self_block_size,
         );
         let IndependentFormattingContextLayoutResult {
             content_inline_size_for_table,
@@ -726,12 +757,18 @@ impl IndependentFormattingContext {
             ..
         } = layout;
 
-        let content_size = LogicalVec2 {
-            // Tables can become narrower than predicted due to collapsed columns.
-            inline: content_inline_size_for_table.unwrap_or(inline_size),
-
-            // Now we can properly solve the block size.
-            block: lazy_block_size.resolve(|| content_block_size),
+        let resolved_self_inline = content_inline_size_for_table.unwrap_or(self_inline_size);
+        let resolved_self_block = lazy_self_block_size.resolve(|| content_block_size);
+        let content_size = if is_orthogonal {
+            LogicalVec2 {
+                inline: resolved_self_block,
+                block: resolved_self_inline,
+            }
+        } else {
+            LogicalVec2 {
+                inline: resolved_self_inline,
+                block: resolved_self_block,
+            }
         };
 
         let inline_margins = inline_axis_solver.solve_margins(content_size.inline);
@@ -833,6 +870,7 @@ struct AbsoluteAxisSolver {
     alignment: AlignFlags,
     flip_anchor: bool,
     is_table_or_replaced: bool,
+    suppress_normal_stretch: bool,
 }
 
 impl AbsoluteAxisSolver {
@@ -871,7 +909,11 @@ impl AbsoluteAxisSolver {
     fn automatic_size(&self) -> Size<Au> {
         match self.alignment.value() {
             _ if self.box_offsets.either_auto() => Size::FitContent,
-            AlignFlags::NORMAL | AlignFlags::AUTO if !self.is_table_or_replaced => Size::Stretch,
+            AlignFlags::NORMAL | AlignFlags::AUTO
+                if !self.is_table_or_replaced && !self.suppress_normal_stretch =>
+            {
+                Size::Stretch
+            },
             AlignFlags::STRETCH => Size::Stretch,
             _ => Size::FitContent,
         }
@@ -955,11 +997,24 @@ impl AbsoluteAxisSolver {
             },
         };
 
-        // TODO: https://drafts.csswg.org/css-writing-modes/#orthogonal-flows
+        let start_physical_side = |writing_mode: WritingMode, axis: LogicalAxis| match axis {
+            LogicalAxis::Inline => writing_mode.inline_start_physical_side(),
+            LogicalAxis::Block => writing_mode.block_start_physical_side(),
+        };
 
         let self_value_matches_container = || {
-            self.axis == LogicalAxis::Block ||
-                self_writing_mode.is_bidi_ltr() == alignment_container_writing_mode.is_bidi_ltr()
+            let self_axis = if self_writing_mode.is_horizontal() !=
+                alignment_container_writing_mode.is_horizontal()
+            {
+                match self.axis {
+                    LogicalAxis::Inline => LogicalAxis::Block,
+                    LogicalAxis::Block => LogicalAxis::Inline,
+                }
+            } else {
+                self.axis
+            };
+            start_physical_side(self_writing_mode, self_axis) ==
+                start_physical_side(alignment_container_writing_mode, self.axis)
         };
 
         // Here we resolve the alignment to either start, center, or end.
@@ -1033,18 +1088,29 @@ impl AbsoluteAxisSolver {
 
         let free_space = alignment_container.length - size;
         let flags = self.alignment.flags();
-        let alignment = if flags == AlignFlags::SAFE && free_space < Au::zero() {
-            AlignFlags::START
-        } else {
-            alignment
-        };
-
-        let origin = match alignment {
+        let origin_for_alignment = |alignment| match alignment {
             AlignFlags::START => alignment_container.origin,
             AlignFlags::CENTER => alignment_container.origin + free_space / 2,
             AlignFlags::END => alignment_container.origin + free_space,
             _ => unreachable!(),
         };
+
+        let mut origin = origin_for_alignment(alignment);
+        if flags == AlignFlags::SAFE {
+            // When positioned statically (both insets auto), clamp non-start alignment against
+            // the outer containing block rather than the smaller static-position rectangle.
+            match offsets {
+                Some(_) => {
+                    if free_space < Au::zero() {
+                        origin = origin_for_alignment(AlignFlags::START);
+                    }
+                },
+                None if alignment != AlignFlags::START => {
+                    origin = origin.min(self.containing_size - size).max(Au::zero());
+                },
+                None => {},
+            }
+        }
         if matches!(flags, AlignFlags::SAFE | AlignFlags::UNSAFE) ||
             matches!(
                 self.alignment,

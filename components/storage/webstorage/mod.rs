@@ -195,8 +195,12 @@ impl<E: WebStorageEngine> WebStorageEnvironment<E> {
         let _ = self.engine.delete(key);
     }
 
-    fn set(&mut self, key: &str, value: &str) {
-        let _ = self.engine.set(key, value);
+    fn set(&mut self, key: &str, value: &str, is_new: bool) {
+        let _ = if is_new {
+            self.engine.insert_new(key, value)
+        } else {
+            self.engine.set(key, value)
+        };
     }
 }
 
@@ -532,35 +536,57 @@ impl WebStorageManager {
         name: String,
         value: String,
     ) {
-        let Some(entry) = self.ensure_data_mut(storage_type, webview_id, origin.clone()) else {
-            sender.send(Err(())).unwrap();
-            return;
-        };
-        let total_size = entry.size();
-
-        let mut new_total_size = total_size + value.len();
-        if let Some(old_value) = entry.inner().get(&name) {
-            if old_value == &value {
-                sender.send(Ok((false, None))).unwrap();
-                return;
-            }
-            new_total_size -= old_value.len();
-        } else {
-            new_total_size += name.len();
-        }
-
-        let message = if new_total_size > QUOTA_SIZE_LIMIT {
-            Err(())
-        } else if storage_type == WebStorageType::Local {
-            let old_value = entry.insert(name.clone(), value.clone());
-            if let Ok(env) = self.get_environment_mut(&origin) {
-                env.set(&name, &value);
-            }
-            Ok((true, old_value))
-        } else {
-            Ok((true, entry.insert(name, value)))
+        let message = match storage_type {
+            WebStorageType::Session => {
+                let Some(entry) = self.ensure_data_mut(storage_type, webview_id, origin) else {
+                    sender.send(Err(())).unwrap();
+                    return;
+                };
+                Self::try_insert_entry_with_key_status(entry, &name, &value).1
+            },
+            WebStorageType::Local => {
+                if self.local_storage_origins.ensure_origin_descriptor(&origin) {
+                    self.save_local_storage_origins();
+                }
+                let Ok(env) = self.get_environment_mut(&origin) else {
+                    sender.send(Err(())).unwrap();
+                    return;
+                };
+                let (was_new, result) =
+                    Self::try_insert_entry_with_key_status(&mut env.data, &name, &value);
+                if matches!(result, Ok((true, _))) {
+                    env.set(&name, &value, was_new);
+                }
+                result
+            },
         };
         sender.send(message).unwrap();
+    }
+
+    fn try_insert_entry_with_key_status(
+        entry: &mut OriginEntry,
+        name: &str,
+        value: &str,
+    ) -> (bool, Result<(bool, Option<String>), ()>) {
+        let total_size = entry.size();
+        let mut new_total_size = total_size + value.len();
+        let existed = if let Some(old_value) = entry.inner().get(name) {
+            if old_value == value {
+                return (false, Ok((false, None)));
+            }
+            new_total_size -= old_value.len();
+            true
+        } else {
+            new_total_size += name.len();
+            false
+        };
+
+        if new_total_size > QUOTA_SIZE_LIMIT {
+            (false, Err(()))
+        } else {
+            let old_value = entry.insert(name.to_owned(), value.to_owned());
+            (!existed, Ok((true, old_value)))
+        }
     }
 
     fn request_item(
@@ -588,8 +614,10 @@ impl WebStorageManager {
     ) {
         let data = self.select_data_mut(storage_type, webview_id, origin.clone());
         let old_value = data.and_then(|entry| entry.remove(&name));
+        let removed = old_value.is_some();
         sender.send(old_value).unwrap();
-        if storage_type == WebStorageType::Local &&
+        if removed &&
+            storage_type == WebStorageType::Local &&
             let Ok(env) = self.get_environment_mut(&origin)
         {
             env.delete(&name);
@@ -604,17 +632,17 @@ impl WebStorageManager {
         origin: ImmutableOrigin,
     ) {
         let data = self.select_data_mut(storage_type, webview_id, origin.clone());
-        sender
-            .send(data.is_some_and(|entry| {
-                if !entry.inner().is_empty() {
-                    entry.clear();
-                    true
-                } else {
-                    false
-                }
-            }))
-            .unwrap();
-        if storage_type == WebStorageType::Local &&
+        let cleared = data.is_some_and(|entry| {
+            if !entry.inner().is_empty() {
+                entry.clear();
+                true
+            } else {
+                false
+            }
+        });
+        sender.send(cleared).unwrap();
+        if cleared &&
+            storage_type == WebStorageType::Local &&
             let Ok(env) = self.get_environment_mut(&origin)
         {
             env.clear();

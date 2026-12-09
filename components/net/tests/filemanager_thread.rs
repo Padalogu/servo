@@ -12,15 +12,16 @@ use embedder_traits::{
 use net::async_runtime::init_async_runtime;
 use net::embedder::NetToEmbedderMsg;
 use net::filemanager_thread::FileManager;
-use net_traits::blob_url_store::{BlobTokenCommunicator, BlobURLStoreError};
+use net_traits::blob_url_store::{BlobBuf, BlobTokenCommunicator, BlobURLStoreError};
 use net_traits::filemanager_thread::{
-    FileManagerThreadError, FileManagerThreadMsg, ReadFileProgress,
+    FileManagerThreadError, FileManagerThreadMsg, ReadFileProgress, RelativePos,
 };
 use profile_traits::generic_callback::GenericCallback;
 use servo_base::id::{TEST_PIPELINE_ID, TEST_WEBVIEW_ID};
 use servo_base::{Epoch, generic_channel};
 use servo_config::prefs::Preferences;
 use servo_url::ServoUrl;
+use uuid::Uuid;
 
 use crate::create_generic_embedder_proxy_and_receiver;
 
@@ -174,5 +175,77 @@ fn test_filemanager() {
                 },
             }
         }
+    }
+}
+
+#[test]
+fn test_filemanager_sliced_url_type_string() {
+    let _runtime = init_async_runtime();
+    let (embedder_proxy, _embedder_receiver) = create_generic_embedder_proxy_and_receiver();
+    let filemanager = FileManager::new(embedder_proxy, BlobTokenCommunicator::stub_for_testing());
+    let origin = ServoUrl::parse("http://test.com").unwrap().origin();
+
+    let parent_id = Uuid::new_v4();
+    let parent_buf = BlobBuf {
+        filename: None,
+        type_string: "text/plain".to_owned(),
+        size: 10,
+        bytes: b"0123456789".to_vec(),
+    };
+    filemanager.handle(FileManagerThreadMsg::PromoteMemory(
+        parent_id,
+        parent_buf,
+        true,
+        origin.clone(),
+    ));
+
+    let (tx_json, rx_json) = generic_channel::channel().unwrap();
+    filemanager.handle(FileManagerThreadMsg::AddSlicedURLEntry(
+        parent_id,
+        RelativePos::from_opts(Some(2), Some(6)),
+        tx_json,
+        origin.clone(),
+        "application/json".to_owned(),
+    ));
+    let sliced_json_id = rx_json
+        .recv()
+        .expect("sliced json channel")
+        .expect("sliced json entry");
+
+    let (tx_empty, rx_empty) = generic_channel::channel().unwrap();
+    filemanager.handle(FileManagerThreadMsg::AddSlicedURLEntry(
+        sliced_json_id,
+        RelativePos::from_opts(Some(1), Some(3)),
+        tx_empty,
+        origin.clone(),
+        String::new(),
+    ));
+    let sliced_empty_id = rx_empty
+        .recv()
+        .expect("sliced empty channel")
+        .expect("sliced empty entry");
+
+    for (id, expected_type, expected_bytes) in [
+        (sliced_json_id, "application/json", b"2345".as_slice()),
+        (sliced_empty_id, "", b"34".as_slice()),
+    ] {
+        let (tx, rx) =
+            GenericCallback::new_blocking(profile_traits::time::ProfilerChan(None)).unwrap();
+        filemanager.handle(FileManagerThreadMsg::ReadFile(tx, id, origin.clone()));
+        match rx
+            .recv()
+            .expect("read channel")
+            .expect("read sliced blob")
+        {
+            ReadFileProgress::Meta(blob_buf) => {
+                assert_eq!(blob_buf.type_string, expected_type);
+                assert_eq!(blob_buf.bytes.as_slice(), expected_bytes);
+            },
+            other => panic!("unexpected ReadFileProgress: {other:?}"),
+        }
+        assert!(matches!(
+            rx.recv().expect("eof channel").expect("eof"),
+            ReadFileProgress::EOF
+        ));
     }
 }

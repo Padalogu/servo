@@ -8,14 +8,14 @@ use std::cell::Cell;
 use dom_struct::dom_struct;
 use encoding_rs::Encoding;
 use js::context::JSContext;
-use js::rust::HandleObject;
+use js::rust::{HandleObject, HandleValue};
 use script_bindings::reflector::{Reflector, reflect_dom_object_with_proto};
 
+use crate::dom::bindings::buffer_source::read_allow_shared_buffer_source;
 use crate::dom::bindings::codegen::Bindings::TextDecoderBinding;
 use crate::dom::bindings::codegen::Bindings::TextDecoderBinding::{
     TextDecodeOptions, TextDecoderMethods,
 };
-use crate::dom::bindings::codegen::UnionTypes::ArrayBufferViewOrArrayBuffer;
 use crate::dom::bindings::error::{Error, Fallible};
 use crate::dom::bindings::root::DomRoot;
 use crate::dom::bindings::str::{DOMString, USVString};
@@ -109,9 +109,15 @@ impl TextDecoderMethods<crate::DomTypeHolder> for TextDecoder {
     fn Decode(
         &self,
         cx: &mut JSContext,
-        input: Option<ArrayBufferViewOrArrayBuffer>,
+        input: HandleValue,
         options: &TextDecodeOptions,
     ) -> Fallible<USVString> {
+        let bytes = if input.is_undefined() {
+            None
+        } else {
+            Some(read_allow_shared_buffer_source(input, cx.no_gc())?)
+        };
+
         // Step 1. If this’s do not flush is false, then set this’s decoder to a new
         // instance of this’s encoding’s decoder, this’s I/O queue to the I/O queue
         // of bytes « end-of-queue », and this’s BOM seen to false.
@@ -143,7 +149,7 @@ impl TextDecoderMethods<crate::DomTypeHolder> for TextDecoder {
         // Step 5.3.2 If result is finished, then return the result of running serialize I/O
         //      queue with this and output.
         self.decoder
-            .decode(cx.no_gc(), input.as_ref(), !options.stream)
+            .decode(bytes.as_deref(), !options.stream)
             .map(USVString)
     }
 }

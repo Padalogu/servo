@@ -14,7 +14,8 @@ use embedder_traits::{
     EmbedderControlId, EmbedderControlResponse, FilePickerRequest, GenericEmbedderProxy,
     SelectedFile,
 };
-use headers::{ContentLength, ContentRange, ContentType, HeaderMap, HeaderMapExt, Range};
+use headers::{ContentLength, ContentRange, ContentType, HeaderMap, HeaderMapExt};
+use http::header::{CONTENT_TYPE, HeaderValue};
 use log::warn;
 use mime::Mime;
 use net_traits::blob_url_store::{BlobBuf, BlobTokenCommunicator, BlobURLStoreError};
@@ -37,7 +38,6 @@ use uuid::Uuid;
 use crate::async_runtime::spawn_task;
 use crate::embedder::NetToEmbedderMsg;
 use crate::fetch::methods::{CancellationListener, Data, RangeRequestBounds};
-use crate::protocols::get_range_request_bounds;
 
 pub const FILE_CHUNK_SIZE: usize = 32768; // 32 KB
 
@@ -75,8 +75,8 @@ enum FileImpl {
     /// In-memory Blob buffer object
     Memory(BlobBuf),
     /// A reference to parent entry in `FileManagerStore`,
-    /// representing a sliced version of the parent entry data
-    Sliced(Uuid, RelativePos),
+    /// representing a sliced version of the parent entry data and its slice MIME type
+    Sliced(Uuid, RelativePos, String),
 }
 
 #[derive(Clone)]
@@ -132,7 +132,7 @@ impl FileManager {
         file_token: &FileTokenCheck,
         origin: ImmutableOrigin,
         response: &mut Response,
-        range: Option<Range>,
+        range_bounds: Option<RangeRequestBounds>,
     ) -> Result<(), BlobURLStoreError> {
         self.fetch_blob_buf(
             done_sender,
@@ -140,7 +140,7 @@ impl FileManager {
             &id,
             file_token,
             &origin,
-            BlobBounds::Unresolved(range),
+            BlobBounds::Unresolved(range_bounds),
             response,
         )
     }
@@ -174,8 +174,9 @@ impl FileManager {
             FileManagerThreadMsg::PromoteMemory(id, blob_buf, set_valid, origin) => {
                 self.promote_memory(id, blob_buf, set_valid, origin);
             },
-            FileManagerThreadMsg::AddSlicedURLEntry(id, rel_pos, sender, origin) => {
-                self.store.add_sliced_url_entry(id, rel_pos, sender, origin);
+            FileManagerThreadMsg::AddSlicedURLEntry(id, rel_pos, sender, origin, type_string) => {
+                self.store
+                    .add_sliced_url_entry(id, rel_pos, sender, origin, type_string);
             },
             FileManagerThreadMsg::DecRef(id, origin, sender) => {
                 let _ = sender.send(self.store.dec_ref(&id, &origin));
@@ -281,24 +282,18 @@ impl FileManager {
         response: &mut Response,
     ) -> Result<(), BlobURLStoreError> {
         let file_impl = self.store.get_impl(id, file_token, origin_in)?;
-        /*
-           Only Fetch Blob Range Request would have unresolved range, and only in that case we care about range header.
-        */
-        let mut is_range_requested = false;
         match file_impl {
             FileImpl::Memory(buf) => {
-                let bounds = match bounds {
-                    BlobBounds::Unresolved(range) => {
-                        if range.is_some() {
-                            is_range_requested = true;
-                        }
-                        get_range_request_bounds(range, buf.size)
-                    },
-                    BlobBounds::Resolved(bounds) => bounds,
+                let (is_range_requested, range) = match bounds {
+                    BlobBounds::Unresolved(Some(range_bounds)) => (
+                        true,
+                        range_bounds
+                            .get_final(Some(buf.size))
+                            .map_err(|_| BlobURLStoreError::InvalidRange)?,
+                    ),
+                    BlobBounds::Unresolved(None) => (false, RelativePos::full_range()),
+                    BlobBounds::Resolved(pos) => (false, pos),
                 };
-                let range = bounds
-                    .get_final(Some(buf.size))
-                    .map_err(|_| BlobURLStoreError::InvalidRange)?;
 
                 let range = range.to_abs_blob_range(buf.size as usize);
                 let len = range.len() as u64;
@@ -311,7 +306,7 @@ impl FileManager {
                 set_blob_response_headers(
                     &mut response.headers,
                     len,
-                    buf.type_string.parse().unwrap_or(mime::TEXT_PLAIN),
+                    buf.type_string.parse().ok(),
                     content_range,
                 );
 
@@ -332,19 +327,16 @@ impl FileManager {
 
                 let file = File::open(&metadata.path)
                     .map_err(|e| BlobURLStoreError::External(e.to_string()))?;
-                let mut is_range_requested = false;
-                let bounds = match bounds {
-                    BlobBounds::Unresolved(range) => {
-                        if range.is_some() {
-                            is_range_requested = true;
-                        }
-                        get_range_request_bounds(range, metadata.size)
-                    },
-                    BlobBounds::Resolved(bounds) => bounds,
+                let (is_range_requested, range) = match bounds {
+                    BlobBounds::Unresolved(Some(range_bounds)) => (
+                        true,
+                        range_bounds
+                            .get_final(Some(metadata.size))
+                            .map_err(|_| BlobURLStoreError::InvalidRange)?,
+                    ),
+                    BlobBounds::Unresolved(None) => (false, RelativePos::full_range()),
+                    BlobBounds::Resolved(pos) => (false, pos),
                 };
-                let range = bounds
-                    .get_final(Some(metadata.size))
-                    .map_err(|_| BlobURLStoreError::InvalidRange)?;
 
                 let mut reader = BufReader::with_capacity(FILE_CHUNK_SIZE, file);
                 if reader.seek(SeekFrom::Start(range.start as u64)).is_err() {
@@ -363,9 +355,11 @@ impl FileManager {
                 set_blob_response_headers(
                     &mut response.headers,
                     metadata.size,
-                    mime_guess::from_path(metadata.path)
-                        .first()
-                        .unwrap_or(mime::TEXT_PLAIN),
+                    Some(
+                        mime_guess::from_path(metadata.path)
+                            .first()
+                            .unwrap_or(mime::TEXT_PLAIN),
+                    ),
                     content_range,
                 );
 
@@ -379,29 +373,29 @@ impl FileManager {
 
                 Ok(())
             },
-            FileImpl::Sliced(parent_id, inner_rel_pos) => {
+            FileImpl::Sliced(parent_id, inner_rel_pos, type_string) => {
                 // Next time we don't need to check validity since
                 // we have already done that for requesting URL if necessary.
-                let bounds = RangeRequestBounds::Final(
-                    RelativePos::full_range().slice_inner(&inner_rel_pos),
-                );
+                let pos = RelativePos::full_range().slice_inner(&inner_rel_pos);
                 self.fetch_blob_buf(
                     done_sender,
                     cancellation_listener,
                     &parent_id,
                     file_token,
                     origin_in,
-                    BlobBounds::Resolved(bounds),
+                    BlobBounds::Resolved(pos),
                     response,
-                )
+                )?;
+                set_blob_content_type_header(&mut response.headers, type_string.parse().ok());
+                Ok(())
             },
         }
     }
 }
 
 enum BlobBounds {
-    Unresolved(Option<Range>),
-    Resolved(RangeRequestBounds),
+    Unresolved(Option<RangeRequestBounds>),
+    Resolved(RelativePos),
 }
 
 /// File manager's data store. It maintains a thread-safe mapping
@@ -475,7 +469,7 @@ impl FileManagerStore {
         let mut entries = self.entries.write();
         let parent_id = match entries.get(file_id) {
             Some(entry) => {
-                if let FileImpl::Sliced(ref parent_id, _) = entry.file_impl {
+                if let FileImpl::Sliced(ref parent_id, _, _) = entry.file_impl {
                     Some(*parent_id)
                 } else {
                     None
@@ -525,6 +519,7 @@ impl FileManagerStore {
         rel_pos: RelativePos,
         sender: GenericSender<Result<Uuid, BlobURLStoreError>>,
         origin_in: ImmutableOrigin,
+        type_string: String,
     ) {
         match self.inc_ref(&parent_id, &origin_in) {
             Ok(_) => {
@@ -533,7 +528,7 @@ impl FileManagerStore {
                     new_id,
                     FileStoreEntry {
                         origin: origin_in,
-                        file_impl: FileImpl::Sliced(parent_id, rel_pos),
+                        file_impl: FileImpl::Sliced(parent_id, rel_pos, type_string),
                         refs: AtomicUsize::new(1),
                         // Valid here since AddSlicedURLEntry implies URL creation
                         // from a BlobImpl::Sliced
@@ -666,6 +661,7 @@ impl FileManagerStore {
         file_token: &FileTokenCheck,
         origin_in: &ImmutableOrigin,
         rel_pos: RelativePos,
+        type_string_override: Option<String>,
     ) -> Result<(), BlobURLStoreError> {
         let file_impl = self.get_impl(id, file_token, origin_in)?;
         match file_impl {
@@ -673,7 +669,7 @@ impl FileManagerStore {
                 let range = rel_pos.to_abs_range(buf.size as usize);
                 let buf = BlobBuf {
                     filename: None,
-                    type_string: buf.type_string,
+                    type_string: type_string_override.unwrap_or(buf.type_string),
                     size: range.len() as u64,
                     bytes: buf.bytes.index(range).to_vec(),
                 };
@@ -708,10 +704,10 @@ impl FileManagerStore {
                     .map_err(|e| BlobURLStoreError::External(e.to_string()))?;
 
                 if seeked_start == (range.start as u64) {
-                    let type_string = match mime {
+                    let type_string = type_string_override.unwrap_or_else(|| match mime {
                         Some(x) => format!("{}", x),
                         None => String::new(),
-                    };
+                    });
 
                     read_file_in_chunks(sender, file, range.len(), opt_filename, type_string).await;
                     Ok(())
@@ -719,15 +715,17 @@ impl FileManagerStore {
                     Err(BlobURLStoreError::InvalidEntry)
                 }
             },
-            FileImpl::Sliced(parent_id, inner_rel_pos) => {
+            FileImpl::Sliced(parent_id, inner_rel_pos, type_string) => {
                 // Next time we don't need to check validity since
                 // we have already done that for requesting URL if necessary
+                let resolved_type = type_string_override.unwrap_or(type_string);
                 Box::pin(self.get_blob_buf(
                     sender,
                     &parent_id,
                     file_token,
                     origin_in,
                     rel_pos.slice_inner(&inner_rel_pos),
+                    Some(resolved_type),
                 ))
                 .await
             },
@@ -747,6 +745,7 @@ impl FileManagerStore {
             &FileTokenCheck::NotRequired,
             &origin_in,
             RelativePos::full_range(),
+            None,
         )
         .await
     }
@@ -771,7 +770,7 @@ impl FileManagerStore {
                         // Can we remove this file?
                         let do_remove = !is_valid && no_outstanding_tokens;
 
-                        if let FileImpl::Sliced(ref parent_id, _) = entry.file_impl {
+                        if let FileImpl::Sliced(ref parent_id, _, _) = entry.file_impl {
                             (do_remove, Some(*parent_id))
                         } else {
                             (do_remove, None)
@@ -840,7 +839,7 @@ impl FileManagerStore {
                         // Can we remove this file?
                         let do_remove = zero_refs && no_outstanding_tokens;
 
-                        if let FileImpl::Sliced(ref parent_id, _) = entry.file_impl {
+                        if let FileImpl::Sliced(ref parent_id, _, _) = entry.file_impl {
                             (do_remove, Some(*parent_id), Ok(()))
                         } else {
                             (do_remove, None, Ok(()))
@@ -913,15 +912,24 @@ async fn read_file_in_chunks(
     }
 }
 
+fn set_blob_content_type_header(headers: &mut HeaderMap, mime: Option<Mime>) {
+    match mime {
+        Some(mime) => headers.typed_insert(ContentType::from(mime)),
+        None => {
+            headers.insert(CONTENT_TYPE, HeaderValue::from_static(""));
+        },
+    }
+}
+
 fn set_blob_response_headers(
     headers: &mut HeaderMap,
     content_length: u64,
-    mime: Mime,
+    mime: Option<Mime>,
     content_range: Option<ContentRange>,
 ) {
     headers.typed_insert(ContentLength(content_length));
     if let Some(content_range) = content_range {
         headers.typed_insert(content_range);
     }
-    headers.typed_insert(ContentType::from(mime));
+    set_blob_content_type_header(headers, mime);
 }

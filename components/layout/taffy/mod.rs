@@ -11,6 +11,7 @@ use script::layout_dom::ServoLayoutNode;
 use servo_arc::Arc;
 use style::Atom;
 use style::context::SharedStyleContext;
+use style::logical_geometry::{PhysicalSide, WritingMode};
 use style::properties::ComputedValues;
 pub(crate) use stylo_taffy::TaffyStyloStyle;
 use taffy::GridItemStyle;
@@ -23,7 +24,7 @@ use crate::dom::{LayoutBox, WeakLayoutBox};
 use crate::dom_traversal::{NodeAndStyleInfo, NonReplacedContents};
 use crate::formatting_contexts::IndependentFormattingContext;
 use crate::fragment_tree::{BoxFragment, Fragment, FragmentFlags};
-use crate::geom::{PhysicalPoint, PhysicalRect, PhysicalSize};
+use crate::geom::{PhysicalPoint, PhysicalRect, PhysicalSides, PhysicalSize, PhysicalVec};
 use crate::layout_box_base::LayoutBoxBase;
 use crate::positioned::{AbsolutelyPositionedBox, PositioningContext};
 
@@ -187,6 +188,62 @@ impl TaffyItemBox {
     }
 }
 
+#[inline]
+pub(super) fn top_is_taffy_left(writing_mode: WritingMode) -> bool {
+    (writing_mode.inline_start_physical_side() == PhysicalSide::Top) == writing_mode.is_bidi_ltr()
+}
+
+#[inline]
+pub(super) fn taffy_sides_to_physical<T>(
+    rect: taffy::Rect<T>,
+    writing_mode: WritingMode,
+) -> PhysicalSides<T> {
+    if !writing_mode.is_vertical() {
+        return PhysicalSides::new(rect.top, rect.right, rect.bottom, rect.left);
+    }
+
+    let (top, bottom) = if top_is_taffy_left(writing_mode) {
+        (rect.left, rect.right)
+    } else {
+        (rect.right, rect.left)
+    };
+    let (left, right) = if writing_mode.block_start_physical_side() == PhysicalSide::Left {
+        (rect.top, rect.bottom)
+    } else {
+        (rect.bottom, rect.top)
+    };
+    PhysicalSides::new(top, right, bottom, left)
+}
+
+#[inline]
+pub(super) fn taffy_rect_to_physical(
+    x: Au,
+    y: Au,
+    width: Au,
+    height: Au,
+    container_border_box_in_taffy: taffy::Size<Au>,
+    writing_mode: WritingMode,
+) -> PhysicalRect<Au> {
+    if !writing_mode.is_vertical() {
+        return PhysicalRect::new(PhysicalPoint::new(x, y), PhysicalSize::new(width, height));
+    }
+
+    let phys_x = if writing_mode.block_start_physical_side() == PhysicalSide::Left {
+        y
+    } else {
+        container_border_box_in_taffy.height - y - height
+    };
+    let phys_y = if top_is_taffy_left(writing_mode) {
+        x
+    } else {
+        container_border_box_in_taffy.width - x - width
+    };
+    PhysicalRect::new(
+        PhysicalPoint::new(phys_x, phys_y),
+        PhysicalSize::new(height, width),
+    )
+}
+
 /// Details from Taffy grid layout that will be stored
 #[derive(Clone, Debug, MallocSizeOf)]
 pub(crate) struct SpecificTaffyGridInfo {
@@ -205,12 +262,14 @@ impl SpecificTaffyGridInfo {
         containing_block_fragment: &BoxFragment,
         item_style: &ComputedValues,
     ) -> PhysicalRect<Au> {
+        let writing_mode = containing_block_fragment.style().writing_mode;
         // Fragment flags are not used when resolving the grid area, so empty flags are
         // sufficient here.
-        let item_style = TaffyStyloStyle::new(item_style, FragmentFlags::empty());
+        let item_style =
+            TaffyStyloStyle::new(item_style, writing_mode, FragmentFlags::empty(), None);
 
         // Convert direction to Taffy type
-        let direction = if containing_block_fragment.style().writing_mode.is_bidi_ltr() {
+        let direction = if writing_mode.is_bidi_ltr() {
             taffy::Direction::Ltr
         } else {
             taffy::Direction::Rtl
@@ -218,15 +277,48 @@ impl SpecificTaffyGridInfo {
 
         // Convert padding box to Taffy type
         let containing_block_border = containing_block_fragment.border;
-        let border_left = containing_block_border.left.to_f32_px();
-        let border_top = containing_block_border.top.to_f32_px();
-
-        let containing_block_padding_rect = containing_block_fragment.padding_rect();
+        let border_rect = containing_block_fragment.border_rect();
+        let container_border_box_in_taffy = if writing_mode.is_vertical() {
+            taffy::Size {
+                width: border_rect.height(),
+                height: border_rect.width(),
+            }
+        } else {
+            taffy::Size {
+                width: border_rect.width(),
+                height: border_rect.height(),
+            }
+        };
+        let taffy_border = if !writing_mode.is_vertical() {
+            taffy::Rect {
+                left: containing_block_border.left,
+                right: containing_block_border.right,
+                top: containing_block_border.top,
+                bottom: containing_block_border.bottom,
+            }
+        } else {
+            let (left, right) = if top_is_taffy_left(writing_mode) {
+                (containing_block_border.top, containing_block_border.bottom)
+            } else {
+                (containing_block_border.bottom, containing_block_border.top)
+            };
+            let (top, bottom) = if writing_mode.block_start_physical_side() == PhysicalSide::Left {
+                (containing_block_border.left, containing_block_border.right)
+            } else {
+                (containing_block_border.right, containing_block_border.left)
+            };
+            taffy::Rect {
+                left,
+                right,
+                top,
+                bottom,
+            }
+        };
         let padding_box = taffy::Rect {
-            left: border_left,
-            right: border_left + containing_block_padding_rect.width().to_f32_px(),
-            top: border_top,
-            bottom: border_top + containing_block_padding_rect.height().to_f32_px(),
+            left: taffy_border.left.to_f32_px(),
+            right: (container_border_box_in_taffy.width - taffy_border.right).to_f32_px(),
+            top: taffy_border.top.to_f32_px(),
+            bottom: (container_border_box_in_taffy.height - taffy_border.bottom).to_f32_px(),
         };
 
         // Call into Taffy to resolve grid area
@@ -239,17 +331,17 @@ impl SpecificTaffyGridInfo {
 
         // Convert grid area into a PhysicalRect, and adjust it to be relative to the content box.
         let containing_block_padding = containing_block_fragment.padding;
-        PhysicalRect::new(
-            PhysicalPoint::new(
-                Au::from_f32_px(area.left) -
-                    (containing_block_border.left + containing_block_padding.left),
-                Au::from_f32_px(area.top) -
-                    (containing_block_border.top + containing_block_padding.top),
-            ),
-            PhysicalSize::new(
-                Au::from_f32_px(area.right - area.left),
-                Au::from_f32_px(area.bottom - area.top),
-            ),
+        taffy_rect_to_physical(
+            Au::from_f32_px(area.left),
+            Au::from_f32_px(area.top),
+            Au::from_f32_px(area.right - area.left),
+            Au::from_f32_px(area.bottom - area.top),
+            container_border_box_in_taffy,
+            writing_mode,
         )
+        .translate(-PhysicalVec::new(
+            containing_block_border.left + containing_block_padding.left,
+            containing_block_border.top + containing_block_padding.top,
+        ))
     }
 }

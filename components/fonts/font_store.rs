@@ -176,7 +176,8 @@ impl FontTemplates {
         for existing_template in &self.templates {
             let existing_template = existing_template.borrow();
             if *existing_template.identifier() == new_template.identifier &&
-                existing_template.descriptor == new_template.descriptor
+                existing_template.descriptor == new_template.descriptor &&
+                existing_template.script_font_face_id == new_template.script_font_face_id
             {
                 return;
             }
@@ -253,6 +254,22 @@ impl FontTemplates {
         }
 
         self.templates.len() != old_length
+    }
+
+    /// Returns true if any templates were removed.
+    pub(crate) fn remove_template_for_script_font_face(&mut self, id: u64) -> bool {
+        let old_length = self.templates.len();
+        self.templates
+            .retain(|template| !template.borrow().is_defined_by_script_font_face(id));
+        if self.templates.len() == old_length {
+            return false;
+        }
+
+        self.simple_family = Some(SimpleFamily::default());
+        for template in self.templates.clone() {
+            self.update_simple_family(template);
+        }
+        true
     }
 
     pub(crate) fn for_all_identifiers(&self, mut callback: impl FnMut(&FontIdentifier)) {

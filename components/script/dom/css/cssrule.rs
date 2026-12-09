@@ -10,6 +10,7 @@ use script_bindings::reflector::Reflector;
 use style::shared_lock::{SharedRwLock, SharedRwLockReadGuard};
 use style::stylesheets::{CssRule as StyleCssRule, CssRuleType};
 
+use super::csscontainerrule::CSSContainerRule;
 use super::cssfontfacerule::CSSFontFaceRule;
 use super::cssfontfeaturevaluesrule::CSSFontFeatureValuesRule;
 use super::cssimportrule::CSSImportRule;
@@ -21,6 +22,7 @@ use super::cssmediarule::CSSMediaRule;
 use super::cssnamespacerule::CSSNamespaceRule;
 use super::cssnesteddeclarations::CSSNestedDeclarations;
 use super::csspropertyrule::CSSPropertyRule;
+use super::cssstartingstylerule::CSSStartingStyleRule;
 use super::cssstylerule::CSSStyleRule;
 use super::cssstylesheet::CSSStyleSheet;
 use super::csssupportsrule::CSSSupportsRule;
@@ -34,8 +36,11 @@ use crate::dom::window::Window;
 #[dom_struct]
 pub(crate) struct CSSRule {
     reflector_: Reflector,
-    parent_rule: Option<Dom<CSSGroupingRule>>,
+    parent_rule: Option<Dom<CSSRule>>,
     parent_stylesheet: Dom<CSSStyleSheet>,
+
+    /// Whether the parentRule attribute should return null after detachment.
+    parent_rule_removed: Cell<bool>,
 
     /// Whether the parentStyleSheet attribute should return null.
     /// We keep parent_stylesheet in that case because insertRule needs it
@@ -48,10 +53,18 @@ impl CSSRule {
         parent_rule: Option<&CSSGroupingRule>,
         parent_stylesheet: &CSSStyleSheet,
     ) -> CSSRule {
+        Self::new_inherited_with_parent_rule(parent_rule.map(Castable::upcast), parent_stylesheet)
+    }
+
+    pub(crate) fn new_inherited_with_parent_rule(
+        parent_rule: Option<&CSSRule>,
+        parent_stylesheet: &CSSStyleSheet,
+    ) -> CSSRule {
         CSSRule {
             reflector_: Reflector::new(),
             parent_rule: parent_rule.map(Dom::from_ref),
             parent_stylesheet: Dom::from_ref(parent_stylesheet),
+            parent_rule_removed: Cell::new(false),
             parent_stylesheet_removed: Cell::new(false),
         }
     }
@@ -82,6 +95,10 @@ impl CSSRule {
         } else if let Some(rule) = self.downcast::<CSSPropertyRule>() {
             rule as &dyn SpecificCSSRule
         } else if let Some(rule) = self.downcast::<CSSFontFeatureValuesRule>() {
+            rule as &dyn SpecificCSSRule
+        } else if let Some(rule) = self.downcast::<CSSStartingStyleRule>() {
+            rule as &dyn SpecificCSSRule
+        } else if let Some(rule) = self.downcast::<CSSContainerRule>() {
             rule as &dyn SpecificCSSRule
         } else {
             unreachable!()
@@ -153,7 +170,13 @@ impl CSSRule {
                 s,
             )),
             StyleCssRule::Page(_) => unreachable!(),
-            StyleCssRule::Container(_) => unimplemented!(), // TODO
+            StyleCssRule::Container(s) => DomRoot::upcast(CSSContainerRule::new(
+                cx,
+                window,
+                parent_rule,
+                parent_stylesheet,
+                s,
+            )),
             StyleCssRule::Document(_) => unimplemented!(),  // TODO
             StyleCssRule::LayerBlock(s) => DomRoot::upcast(CSSLayerBlockRule::new(
                 cx,
@@ -179,7 +202,13 @@ impl CSSRule {
             )),
             StyleCssRule::Margin(_) => unimplemented!(), // TODO
             StyleCssRule::Scope(_) => unimplemented!(),  // TODO
-            StyleCssRule::StartingStyle(_) => unimplemented!(), // TODO
+            StyleCssRule::StartingStyle(s) => DomRoot::upcast(CSSStartingStyleRule::new(
+                cx,
+                window,
+                parent_rule,
+                parent_stylesheet,
+                s,
+            )),
             StyleCssRule::PositionTry(_) => unimplemented!(), // TODO
             StyleCssRule::CustomMedia(_) => unimplemented!(), // TODO
             StyleCssRule::NestedDeclarations(s) => DomRoot::upcast(CSSNestedDeclarations::new(
@@ -196,8 +225,8 @@ impl CSSRule {
 
     /// Sets owner sheet/rule to null
     pub(crate) fn detach(&self) {
+        self.parent_rule_removed.set(true);
         self.deparent();
-        // should set parent rule to None when we add parent rule support
     }
 
     /// Sets owner sheet to null (and does the same for all children)
@@ -209,7 +238,7 @@ impl CSSRule {
         self.as_specific().deparent_children();
     }
 
-    pub(crate) fn parent_rule(&self) -> Option<&CSSGroupingRule> {
+    pub(crate) fn parent_rule(&self) -> Option<&CSSRule> {
         self.parent_rule.as_deref()
     }
 
@@ -265,7 +294,11 @@ impl CSSRule {
                 }
             },
             StyleCssRule::Page(_) => unreachable!(),
-            StyleCssRule::Container(_) => unimplemented!(), // TODO
+            StyleCssRule::Container(s) => {
+                if let Some(rule) = self.downcast::<CSSContainerRule>() {
+                    rule.update_rule(s.clone(), guard);
+                }
+            },
             StyleCssRule::Document(_) => unimplemented!(),  // TODO
             StyleCssRule::LayerBlock(s) => {
                 if let Some(rule) = self.downcast::<CSSLayerBlockRule>() {
@@ -285,7 +318,11 @@ impl CSSRule {
             },
             StyleCssRule::Margin(_) => unimplemented!(), // TODO
             StyleCssRule::Scope(_) => unimplemented!(),  // TODO
-            StyleCssRule::StartingStyle(_) => unimplemented!(), // TODO
+            StyleCssRule::StartingStyle(s) => {
+                if let Some(rule) = self.downcast::<CSSStartingStyleRule>() {
+                    rule.update_rule(s.clone(), guard);
+                }
+            },
             StyleCssRule::PositionTry(_) => unimplemented!(), // TODO
             StyleCssRule::CustomMedia(_) => unimplemented!(), // TODO
             StyleCssRule::NestedDeclarations(s) => {
@@ -310,9 +347,11 @@ impl CSSRuleMethods<crate::DomTypeHolder> for CSSRule {
 
     /// <https://drafts.csswg.org/cssom/#dom-cssrule-parentrule>
     fn GetParentRule(&self) -> Option<DomRoot<CSSRule>> {
-        self.parent_rule
-            .as_ref()
-            .map(|rule| DomRoot::from_ref(rule.upcast::<CSSRule>()))
+        if self.parent_rule_removed.get() {
+            None
+        } else {
+            self.parent_rule.as_deref().map(DomRoot::from_ref)
+        }
     }
 
     /// <https://drafts.csswg.org/cssom/#dom-cssrule-parentstylesheet>

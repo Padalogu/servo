@@ -615,6 +615,12 @@ impl HTMLIFrameElement {
         self.about_blank_pipeline_id.set(None);
         self.webview_id.set(None);
         if let Some(browsing_context_id) = self.browsing_context_id.take() {
+            if let Some(proxy) = self
+                .script_window_proxies
+                .find_window_proxy(browsing_context_id)
+            {
+                proxy.discard_browsing_context();
+            }
             self.script_window_proxies.remove(browsing_context_id)
         }
     }

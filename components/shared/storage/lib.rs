@@ -8,7 +8,9 @@ use servo_base::generic_channel::{self, GenericCallback, GenericSend, GenericSen
 use servo_url::ImmutableOrigin;
 
 use crate::cache_storage::CacheStorageThreadMessage;
-use crate::client_storage::{ClientStorageThreadHandle, ClientStorageThreadMessage};
+use crate::client_storage::{
+    ClientStorageEstimate, ClientStorageThreadHandle, ClientStorageThreadMessage,
+};
 use crate::indexeddb::IndexedDBThreadMsg;
 use crate::webstorage_thread::{OriginDescriptor, WebStorageThreadMsg, WebStorageType};
 
@@ -72,6 +74,29 @@ impl StorageThreads {
             .send(ClientStorageThreadMessage::Estimate { origin, sender })
     }
 
+    pub fn estimate_details(
+        &self,
+        origin: ImmutableOrigin,
+        sender: GenericCallback<Result<ClientStorageEstimate, String>>,
+    ) -> SendResult {
+        self.client_storage_thread
+            .send(ClientStorageThreadMessage::EstimateDetails { origin, sender })
+    }
+
+    pub fn cache_storage_usage(&self, origin: ImmutableOrigin) -> u64 {
+        let Some((sender, receiver)) = generic_channel::channel() else {
+            return 0;
+        };
+        if self
+            .cache_storage_thread
+            .send(CacheStorageThreadMessage::OriginUsage { origin, sender })
+            .is_err()
+        {
+            return 0;
+        }
+        receiver.recv().unwrap_or(0)
+    }
+
     pub fn client_storage_handle(&self) -> ClientStorageThreadHandle {
         self.client_storage_thread.clone().into()
     }
@@ -95,6 +120,15 @@ impl StorageThreads {
                 storage_type,
                 sites,
             ));
+        let _ = receiver.recv();
+    }
+
+    pub fn clear_cache_storage_for_sites(&self, sites: &[&str]) {
+        let sites = sites.iter().map(|site| site.to_string()).collect();
+        let (sender, receiver) = generic_channel::channel().unwrap();
+        let _ = self
+            .cache_storage_thread
+            .send(CacheStorageThreadMessage::ClearDataForSites { sites, sender });
         let _ = receiver.recv();
     }
 }

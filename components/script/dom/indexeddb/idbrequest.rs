@@ -18,7 +18,8 @@ use serde::{Deserialize, Serialize};
 use servo_base::generic_channel::{GenericSend, SendError};
 use storage_traits::indexeddb::{
     AsyncOperation, AsyncReadOnlyOperation, BackendError, BackendResult, IndexedDBKeyType,
-    IndexedDBRecord, IndexedDBThreadMsg, IndexedDBTxnMode, PutItemResult, SyncOperation,
+    IndexedDBRecord, IndexedDBRecords, IndexedDBThreadMsg, IndexedDBTxnMode, PutItemResult,
+    SyncOperation,
 };
 use stylo_atoms::Atom;
 
@@ -39,6 +40,7 @@ use crate::dom::globalscope::GlobalScope;
 use crate::dom::indexeddb::idbcursor::{IterationParam, iterate_cursor};
 use crate::dom::indexeddb::idbcursorwithvalue::IDBCursorWithValue;
 use crate::dom::indexeddb::idbobjectstore::IDBObjectStore;
+use crate::dom::indexeddb::idbrecord::IDBRecord;
 use crate::dom::indexeddb::idbtransaction::IDBTransaction;
 use crate::dom::indexeddb::key::key_type_to_jsval;
 use crate::realms::enter_auto_realm;
@@ -55,6 +57,7 @@ pub enum IdbResult {
     Keys(Vec<IndexedDBKeyType>),
     Value(Vec<u8>),
     Values(Vec<Vec<u8>>),
+    Records(Vec<IndexedDBRecord>),
     Count(u64),
     Iterate(Vec<IndexedDBRecord>),
     Error(Error),
@@ -97,6 +100,12 @@ impl From<PutItemResult> for IdbResult {
 impl From<Vec<IndexedDBRecord>> for IdbResult {
     fn from(value: Vec<IndexedDBRecord>) -> Self {
         Self::Iterate(value)
+    }
+}
+
+impl From<IndexedDBRecords> for IdbResult {
+    fn from(value: IndexedDBRecords) -> Self {
+        Self::Records(value.0)
     }
 }
 
@@ -213,6 +222,41 @@ impl RequestListener {
                 IdbResult::Count(count) => {
                     answer.handle_mut().set(DoubleValue(count as f64));
                 },
+                IdbResult::Records(records) => {
+                    rooted!(&in(cx) let mut js_records = vec![JSVal::default(); records.len()]);
+                    for (i, record) in records.into_iter().enumerate() {
+                        rooted!(&in(cx) let mut key = UndefinedValue());
+                        rooted!(&in(cx) let mut primary_key = UndefinedValue());
+                        rooted!(&in(cx) let mut value = UndefinedValue());
+                        key_type_to_jsval(cx, &record.key, key.handle_mut());
+                        key_type_to_jsval(cx, &record.primary_key, primary_key.handle_mut());
+                        let result = postcard::from_bytes(&record.value)
+                            .map_err(|_| Error::Data(None))
+                            .and_then(|data| {
+                                structuredclone::read(cx, &global, data, value.handle_mut())
+                            });
+                        if let Err(e) = result {
+                            warn!("Error reading structuredclone data");
+                            Self::handle_async_request_error(
+                                &global,
+                                cx,
+                                request,
+                                e,
+                                self.request_id,
+                            );
+                            return;
+                        }
+                        let dom_record = IDBRecord::new(
+                            cx,
+                            &global,
+                            key.handle(),
+                            primary_key.handle(),
+                            value.handle(),
+                        );
+                        dom_record.to_jsval(cx, js_records.handle_mut_at(i));
+                    }
+                    js_records.to_jsval(cx, answer.handle_mut());
+                },
                 IdbResult::Iterate(records) => {
                     let param = self.iteration_param.as_ref().expect(
                         "iteration_param must be provided by IDBRequest::execute_async for Iterate",
@@ -304,16 +348,18 @@ impl RequestListener {
             transaction.request_finished();
 
             Self::send_request_handled(cx, &transaction, self.request_id);
-        } else {
-            // FIXME:(arihant2math) dispatch correct error
+        } else if let Err(err) = result {
+            let error = match err {
+                BackendError::Constraint => Error::Constraint(None),
+                BackendError::QuotaExceeded => Error::QuotaExceeded {
+                    quota: None,
+                    requested: None,
+                },
+                BackendError::Abort => Error::Abort(None),
+                _ => Error::Data(None),
+            };
             // Substep 2
-            Self::handle_async_request_error(
-                &global,
-                cx,
-                request,
-                Error::Data(None),
-                self.request_id,
-            );
+            Self::handle_async_request_error(&global, cx, request, error, self.request_id);
         }
     }
 

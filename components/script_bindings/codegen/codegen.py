@@ -1125,16 +1125,21 @@ def getJSToNativeConversionInfo(type: IDLType, descriptorProvider: DescriptorPro
         else:
             map_call = ""
 
+        shared_guard = ""
+        if (type.isArrayBufferView() or type.isTypedArray()) and not type.hasAllowShared():
+            shared_guard = " if !unsafe { IsArrayBufferViewShared(${val}.get().to_object()) }"
+
         templateBody = fill(
             f"""
             match typedarray::${{ty}}::from($${{val}}.get().to_object()){map_call} {{
-                Ok(val) => val,
-                Err(()) => {{
+                Ok(val)${{shared_guard}} => val,
+                _ => {{
                     $*{{failureCode}}
                 }}
             }}
             """,
             ty=typeName,
+            shared_guard=shared_guard,
             failureCode=f"{unwrapFailureCode}\n",
         )
 
@@ -2224,9 +2229,9 @@ class AttrDefiner(PropertyDefiner):
         self.unforgeable = unforgeable
         self.crossorigin = crossorigin
 
-        if not static and not unforgeable and not crossorigin and not (
+        if (not static and not unforgeable and not crossorigin and not (
                 descriptor.interface.isNamespace() or descriptor.interface.isCallback()
-        ):
+        )) or (static and descriptor.interface.isNamespace()):
             self.regular.append({
                 "name": "@@toStringTag",
                 "attr": None,
@@ -4738,6 +4743,9 @@ class CGMethodPromiseWrapper(CGAbstractExternMethod):
         CGAbstractExternMethod.__init__(self, descriptor, name, 'bool', args, templateArgs=["D: DomTypes"])
 
     def definition_body(self) -> CGThing:
+        method_name = self.method.identifier.name
+        if method_name in RUST_KEYWORDS:
+            method_name = f"{method_name}_"
         return CGGeneric(fill(
             """
             let ok = ${methodName}::<D>(${args});
@@ -4749,7 +4757,7 @@ class CGMethodPromiseWrapper(CGAbstractExternMethod):
             let cx = &mut cx;
             return exception_to_promise(cx, (*args).rval());
             """,
-            methodName=self.method.identifier.name,
+            methodName=method_name,
             args=", ".join(arg.name for arg in self.args),
         ))
 

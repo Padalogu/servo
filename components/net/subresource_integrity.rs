@@ -65,29 +65,23 @@ static BASE64_GRAMMAR: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"^[A-Za-z0-9+/_-]+={0,2}$").unwrap());
 
 fn parse_token<'a>(token: &'a str) -> Option<SriEntry<'a>> {
-    // Step 2.1. Let expression-and-options be the result of splitting item on U+003F (?).
-    let mut expression_and_option = token.split('?');
+    // Step 2.1-2.2. Split on first U+003F (?) into algorithm-expression and options.
+    let (algorithm_expression, opt) = match token.split_once('?') {
+        Some((expr, opt)) => (expr, Some(opt)),
+        None => (token, None),
+    };
 
-    // Step 2.2. Let algorithm-expression be expression-and-options[0].
-    let algorithm_expression = expression_and_option.next()?;
-
-    // Step 2.4. Let algorithm-and-value be the result of splitting algorithm-expression on U+002D (-).
-    let mut algorithm_and_value = algorithm_expression.split('-');
-
-    // Step 2.5. Let algorithm be algorithm-and-value[0].
-    let algorithm = algorithm_and_value.next()?;
+    // Step 2.4-2.7. Split on first U+002D (-) so base64url hyphens in the digest stay intact.
+    let (algorithm, digest) = algorithm_expression.split_once('-')?;
 
     // Step 2.6. If algorithm is not a valid SRI hash algorithm token, then continue.
     let algorithm = algorithm.try_into().ok()?;
 
-    // Step 2.3. Let base64-value be the empty string.
-    // Step 2.7. If algorithm-and-value[1] exists, set base64-value to algorithm-and-value[1].
-    let digest = algorithm_and_value
-        .next()
-        // check if digest follows the base64 grammar defined by CSP spec
-        .filter(|value| BASE64_GRAMMAR.is_match(value))?;
+    // Step 2.3. Check if digest follows the base64 grammar defined by CSP spec.
+    if !BASE64_GRAMMAR.is_match(digest) {
+        return None;
+    }
 
-    let opt = expression_and_option.next();
     Some(SriEntry::new(algorithm, digest, opt))
 }
 
@@ -143,12 +137,26 @@ pub fn get_strongest_metadata<'a>(integrity_metadata_list: Vec<SriEntry<'a>>) ->
 fn apply_algorithm_to_response(
     body: MutexGuard<ResponseBody>,
     algorithm: &'static digest::Algorithm,
-) -> String {
-    if let ResponseBody::Done(ref vec) = *body {
-        let response_digest = digest::digest(algorithm, vec);
-        base64::engine::general_purpose::STANDARD.encode(response_digest)
+) -> digest::Digest {
+    let bytes: &[u8] = match *body {
+        ResponseBody::Done(ref vec) => vec.as_slice(),
+        ResponseBody::Empty => &[],
+        ResponseBody::Receiving(_) => {
+            unreachable!("Tried to calculate digest of incomplete response body")
+        },
+    };
+    digest::digest(algorithm, bytes)
+}
+
+fn digest_matches_encoded(digest_bytes: &[u8], expected: &str) -> bool {
+    if expected.contains(['-', '_']) && !expected.contains(['+', '/']) {
+        base64::engine::general_purpose::URL_SAFE.encode(digest_bytes) == expected ||
+            base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(digest_bytes) == expected
+    } else if !expected.contains(['-', '_']) {
+        base64::engine::general_purpose::STANDARD.encode(digest_bytes) == expected ||
+            base64::engine::general_purpose::STANDARD_NO_PAD.encode(digest_bytes) == expected
     } else {
-        unreachable!("Tried to calculate digest of incomplete response body")
+        false
     }
 }
 
@@ -186,7 +194,7 @@ pub fn is_response_integrity_valid(integrity_metadata: &str, response: &Response
             Algorithm::Sha512 => apply_algorithm_to_response(body, &digest::SHA512),
         };
 
-        if hashed == digest {
+        if digest_matches_encoded(hashed.as_ref(), digest) {
             return true;
         }
     }

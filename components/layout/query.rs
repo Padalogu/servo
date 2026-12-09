@@ -46,8 +46,8 @@ use style::values::computed::transform::Matrix3D;
 use style::values::computed::{Float, Size};
 use style::values::generics::font::LineHeight;
 use style::values::generics::position::AspectRatio;
-use style::values::specified::GenericGridTemplateComponent;
 use style::values::specified::box_::DisplayInside;
+use style::values::specified::{GenericGridTemplateComponent, Overflow};
 use style_traits::{CSSPixel, ParsingMode, ToCss};
 use webrender_api::units::LayoutPixel;
 
@@ -73,6 +73,16 @@ fn root_transform_for_fragments(
         .and_then(Fragment::retrieve_box_fragment)?;
     let scroll_tree_node_id = box_fragment.spatial_tree_node()?;
     Some(scroll_tree.cumulative_node_to_root_transform(scroll_tree_node_id))
+}
+
+pub(crate) fn process_node_to_root_transform_query(
+    stacking_context_tree: &StackingContextTree,
+    node: ServoLayoutNode<'_>,
+) -> Option<[f32; 16]> {
+    node.with_fragments(|fragments| {
+        root_transform_for_fragments(&stacking_context_tree.paint_info.scroll_tree, fragments)
+            .map(|t| t.to_transform().to_array())
+    })?
 }
 
 pub(crate) fn process_padding_request(node: ServoLayoutNode<'_>) -> Option<PhysicalSides<Au>> {
@@ -393,7 +403,7 @@ fn serialize_transform_value(
     // > 2. Post-multiply all <transform-function>s in <transform-list> to transform.
     let length_rect =
         box_fragment.map(|bf| au_rect_to_length_rect(&bf.border_rect()).to_untyped());
-    let (transform, is_3d) = transform_list
+    let (transform, _is_3d) = transform_list
         .to_transform_3d_matrix(length_rect.as_ref())
         .or_else(|_| {
             let zero_rect = au_rect_to_length_rect(&Rect::<Au, CSSPixel>::zero()).to_untyped();
@@ -405,8 +415,8 @@ fn serialize_transform_value(
     // >   ↪ Otherwise: Serialize transform to a <matrix3d()> function. Chose between
     // >     <matrix()> or <matrix3d()> serialization:
     let matrix = Matrix3D::from(transform);
-    if !is_3d {
-        Ok(matrix.into_2d()?.to_css_string())
+    if let Ok(matrix_2d) = matrix.into_2d() {
+        Ok(matrix_2d.to_css_string())
     } else {
         Ok(matrix.to_css_string())
     }
@@ -783,19 +793,22 @@ fn offset_parent_fragments(node: ServoLayoutNode<'_>) -> Option<OffsetParentFrag
         return None;
     }
 
-    if fragment
+    let element_position = fragment
         .retrieve_box_fragment()
-        .is_some_and(|fragment| fragment.style().get_box().position == Position::Fixed)
-    {
-        return None;
-    }
+        .map(|fragment| fragment.style().get_box().position)
+        .unwrap_or(Position::Static);
+    let is_fixed = element_position == Position::Fixed;
 
     // 2.  Return the nearest ancestor element of the element for which at least one of
     //     the following is true and terminate this algorithm if such an ancestor is found:
-    //  * The computed value of the position property is not static.
-    //  * It is the HTML body element.
-    //  * The computed value of the position property of the element is static and the
-    //    ancestor is one of the following HTML elements: td, th, or table.
+    //  * The element is fixed-positioned and the ancestor establishes a containing block
+    //    for all descendants.
+    //  * The element is not fixed-positioned and:
+    //    - The ancestor establishes a containing block for absolute descendants (which
+    //      includes non-static position, transform, perspective, preserve-3d, filter, etc.).
+    //    - It is the HTML body element.
+    //    - The computed value of the position property of the element is static and the
+    //      ancestor is one of the following HTML elements: td, th, or table.
     let mut maybe_parent_node = unsafe { node.dangerous_dom_parent() };
     while let Some(parent_node) = maybe_parent_node {
         maybe_parent_node = unsafe { parent_node.dangerous_dom_parent() };
@@ -805,21 +818,32 @@ fn offset_parent_fragments(node: ServoLayoutNode<'_>) -> Option<OffsetParentFrag
                 continue;
             };
 
+            let parent_style = parent_fragment.style();
+            let parent_flags = parent_fragment.base.flags;
             let grandparent_fragment =
                 maybe_parent_node.and_then(|node| node.fragments_for_pseudo(None).first().cloned());
 
-            if parent_fragment.style().get_box().position != Position::Static {
+            if is_fixed {
+                if parent_style.establishes_containing_block_for_all_descendants(parent_flags) {
+                    return Some(OffsetParentFragments {
+                        parent: parent_fragment.clone(),
+                        grandparent: grandparent_fragment,
+                    });
+                }
+                continue;
+            }
+
+            if parent_style.establishes_containing_block_for_absolute_descendants(parent_flags) {
                 return Some(OffsetParentFragments {
                     parent: parent_fragment.clone(),
                     grandparent: grandparent_fragment,
                 });
             }
 
-            let flags = parent_fragment.base.flags;
-            if flags.intersects(
-                FragmentFlags::IS_BODY_ELEMENT_OF_HTML_ELEMENT_ROOT |
-                    FragmentFlags::IS_TABLE_TH_OR_TD_ELEMENT,
-            ) {
+            if parent_flags.contains(FragmentFlags::IS_BODY_ELEMENT_OF_HTML_ELEMENT_ROOT) ||
+                (element_position == Position::Static &&
+                    parent_flags.contains(FragmentFlags::IS_TABLE_TH_OR_TD_ELEMENT))
+            {
                 return Some(OffsetParentFragments {
                     parent: parent_fragment.clone(),
                     grandparent: grandparent_fragment,
@@ -1010,6 +1034,26 @@ fn containing_block_fragment(
     }).flatten()
 }
 
+#[expect(unsafe_code)]
+fn is_potentially_scrollable_body_for_scrolling_element(
+    node: ServoLayoutNode<'_>,
+    body_style: &ComputedValues,
+) -> bool {
+    let Some(parent_style) = (unsafe { node.dangerous_dom_parent() })
+        .and_then(|parent| parent.with_layout_box_base(|base| base.style.clone()))
+    else {
+        return false;
+    };
+    let parent_box = parent_style.get_box();
+    // Per `document.scrollingElement`, `overflow: clip` on the body's parent
+    // is treated as `overflow: hidden` (i.e., anything other than `visible`).
+    if parent_box.overflow_x == Overflow::Visible && parent_box.overflow_y == Overflow::Visible {
+        return false;
+    }
+    let body_box = body_style.get_box();
+    body_box.overflow_x.is_scrollable() || body_box.overflow_y.is_scrollable()
+}
+
 /// An implementation of `scrollParent` that can also be used to for `scrollIntoView`:
 /// <https://drafts.csswg.org/cssom-view/#dom-htmlelement-scrollparent>.
 ///
@@ -1018,6 +1062,7 @@ pub(crate) fn process_scroll_container_query(
     node: Option<ServoLayoutNode<'_>>,
     query_flags: ScrollContainerQueryFlags,
     viewport_overflow: AxesOverflow,
+    quirks_mode: QuirksMode,
 ) -> Option<ScrollContainerResponse> {
     let Some(node) = node else {
         return Some(ScrollContainerResponse::Viewport(viewport_overflow));
@@ -1028,17 +1073,20 @@ pub(crate) fn process_scroll_container_query(
     let (style, flags) =
         node.with_layout_box_base(|base| (base.style.clone(), base.base_fragment_info.flags))?;
 
-    // - The element is the root element.
-    // - The element is the body element.
+    // - The element is the root element, or the element is the body element and it is
+    //   `document.scrollingElement` (only possible in quirks mode when not potentially scrollable).
     //
     // Note: We only do this for `scrollParent`, which needs to be null. But `scrollIntoView` on the
     // `<body>` or root element should still bring it into view by scrolling the viewport.
-    if query_flags.contains(ScrollContainerQueryFlags::ForScrollParent) &&
-        flags.intersects(
-            FragmentFlags::IS_ROOT_ELEMENT | FragmentFlags::IS_BODY_ELEMENT_OF_HTML_ELEMENT_ROOT,
-        )
-    {
-        return None;
+    if query_flags.contains(ScrollContainerQueryFlags::ForScrollParent) {
+        let is_root = flags.contains(FragmentFlags::IS_ROOT_ELEMENT);
+        let is_body_scrolling_element = flags
+            .contains(FragmentFlags::IS_BODY_ELEMENT_OF_HTML_ELEMENT_ROOT) &&
+            quirks_mode == QuirksMode::Quirks &&
+            !is_potentially_scrollable_body_for_scrolling_element(node, &style);
+        if is_root || is_body_scrolling_element {
+            return None;
+        }
     }
 
     if query_flags.contains(ScrollContainerQueryFlags::Inclusive) &&
@@ -1068,7 +1116,14 @@ pub(crate) fn process_scroll_container_query(
     //
     // Notes: We don't follow the specification exactly below, but we follow the spirit.
     //
-    // TODO: Handle the situation where the ancestor is "closed-shadow-hidden" from the element.
+    // Filter `scrollParent` results to shadow-including inclusive ancestors so
+    // intermediate nodes inside open/closed shadow trees are skipped when the
+    // queried element is outside that shadow tree, while keeping flat-tree
+    // containing block traversal for `position` resolution.
+    let shadow_including_ancestors = query_flags
+        .contains(ScrollContainerQueryFlags::ForScrollParent)
+        .then(|| shadow_including_inclusive_ancestors(node));
+
     let mut current_position_value = style.get_box().position;
     let mut current_ancestor = node;
 
@@ -1090,7 +1145,11 @@ pub(crate) fn process_scroll_container_query(
             continue;
         }
 
-        if ancestor_style.establishes_scroll_container(ancestor_flags) {
+        if ancestor_style.establishes_scroll_container(ancestor_flags) &&
+            shadow_including_ancestors
+                .as_ref()
+                .is_none_or(|ancestors| ancestors.contains(&ancestor.opaque()))
+        {
             return Some(ScrollContainerResponse::Element(
                 ancestor.opaque().into(),
                 ancestor_style.effective_overflow(ancestor_flags),
@@ -1104,6 +1163,31 @@ pub(crate) fn process_scroll_container_query(
         Position::Fixed => None,
         _ => Some(ScrollContainerResponse::Viewport(viewport_overflow)),
     }
+}
+
+/// Collect the [`OpaqueNode`]s of `node` and all its shadow-including inclusive ancestors.
+#[expect(unsafe_code)]
+fn shadow_including_inclusive_ancestors(node: ServoLayoutNode<'_>) -> Vec<OpaqueNode> {
+    let mut ancestors = Vec::new();
+    let mut current = node;
+    loop {
+        ancestors.push(current.opaque());
+        let Some(dom_parent) = (unsafe { current.dangerous_dom_parent() }) else {
+            break;
+        };
+        current = if dom_parent.as_element().is_some() {
+            dom_parent
+        } else {
+            // `dom_parent` is either `Document` or `ShadowRoot`. A direct child of a
+            // `ShadowRoot` is never slotted, so `dangerous_flat_tree_parent` crosses to
+            // the shadow host, whereas the document element returns `None`.
+            let Some(shadow_host) = (unsafe { current.dangerous_flat_tree_parent() }) else {
+                break;
+            };
+            shadow_host
+        };
+    }
+    ancestors
 }
 
 /// <https://html.spec.whatwg.org/multipage/#get-the-text-steps>
@@ -1741,8 +1825,70 @@ impl BoxFragment {
             Position::Absolute | Position::Fixed => {
                 self.resolved_insets_for_absolute(node, style, initial_containing_block)
             },
-            Position::Sticky => Some(**self.resolved_sticky_insets()?),
+            Position::Sticky => {
+                self.resolved_insets_for_sticky(node, style, initial_containing_block)
+            },
         }
+    }
+
+    fn resolved_insets_for_sticky(
+        &self,
+        node: ServoLayoutNode,
+        style: &ComputedValues,
+        initial_containing_block: &PhysicalRect<Au>,
+    ) -> Option<PhysicalSides<AuOrAuto>> {
+        let mut current_position_value = style.get_box().position;
+        let mut current_ancestor = node;
+        let mut scroll_container_size = None;
+
+        #[expect(unsafe_code)]
+        while let Some(ancestor) =
+            unsafe { current_ancestor.dangerous_flat_tree_parent_considering_pseudos() }
+        {
+            current_ancestor = ancestor;
+
+            let Some((ancestor_style, ancestor_flags)) = ancestor
+                .with_layout_box_base(|base| (base.style.clone(), base.base_fragment_info.flags))
+            else {
+                continue;
+            };
+
+            if !is_containing_block_for_position(
+                current_position_value,
+                &ancestor_style,
+                ancestor_flags,
+            ) {
+                continue;
+            }
+
+            if ancestor_style.establishes_scroll_container(ancestor_flags) {
+                scroll_container_size = ancestor
+                    .fragments_for_pseudo(None)
+                    .first()
+                    .and_then(|fragment| fragment.retrieve_box_fragment())
+                    .map(|box_fragment| box_fragment.content_rect().size);
+                break;
+            }
+
+            current_position_value = ancestor_style.get_box().position;
+        }
+
+        let scroll_container_size = scroll_container_size.unwrap_or(initial_containing_block.size);
+        let insets = style.physical_box_offsets();
+        Some(PhysicalSides::new(
+            insets
+                .top
+                .map(|v| v.to_used_value(scroll_container_size.height)),
+            insets
+                .right
+                .map(|v| v.to_used_value(scroll_container_size.width)),
+            insets
+                .bottom
+                .map(|v| v.to_used_value(scroll_container_size.height)),
+            insets
+                .left
+                .map(|v| v.to_used_value(scroll_container_size.width)),
+        ))
     }
 
     fn resolved_insets_for_relative(

@@ -3,6 +3,7 @@
  * file, You can obtain one at https://mozilla.org/MPL/2.0/. */
 
 use style::Atom;
+use style::logical_geometry::{LogicalAxis, PhysicalSide, WritingMode};
 use stylo_atoms::atom;
 use taffy::MaxTrackSizingFunction;
 use taffy::style_helpers::*;
@@ -202,23 +203,92 @@ fn alignment_safety(flags: stylo::AlignFlags) -> taffy::AlignmentSafety {
 }
 
 #[inline]
-pub fn content_alignment(input: stylo::ContentDistribution) -> taffy::AlignContent {
-    let keyword = match input.primary().value() {
-        stylo::AlignFlags::NORMAL => taffy::AlignContentKeyword::Normal,
-        stylo::AlignFlags::AUTO => taffy::AlignContentKeyword::Normal,
-        stylo::AlignFlags::START => taffy::AlignContentKeyword::Start,
-        stylo::AlignFlags::END => taffy::AlignContentKeyword::End,
-        stylo::AlignFlags::LEFT => taffy::AlignContentKeyword::Start,
-        stylo::AlignFlags::RIGHT => taffy::AlignContentKeyword::End,
-        stylo::AlignFlags::FLEX_START => taffy::AlignContentKeyword::FlexStart,
-        stylo::AlignFlags::STRETCH => taffy::AlignContentKeyword::Stretch,
-        stylo::AlignFlags::FLEX_END => taffy::AlignContentKeyword::FlexEnd,
-        stylo::AlignFlags::CENTER => taffy::AlignContentKeyword::Center,
-        stylo::AlignFlags::SPACE_BETWEEN => taffy::AlignContentKeyword::SpaceBetween,
-        stylo::AlignFlags::SPACE_AROUND => taffy::AlignContentKeyword::SpaceAround,
-        stylo::AlignFlags::SPACE_EVENLY => taffy::AlignContentKeyword::SpaceEvenly,
-        // Should never be hit. But no real reason to panic here.
-        _ => taffy::AlignContentKeyword::Normal,
+fn start_physical_side(writing_mode: WritingMode, axis: LogicalAxis) -> PhysicalSide {
+    match axis {
+        LogicalAxis::Inline => writing_mode.inline_start_physical_side(),
+        LogicalAxis::Block => writing_mode.block_start_physical_side(),
+    }
+}
+
+#[inline]
+fn resolve_physical_or_self_is_start(
+    flag: stylo::AlignFlags,
+    axis: LogicalAxis,
+    item_writing_mode: WritingMode,
+    container_writing_mode: WritingMode,
+) -> Option<bool> {
+    match flag {
+        stylo::AlignFlags::SELF_START | stylo::AlignFlags::SELF_END => {
+            let item_axis =
+                if item_writing_mode.is_horizontal() != container_writing_mode.is_horizontal() {
+                    match axis {
+                        LogicalAxis::Inline => LogicalAxis::Block,
+                        LogicalAxis::Block => LogicalAxis::Inline,
+                    }
+                } else {
+                    axis
+                };
+            let matches_container = start_physical_side(item_writing_mode, item_axis) ==
+                start_physical_side(container_writing_mode, axis);
+            Some((flag == stylo::AlignFlags::SELF_START) == matches_container)
+        },
+        stylo::AlignFlags::LEFT | stylo::AlignFlags::RIGHT => {
+            let is_start = if axis == LogicalAxis::Block {
+                if container_writing_mode.is_horizontal() {
+                    true
+                } else {
+                    let target_side = if flag == stylo::AlignFlags::LEFT {
+                        PhysicalSide::Left
+                    } else {
+                        PhysicalSide::Right
+                    };
+                    container_writing_mode.block_start_physical_side() == target_side
+                }
+            } else {
+                let line_left = container_writing_mode.line_left_is_inline_start();
+                if flag == stylo::AlignFlags::LEFT {
+                    line_left
+                } else {
+                    !line_left
+                }
+            };
+            Some(is_start)
+        },
+        _ => None,
+    }
+}
+
+#[inline]
+pub fn content_alignment(
+    input: stylo::ContentDistribution,
+    axis: LogicalAxis,
+    container_writing_mode: WritingMode,
+) -> taffy::AlignContent {
+    let primary = input.primary().value();
+    let keyword = match resolve_physical_or_self_is_start(
+        primary,
+        axis,
+        container_writing_mode,
+        container_writing_mode,
+    ) {
+        Some(true) => taffy::AlignContentKeyword::Start,
+        Some(false) => taffy::AlignContentKeyword::End,
+        None => match primary {
+            stylo::AlignFlags::NORMAL | stylo::AlignFlags::AUTO => {
+                taffy::AlignContentKeyword::Normal
+            },
+            stylo::AlignFlags::START => taffy::AlignContentKeyword::Start,
+            stylo::AlignFlags::END => taffy::AlignContentKeyword::End,
+            stylo::AlignFlags::FLEX_START => taffy::AlignContentKeyword::FlexStart,
+            stylo::AlignFlags::STRETCH => taffy::AlignContentKeyword::Stretch,
+            stylo::AlignFlags::FLEX_END => taffy::AlignContentKeyword::FlexEnd,
+            stylo::AlignFlags::CENTER => taffy::AlignContentKeyword::Center,
+            stylo::AlignFlags::SPACE_BETWEEN => taffy::AlignContentKeyword::SpaceBetween,
+            stylo::AlignFlags::SPACE_AROUND => taffy::AlignContentKeyword::SpaceAround,
+            stylo::AlignFlags::SPACE_EVENLY => taffy::AlignContentKeyword::SpaceEvenly,
+            // Should never be hit. But no real reason to panic here.
+            _ => taffy::AlignContentKeyword::Normal,
+        },
     };
 
     taffy::AlignContent {
@@ -228,28 +298,44 @@ pub fn content_alignment(input: stylo::ContentDistribution) -> taffy::AlignConte
 }
 
 #[inline]
-pub fn items_alignment(input: stylo::AlignFlags) -> taffy::AlignItems {
-    self_alignment(input).unwrap_or(taffy::AlignItems::NORMAL)
+pub fn items_alignment(
+    input: stylo::AlignFlags,
+    axis: LogicalAxis,
+    container_writing_mode: WritingMode,
+) -> taffy::AlignItems {
+    self_alignment(input, axis, container_writing_mode, container_writing_mode)
+        .unwrap_or(taffy::AlignItems::NORMAL)
 }
 
 #[inline]
-pub fn self_alignment(input: stylo::AlignFlags) -> Option<taffy::AlignSelf> {
-    let keyword = match input.value() {
-        stylo::AlignFlags::AUTO => return None,
-        stylo::AlignFlags::NORMAL => taffy::AlignItemsKeyword::Normal,
-        stylo::AlignFlags::STRETCH => taffy::AlignItemsKeyword::Stretch,
-        stylo::AlignFlags::FLEX_START => taffy::AlignItemsKeyword::FlexStart,
-        stylo::AlignFlags::FLEX_END => taffy::AlignItemsKeyword::FlexEnd,
-        stylo::AlignFlags::SELF_START => taffy::AlignItemsKeyword::Start,
-        stylo::AlignFlags::SELF_END => taffy::AlignItemsKeyword::End,
-        stylo::AlignFlags::START => taffy::AlignItemsKeyword::Start,
-        stylo::AlignFlags::END => taffy::AlignItemsKeyword::End,
-        stylo::AlignFlags::LEFT => taffy::AlignItemsKeyword::Start,
-        stylo::AlignFlags::RIGHT => taffy::AlignItemsKeyword::End,
-        stylo::AlignFlags::CENTER => taffy::AlignItemsKeyword::Center,
-        stylo::AlignFlags::BASELINE => taffy::AlignItemsKeyword::Baseline,
-        // Should never be hit. But no real reason to panic here.
-        _ => return None,
+pub fn self_alignment(
+    input: stylo::AlignFlags,
+    axis: LogicalAxis,
+    item_writing_mode: WritingMode,
+    container_writing_mode: WritingMode,
+) -> Option<taffy::AlignSelf> {
+    let value = input.value();
+    let keyword = match resolve_physical_or_self_is_start(
+        value,
+        axis,
+        item_writing_mode,
+        container_writing_mode,
+    ) {
+        Some(true) => taffy::AlignItemsKeyword::Start,
+        Some(false) => taffy::AlignItemsKeyword::End,
+        None => match value {
+            stylo::AlignFlags::AUTO => return None,
+            stylo::AlignFlags::NORMAL => taffy::AlignItemsKeyword::Normal,
+            stylo::AlignFlags::STRETCH => taffy::AlignItemsKeyword::Stretch,
+            stylo::AlignFlags::FLEX_START => taffy::AlignItemsKeyword::FlexStart,
+            stylo::AlignFlags::FLEX_END => taffy::AlignItemsKeyword::FlexEnd,
+            stylo::AlignFlags::START => taffy::AlignItemsKeyword::Start,
+            stylo::AlignFlags::END => taffy::AlignItemsKeyword::End,
+            stylo::AlignFlags::CENTER => taffy::AlignItemsKeyword::Center,
+            stylo::AlignFlags::BASELINE => taffy::AlignItemsKeyword::Baseline,
+            // Should never be hit. But no real reason to panic here.
+            _ => return None,
+        },
     };
 
     Some(taffy::AlignItems {

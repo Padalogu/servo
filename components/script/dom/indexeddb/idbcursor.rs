@@ -186,6 +186,13 @@ impl IDBCursor {
         }
     }
 
+    fn source_index_name(&self) -> Option<String> {
+        match &self.source {
+            ObjectStoreOrIndex::ObjectStore(_) => None,
+            ObjectStoreOrIndex::Index(index) => Some(index.name_string()),
+        }
+    }
+
     pub(crate) fn verify_not_deleted(&self) -> ErrorResult {
         match &self.source {
             ObjectStoreOrIndex::ObjectStore(store) => store.verify_not_deleted(),
@@ -329,6 +336,7 @@ impl IDBCursorMethods<crate::DomTypeHolder> for IDBCursor {
         };
 
         let range = self.range.clone();
+        let index_name = self.source_index_name();
         // NOTE: According to the spec, execute_async should take the cursor's source
         // (which may be an index). Using effective_object_store here is a temporary
         // workaround until execute_async supports ObjectStoreOrIndex as source.
@@ -339,6 +347,7 @@ impl IDBCursorMethods<crate::DomTypeHolder> for IDBCursor {
                 AsyncOperation::ReadOnly(AsyncReadOnlyOperation::Iterate {
                     callback,
                     key_range: range,
+                    index_name,
                 })
             },
             Some(request),
@@ -423,6 +432,7 @@ impl IDBCursorMethods<crate::DomTypeHolder> for IDBCursor {
         };
 
         let range = self.range.clone();
+        let index_name = self.source_index_name();
         // NOTE: According to the spec, execute_async should take the cursor's source
         // (which may be an index). Using effective_object_store here is a temporary
         // workaround until execute_async supports ObjectStoreOrIndex as source.
@@ -433,6 +443,7 @@ impl IDBCursorMethods<crate::DomTypeHolder> for IDBCursor {
                 AsyncOperation::ReadOnly(AsyncReadOnlyOperation::Iterate {
                     callback,
                     key_range: range,
+                    index_name,
                 })
             },
             Some(request),
@@ -569,6 +580,7 @@ impl IDBCursorMethods<crate::DomTypeHolder> for IDBCursor {
         };
 
         let range = self.range.clone();
+        let index_name = self.source_index_name();
         // NOTE: According to the spec, execute_async should take the cursor's source
         // (which may be an index). Using effective_object_store here is a temporary
         // workaround until execute_async supports ObjectStoreOrIndex as source.
@@ -579,6 +591,7 @@ impl IDBCursorMethods<crate::DomTypeHolder> for IDBCursor {
                 AsyncOperation::ReadOnly(AsyncReadOnlyOperation::Iterate {
                     callback,
                     key_range: range,
+                    index_name,
                 })
             },
             Some(request),
@@ -665,6 +678,8 @@ impl IDBCursorMethods<crate::DomTypeHolder> for IDBCursor {
                 "Failed to serialize cloned value".to_owned(),
             )));
         };
+        let index_values =
+            effective_object_store.extract_index_values(cx, cloned_js_value.handle())?;
 
         // Step 10. Let operation be an algorithm to run store a record into an object store with
         // this's effective object store, clone, this's effective key, and false.
@@ -680,6 +695,7 @@ impl IDBCursorMethods<crate::DomTypeHolder> for IDBCursor {
                     value: serialized_value,
                     should_overwrite: true,
                     key_generator_current_number: None,
+                    index_values,
                 })
             },
             None,

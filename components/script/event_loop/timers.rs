@@ -948,7 +948,7 @@ impl JsTimers {
         let duration = self.user_agent_pad(clamp_duration(nesting_level, task.duration));
         // Step 10. Increment nesting level by one.
         // Step 11. Set task's timer nesting level to nesting level.
-        task.nesting_level = nesting_level + 1;
+        task.nesting_level = nesting_level.saturating_add(1);
 
         // Step 13. Set uniqueHandle to the result of running steps after a timeout given global,
         // "setTimeout/setInterval", timeout, and completionStep.
@@ -1026,9 +1026,6 @@ fn invoke_js_timer(
         },
     };
 
-    // reset nesting level (see above)
-    timers.nesting_level.set(0);
-
     // Step 9.9. If repeat is true, then perform the timer initialization steps again,
     // given global, handler, timeout, arguments, true, and id.
     //
@@ -1039,6 +1036,9 @@ fn invoke_js_timer(
     {
         timers.initialize_and_schedule(global, callback, data);
     }
+
+    // reset nesting level (see above)
+    timers.nesting_level.set(0);
 }
 
 fn collect_heap_args<'b>(args: &'b [Heap<JSVal>]) -> Vec<HandleValue<'b>> {

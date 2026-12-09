@@ -9,7 +9,7 @@ use bytes::Bytes;
 use cssparser::match_ignore_ascii_case;
 use dom_struct::dom_struct;
 use http::Method as HttpMethod;
-use http::header::{CONTENT_TYPE, HeaderValue};
+use http::header::{CONTENT_TYPE, HeaderMap as HyperHeaders, HeaderName, HeaderValue};
 use http::method::InvalidMethod;
 use js::context::JSContext;
 use js::gc::HandleValue;
@@ -620,6 +620,58 @@ impl Request {
         if let Some(fetch_call_state) = &self.state {
             fetch_call_state.process_response_eof(cx, response);
         }
+    }
+
+    pub(crate) fn from_request_or_usv_string(
+        cx: &mut JSContext,
+        global: &GlobalScope,
+        input: RequestInfo,
+    ) -> Fallible<DomRoot<Request>> {
+        match input {
+            RequestInfo::Request(req) => Ok(req),
+            RequestInfo::USVString(_) => {
+                let init = RequestInit::empty();
+                Self::constructor(cx, global, None, input, &init, None)
+            },
+        }
+    }
+
+    pub(crate) fn from_cached_entry(
+        cx: &mut JSContext,
+        global: &GlobalScope,
+        entry: &storage_traits::cache_storage::CachedHttpEntry,
+    ) -> Fallible<DomRoot<Request>> {
+        let Ok(url) = ServoUrl::parse(&entry.request_url) else {
+            return Err(Error::Type(c"Invalid cached request URL".to_owned()));
+        };
+        let request = Request::new(cx, global, None, url, None /* state */);
+        request
+            .signal
+            .set(Some(&AbortSignal::create_dependent_abort_signal(
+                cx,
+                vec![],
+                global,
+            )));
+        let method =
+            HttpMethod::from_bytes(entry.request_method.as_bytes()).unwrap_or(HttpMethod::GET);
+        let mut hyper_headers = HyperHeaders::new();
+        for (name, value) in &entry.request_headers {
+            if let (Ok(header_name), Ok(header_value)) = (
+                HeaderName::from_bytes(name.as_bytes()),
+                HeaderValue::from_bytes(value),
+            ) {
+                hyper_headers.append(header_name, header_value);
+            }
+        }
+        {
+            let mut net_req = request.request.borrow_mut();
+            net_req.method = method;
+            net_req.headers = hyper_headers.clone();
+        }
+        let headers = request.Headers(cx);
+        headers.set_headers(hyper_headers);
+        headers.set_guard(Guard::Immutable);
+        Ok(request)
     }
 }
 

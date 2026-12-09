@@ -12,7 +12,9 @@ use script_bindings::cell::DomRefCell;
 use script_bindings::reflector::{Reflector, reflect_dom_object};
 use servo_canvas_traits::canvas::{FillOrStrokeStyle, RepetitionStyle, SurfaceStyle};
 
-use crate::dom::bindings::codegen::Bindings::CanvasRenderingContext2DBinding::CanvasPatternMethods;
+use crate::dom::bindings::codegen::Bindings::CanvasRenderingContext2DBinding::{
+    CanvasPatternMethods, PredefinedColorSpace,
+};
 use crate::dom::bindings::codegen::Bindings::DOMMatrixBinding::DOMMatrix2DInit;
 use crate::dom::bindings::error::ErrorResult;
 use crate::dom::bindings::root::DomRoot;
@@ -111,7 +113,7 @@ impl CanvasPatternMethods<crate::DomTypeHolder> for CanvasPattern {
 }
 
 impl ToFillOrStrokeStyle for &CanvasPattern {
-    fn to_fill_or_stroke_style(self) -> FillOrStrokeStyle {
+    fn to_fill_or_stroke_style(self, _color_space: PredefinedColorSpace) -> FillOrStrokeStyle {
         FillOrStrokeStyle::Surface(SurfaceStyle::new(
             self.surface_data.clone(),
             self.surface_size,

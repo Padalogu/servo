@@ -12,7 +12,15 @@ dictionary PerformanceObserverInit {
   boolean buffered;
 };
 
-callback PerformanceObserverCallback = undefined (PerformanceObserverEntryList entries, PerformanceObserver observer);
+dictionary PerformanceObserverCallbackOptions {
+  unsigned long long droppedEntriesCount;
+};
+
+callback PerformanceObserverCallback = undefined (
+  PerformanceObserverEntryList entries,
+  PerformanceObserver observer,
+  optional PerformanceObserverCallbackOptions options = {}
+);
 
 [Exposed=(Window,Worker)]
 interface PerformanceObserver {

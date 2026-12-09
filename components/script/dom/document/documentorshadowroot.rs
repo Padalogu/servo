@@ -244,28 +244,37 @@ impl DocumentOrShadowRoot {
             .window
             .elements_from_point_query(flags, LayoutPoint::new(x, y));
 
-        let mut elements: Vec<_> = result
+        let raw_entries: Vec<(DomRoot<Element>, bool)> = result
             .items
             .iter()
-            .flat_map(|result| {
+            .filter_map(|result| {
                 // SAFETY: This is safe because `Self::query_elements_from_point` has ensured that
                 // layout has run and any OpaqueNodes that no longer refer to real nodes are gone.
                 let address = UntrustedNodeAddress(result.node.0 as *const c_void);
                 let node = unsafe { node::from_untrusted_node_address(address) };
+                let is_non_element_hit = !node.is::<Element>();
                 self.retarget_hit_test_result(this, &node)
+                    .map(|element| (element, is_non_element_hit))
             })
             .collect();
 
-        // Now remove consecutive duplicates. This isn't in the specification, but it
-        // follows browser behavior. See https://github.com/w3c/csswg-drafts/issues/556.
-        let mut last_seen = None;
-        elements.retain(|element| {
-            if Some(element) == last_seen.as_ref() {
-                return false;
+        // Demote inline text hits (`!node.is::<Element>()`) when the ancestor element itself
+        // also appears later in paint order so overlapping text does not pull an ancestor
+        // ahead of a negatively-margined descendant (<https://github.com/w3c/csswg-drafts/issues/556>),
+        // while keeping separate non-consecutive element/pseudo-element boxes distinct.
+        let mut elements: Vec<DomRoot<Element>> = Vec::with_capacity(raw_entries.len());
+        for (idx, (element, is_non_element_hit)) in raw_entries.iter().enumerate() {
+            if *is_non_element_hit &&
+                raw_entries[idx + 1..]
+                    .iter()
+                    .any(|(later, _)| later == element)
+            {
+                continue;
             }
-            last_seen = Some(element.clone());
-            true
-        });
+            if elements.last() != Some(element) {
+                elements.push(element.clone());
+            }
+        }
 
         // Step 4: If the document has a root element, and the last item in sequence is
         // not the root element, append the root element to sequence.

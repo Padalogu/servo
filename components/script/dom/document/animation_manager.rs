@@ -16,8 +16,11 @@ use js::context::NoGC;
 use layout_api::AnimatingImages;
 use libc::c_void;
 use paint_api::ImageUpdate;
+use paint_api::display_list::{
+    clear_script_animation_state, is_node_compositor_active, publish_script_animation_state,
+};
 use parking_lot::RwLock;
-use rustc_hash::FxHashMap;
+use rustc_hash::{FxHashMap, FxHashSet};
 use script_bindings::cell::DomRefCell;
 use script_bindings::codegen::GenericBindings::WindowBinding::WindowMethods;
 use script_bindings::refcounted::Trusted;
@@ -30,6 +33,7 @@ use style::animation::{
 };
 use style::dom::OpaqueNode;
 use style::selector_parser::PseudoElement;
+use stylo_atoms::Atom;
 use timers::TimerId;
 
 use crate::dom::NodeFlags;
@@ -42,11 +46,61 @@ use crate::dom::bindings::num::Finite;
 use crate::dom::bindings::root::{Dom, DomRoot};
 use crate::dom::bindings::str::DOMString;
 use crate::dom::bindings::trace::NoTrace;
+use crate::dom::element::Element;
 use crate::dom::event::Event;
+use crate::dom::iterators::ShadowIncluding;
 use crate::dom::node::{Node, NodeDamage, NodeTraits, from_untrusted_node_address};
+use crate::dom::svg::svgelement::SVGElement;
+use crate::dom::svg::svggraphicselement::{
+    element_has_explicit_display_none, is_outermost_svg_element,
+};
+use crate::dom::svg::svgsvgelement::SVGSVGElement;
 use crate::dom::transitionevent::TransitionEvent;
 use crate::dom::window::Window;
 use crate::event_loop::script_thread::with_script_thread;
+
+#[derive(Clone, Debug, Eq, Hash, JSTraceable, MallocSizeOf, PartialEq)]
+struct SuppressedCssCancelKey {
+    #[no_trace]
+    node: OpaqueNode,
+    #[no_trace]
+    pseudo_element: Option<PseudoElement>,
+    name: String,
+}
+
+#[derive(Clone, Debug, Eq, Hash, JSTraceable, MallocSizeOf, PartialEq)]
+pub(crate) struct TrackedCssAnimationKey {
+    #[no_trace]
+    pub(crate) node: OpaqueNode,
+    #[no_trace]
+    pub(crate) pseudo_element: Option<PseudoElement>,
+    pub(crate) is_transition: bool,
+    pub(crate) name: String,
+    pub(crate) occurrence_or_start_bits: u64,
+}
+
+fn next_animation_occurrence(occ_counts: &mut FxHashMap<Atom, u64>, name: &Atom) -> u64 {
+    let count = occ_counts.entry(name.clone()).or_insert(0);
+    let occ = *count;
+    *count += 1;
+    occ
+}
+
+fn is_css_animation_tracked(
+    tracked_css: &FxHashSet<TrackedCssAnimationKey>,
+    key: &AnimationSetKey,
+    name: &Atom,
+    occ: u64,
+) -> bool {
+    let name_str = name.as_ref();
+    tracked_css.iter().any(|tracked| {
+        !tracked.is_transition
+            && tracked.node == key.node
+            && tracked.pseudo_element == key.pseudo_element
+            && tracked.occurrence_or_start_bits == occ
+            && tracked.name == name_str
+    })
+}
 
 /// The set of animations for a document.
 #[derive(Default, JSTraceable, MallocSizeOf)]
@@ -83,6 +137,31 @@ pub(crate) struct AnimationManager {
     /// The [`TimerId`] of the currently scheduled animated image update callback.
     #[no_trace]
     image_callback_timer_id: Cell<Option<TimerId>>,
+
+    /// The [`PipelineId`] associated with the owning document.
+    #[no_trace]
+    pipeline_id: Cell<Option<PipelineId>>,
+
+    /// Last timeline value seen in `update_for_new_timeline_value` or `do_post_reflow_update`.
+    last_timeline_value: Cell<f64>,
+
+    /// Whether [`Self::last_timeline_value`] has been initialized.
+    has_timeline_value: Cell<bool>,
+
+    /// Nodes whose compositor-driven animations transitioned state (finished, canceled,
+    /// or exited delay without compositor binding) and need a one-shot `NodeDamage::Style`.
+    nodes_needing_restyle: DomRefCell<FxHashSet<NoTrace<OpaqueNode>>>,
+
+    /// CSS animations and transitions created during reflow since the last frame tick.
+    freshly_started: DomRefCell<FxHashSet<TrackedCssAnimationKey>>,
+
+    /// Newly created paused CSS animations whose initial `animationstart` event was
+    /// already queued by [`Self::handle_new_animations`].
+    paused_started: DomRefCell<FxHashSet<TrackedCssAnimationKey>>,
+
+    /// Tracked CSS animation cancelations whose `animationcancel` phase transition was
+    /// already handled before node removal cleared `css_animations`.
+    suppressed_css_cancel_counts: DomRefCell<FxHashMap<SuppressedCssCancelKey, usize>>,
 }
 
 impl AnimationManager {
@@ -96,7 +175,24 @@ impl AnimationManager {
             pending_events: Default::default(),
             timeline_value_at_last_dirty: Cell::new(0.0),
             image_callback_timer_id: Default::default(),
+            pipeline_id: Cell::new(None),
+            last_timeline_value: Cell::new(0.0),
+            has_timeline_value: Cell::new(false),
+            nodes_needing_restyle: Default::default(),
+            freshly_started: Default::default(),
+            paused_started: Default::default(),
+            suppressed_css_cancel_counts: Default::default(),
         }
+    }
+
+    fn publish_compositor_state(&self) {
+        publish_script_animation_state(
+            std::ptr::from_ref(&*self.sets.sets).addr(),
+            self.pipeline_id.get(),
+            self.sets.clone(),
+            self.last_timeline_value.get(),
+            self.has_timeline_value.get(),
+        );
     }
 
     pub(crate) fn animating_images(&self) -> Arc<RwLock<AnimatingImages>> {
@@ -104,15 +200,87 @@ impl AnimationManager {
     }
 
     pub(crate) fn sets(&self) -> DocumentAnimationSet {
+        self.publish_compositor_state();
         self.sets.clone()
     }
 
     pub(crate) fn clear(&self) {
+        clear_script_animation_state(
+            std::ptr::from_ref(&*self.sets.sets).addr(),
+            self.pipeline_id.get(),
+        );
         self.sets.sets.write().clear();
         self.animating_images.write().node_to_state_map.clear();
         self.rooted_animation_nodes.borrow_mut().clear();
         self.rooted_image_nodes.borrow_mut().clear();
         self.pending_events.borrow_mut().clear();
+        self.nodes_needing_restyle.borrow_mut().clear();
+        self.freshly_started.borrow_mut().clear();
+        self.paused_started.borrow_mut().clear();
+        self.suppressed_css_cancel_counts.borrow_mut().clear();
+    }
+
+    pub(crate) fn mark_css_cancel_handled(
+        &self,
+        node: OpaqueNode,
+        pseudo_element: Option<PseudoElement>,
+        name: String,
+    ) {
+        *self
+            .suppressed_css_cancel_counts
+            .borrow_mut()
+            .entry(SuppressedCssCancelKey {
+                node,
+                pseudo_element,
+                name,
+            })
+            .or_insert(0) += 1;
+    }
+
+    pub(crate) fn has_pending_events(&self) -> bool {
+        !self.pending_events.borrow().is_empty()
+    }
+
+    pub(crate) fn is_freshly_started(&self, key: &TrackedCssAnimationKey) -> bool {
+        self.freshly_started.borrow().contains(key)
+    }
+
+    pub(crate) fn consume_freshly_started(&self, key: &TrackedCssAnimationKey) -> bool {
+        self.freshly_started.borrow_mut().remove(key)
+    }
+
+    pub(crate) fn consume_paused_started(&self, key: &TrackedCssAnimationKey) -> bool {
+        self.paused_started.borrow_mut().remove(key)
+    }
+
+    pub(crate) fn queue_css_animation_event(
+        &self,
+        window: &Window,
+        target: Option<&Node>,
+        key: AnimationSetKey,
+        name: String,
+        event_type: TransitionOrAnimationEventType,
+        elapsed_time: f64,
+    ) {
+        let pipeline_id = window.pipeline_id();
+        self.pipeline_id.set(Some(pipeline_id));
+        if let Some(node) = target {
+            self.rooted_animation_nodes
+                .borrow_mut()
+                .entry(NoTrace(key.node))
+                .or_insert_with(|| Dom::from_ref(node));
+        }
+        self.pending_events
+            .borrow_mut()
+            .push(TransitionOrAnimationEvent {
+                pipeline_id,
+                event_type,
+                node: key.node,
+                pseudo_element: key.pseudo_element,
+                property_or_animation_name: name,
+                elapsed_time: elapsed_time.abs(),
+            });
+        self.handle_animation_presence_or_pending_events_change(window);
     }
 
     // Mark all animations dirty, if they haven't been marked dirty since the
@@ -123,7 +291,10 @@ impl AnimationManager {
         no_gc: &NoGC,
         current_timeline_value: f64,
     ) -> bool {
-        if current_timeline_value <= self.timeline_value_at_last_dirty.get() {
+        let forced_restyles = std::mem::take(&mut *self.nodes_needing_restyle.borrow_mut());
+        if current_timeline_value <= self.timeline_value_at_last_dirty.get()
+            && forced_restyles.is_empty()
+        {
             return false;
         }
         self.timeline_value_at_last_dirty
@@ -131,27 +302,71 @@ impl AnimationManager {
 
         let sets = self.sets.sets.read();
         let rooted_nodes = self.rooted_animation_nodes.borrow();
-        for node in sets
-            .keys()
-            .filter_map(|key| rooted_nodes.get(&NoTrace(key.node)))
-        {
-            node.dirty(no_gc, NodeDamage::Style);
+        let test_mode = servo_config::pref!(layout_animations_test_enabled);
+        let pipeline_id = self.pipeline_id.get();
+
+        for (key, set) in sets.iter() {
+            let Some(node) = rooted_nodes.get(&NoTrace(key.node)) else {
+                continue;
+            };
+            let is_svg_descendant = node
+                .downcast::<Element>()
+                .is_some_and(|e| e.is::<SVGElement>() && !is_outermost_svg_element(e));
+            let forced = forced_restyles.contains(&NoTrace(key.node));
+            let can_skip = !is_svg_descendant
+                && !test_mode
+                && !forced
+                && set.needs_animation_ticks()
+                && !set.dirty
+                && !set.animations.iter().any(|a| a.is_new)
+                && !set.transitions.iter().any(|t| t.is_new)
+                && is_node_compositor_active(pipeline_id, key);
+            if !can_skip {
+                node.dirty(no_gc, NodeDamage::Style);
+                invalidate_enclosing_svg_if_svg(node, no_gc);
+            }
+        }
+
+        for opaque_node in forced_restyles {
+            if !sets.keys().any(|k| k.node == opaque_node.0)
+                && let Some(node) = rooted_nodes.get(&opaque_node)
+            {
+                node.dirty(no_gc, NodeDamage::Style);
+                invalidate_enclosing_svg_if_svg(node, no_gc);
+            }
         }
 
         true
     }
 
-    pub(crate) fn update_for_new_timeline_value(&self, window: &Window, now: f64) {
+    pub(crate) fn update_for_new_timeline_value(
+        &self,
+        window: &Window,
+        now: f64,
+        tracked_css: &FxHashSet<TrackedCssAnimationKey>,
+    ) {
         let pipeline_id = window.pipeline_id();
+        self.pipeline_id.set(Some(pipeline_id));
+        self.last_timeline_value.set(now);
+        self.has_timeline_value.set(true);
+        self.publish_compositor_state();
+
         let mut sets = self.sets.sets.write();
 
         for (key, set) in sets.iter_mut() {
-            self.start_pending_animations(key, set, now, pipeline_id);
+            self.start_pending_animations(key, set, now, pipeline_id, tracked_css);
 
             // When necessary, iterate our running animations to the next iteration.
             if now > self.timeline_value_at_last_dirty.get() {
+                let mut occ_counts: FxHashMap<Atom, u64> = FxHashMap::default();
                 for animation in set.animations.iter_mut() {
-                    if animation.iterate_if_necessary(now) {
+                    if animation.state == AnimationState::Canceled {
+                        continue;
+                    }
+                    let occ = next_animation_occurrence(&mut occ_counts, &animation.name);
+                    if animation.iterate_if_necessary(now)
+                        && !is_css_animation_tracked(tracked_css, key, &animation.name, occ)
+                    {
                         self.add_animation_event(
                             key,
                             animation,
@@ -163,9 +378,11 @@ impl AnimationManager {
                 }
             }
 
-            self.finish_running_animations(key, set, now, pipeline_id);
+            self.finish_running_animations(key, set, now, pipeline_id, tracked_css);
         }
 
+        self.freshly_started.borrow_mut().clear();
+        self.paused_started.borrow_mut().clear();
         self.unroot_unused_nodes(&sets);
     }
 
@@ -176,6 +393,9 @@ impl AnimationManager {
         }
 
         let opaque_node = node.to_opaque();
+        self.nodes_needing_restyle
+            .borrow_mut()
+            .insert(NoTrace(opaque_node));
         let animation_keys = [
             AnimationSetKey::new_for_non_pseudo(opaque_node),
             AnimationSetKey::new_for_pseudo(opaque_node, PseudoElement::Before),
@@ -201,34 +421,63 @@ impl AnimationManager {
     ///  - Collect pending events for any animations that changed state.
     ///  - Root any nodes with newly animating images
     ///  - Schedule an image update for newly animating images
-    pub(crate) fn do_post_reflow_update(&self, window: &Window, now: f64) {
+    pub(crate) fn do_post_reflow_update(
+        &self,
+        no_gc: &NoGC,
+        window: &Window,
+        now: f64,
+        tracked_css: &FxHashSet<TrackedCssAnimationKey>,
+        ran_layout: bool,
+    ) {
+        let pipeline_id = window.pipeline_id();
+        self.pipeline_id.set(Some(pipeline_id));
+        self.last_timeline_value.set(now);
+        self.has_timeline_value.set(true);
+
         let mut sets = self.sets.sets.write();
         {
             let rooted_nodes = self.rooted_animation_nodes.borrow();
             for (key, set) in sets.iter_mut() {
-                if rooted_nodes.get(&NoTrace(key.node)).is_some_and(|node| {
-                    !node.is_being_rendered_or_delegates_rendering(key.pseudo_element)
-                }) {
+                let Some(node) = rooted_nodes.get(&NoTrace(key.node)) else {
+                    continue;
+                };
+                let should_cancel = if ran_layout {
+                    !is_animation_node_being_rendered(node, key.pseudo_element)
+                } else {
+                    node_should_cancel_style_only_reflow(node)
+                };
+                if should_cancel {
                     set.cancel_all_animations();
+                    invalidate_enclosing_svg_if_svg(node, no_gc);
+                    if is_node_compositor_active(Some(pipeline_id), key) {
+                        self.nodes_needing_restyle
+                            .borrow_mut()
+                            .insert(NoTrace(key.node));
+                    }
                 }
             }
         }
 
-        let pipeline_id = window.pipeline_id();
         self.root_newly_animating_dom_nodes(&sets);
 
         for (key, set) in sets.iter_mut() {
-            self.handle_canceled_animations(key, set, now, pipeline_id);
-            self.handle_new_animations(key, set, now, pipeline_id);
+            self.handle_canceled_animations(key, set, now, pipeline_id, tracked_css);
+            self.handle_new_animations(key, set, now, pipeline_id, tracked_css);
         }
 
         // Remove empty states from our collection of states in order to free
         // up space as soon as we are no longer tracking any animations for
         // a node.
         sets.retain(|_, state| !state.is_empty());
+        drop(sets);
+        self.publish_compositor_state();
+        let sets = self.sets.sets.read();
         let have_running_animations = sets.values().any(|state| state.needs_animation_ticks());
 
         self.update_running_animations_presence(window, have_running_animations);
+        if !have_running_animations && !self.pending_events.borrow().is_empty() {
+            self.handle_animation_presence_or_pending_events_change(window);
+        }
 
         // Cancel animations for any images that are no longer rendering.
         self.rooted_image_nodes
@@ -367,23 +616,34 @@ impl AnimationManager {
         set: &mut ElementAnimationSet,
         now: f64,
         pipeline_id: PipelineId,
+        tracked_css: &FxHashSet<TrackedCssAnimationKey>,
     ) {
+        let mut started_any = false;
+        let mut occ_counts: FxHashMap<Atom, u64> = FxHashMap::default();
         for animation in set.animations.iter_mut() {
+            if animation.state == AnimationState::Canceled {
+                continue;
+            }
+            let occ = next_animation_occurrence(&mut occ_counts, &animation.name);
             if animation.state == AnimationState::Pending && animation.started_at <= now {
                 animation.state = AnimationState::Running;
-                self.add_animation_event(
-                    key,
-                    animation,
-                    TransitionOrAnimationEventType::AnimationStart,
-                    now,
-                    pipeline_id,
-                );
+                started_any = true;
+                if !is_css_animation_tracked(tracked_css, key, &animation.name, occ) {
+                    self.add_animation_event(
+                        key,
+                        animation,
+                        TransitionOrAnimationEventType::AnimationStart,
+                        now,
+                        pipeline_id,
+                    );
+                }
             }
         }
 
         for transition in set.transitions.iter_mut() {
             if transition.state == AnimationState::Pending && transition.start_time <= now {
                 transition.state = AnimationState::Running;
+                started_any = true;
                 self.add_transition_event(
                     key,
                     transition,
@@ -392,6 +652,12 @@ impl AnimationManager {
                     pipeline_id,
                 );
             }
+        }
+
+        if started_any && !is_node_compositor_active(Some(pipeline_id), key) {
+            self.nodes_needing_restyle
+                .borrow_mut()
+                .insert(NoTrace(key.node));
         }
     }
 
@@ -403,23 +669,34 @@ impl AnimationManager {
         set: &mut ElementAnimationSet,
         now: f64,
         pipeline_id: PipelineId,
+        tracked_css: &FxHashSet<TrackedCssAnimationKey>,
     ) {
+        let mut finished_any = false;
+        let mut occ_counts: FxHashMap<Atom, u64> = FxHashMap::default();
         for animation in set.animations.iter_mut() {
+            if animation.state == AnimationState::Canceled {
+                continue;
+            }
+            let occ = next_animation_occurrence(&mut occ_counts, &animation.name);
             if animation.state == AnimationState::Running && animation.has_ended(now) {
                 animation.state = AnimationState::Finished;
-                self.add_animation_event(
-                    key,
-                    animation,
-                    TransitionOrAnimationEventType::AnimationEnd,
-                    now,
-                    pipeline_id,
-                );
+                finished_any = true;
+                if !is_css_animation_tracked(tracked_css, key, &animation.name, occ) {
+                    self.add_animation_event(
+                        key,
+                        animation,
+                        TransitionOrAnimationEventType::AnimationEnd,
+                        now,
+                        pipeline_id,
+                    );
+                }
             }
         }
 
         for transition in set.transitions.iter_mut() {
             if transition.state == AnimationState::Running && transition.has_ended(now) {
                 transition.state = AnimationState::Finished;
+                finished_any = true;
                 self.add_transition_event(
                     key,
                     transition,
@@ -428,6 +705,12 @@ impl AnimationManager {
                     pipeline_id,
                 );
             }
+        }
+
+        if finished_any {
+            self.nodes_needing_restyle
+                .borrow_mut()
+                .insert(NoTrace(key.node));
         }
     }
 
@@ -440,6 +723,7 @@ impl AnimationManager {
         set: &mut ElementAnimationSet,
         now: f64,
         pipeline_id: PipelineId,
+        tracked_css: &FxHashSet<TrackedCssAnimationKey>,
     ) {
         for transition in &set.transitions {
             if transition.state == AnimationState::Canceled {
@@ -453,15 +737,40 @@ impl AnimationManager {
             }
         }
 
+        let mut suppressed = self.suppressed_css_cancel_counts.borrow_mut();
         for animation in &set.animations {
             if animation.state == AnimationState::Canceled {
-                self.add_animation_event(
-                    key,
-                    animation,
-                    TransitionOrAnimationEventType::AnimationCancel,
-                    now,
-                    pipeline_id,
-                );
+                let suppressed_key = SuppressedCssCancelKey {
+                    node: key.node,
+                    pseudo_element: key.pseudo_element.clone(),
+                    name: animation.name.to_string(),
+                };
+                let was_handled = match suppressed.get_mut(&suppressed_key) {
+                    Some(count) if *count > 0 => {
+                        *count -= 1;
+                        if *count == 0 {
+                            suppressed.remove(&suppressed_key);
+                        }
+                        true
+                    },
+                    _ => false,
+                };
+                if !was_handled
+                    && !tracked_css.iter().any(|tracked| {
+                        !tracked.is_transition
+                            && tracked.node == key.node
+                            && tracked.pseudo_element == key.pseudo_element
+                            && tracked.name == animation.name.as_ref()
+                    })
+                {
+                    self.add_animation_event(
+                        key,
+                        animation,
+                        TransitionOrAnimationEventType::AnimationCancel,
+                        now,
+                        pipeline_id,
+                    );
+                }
             }
         }
 
@@ -474,13 +783,51 @@ impl AnimationManager {
         set: &mut ElementAnimationSet,
         now: f64,
         pipeline_id: PipelineId,
+        tracked_css: &FxHashSet<TrackedCssAnimationKey>,
     ) {
+        let mut occ_counts: FxHashMap<Atom, u64> = FxHashMap::default();
         for animation in set.animations.iter_mut() {
-            animation.is_new = false;
+            if animation.state == AnimationState::Canceled {
+                continue;
+            }
+            let occ = next_animation_occurrence(&mut occ_counts, &animation.name);
+            if animation.is_new {
+                let tracked_key = TrackedCssAnimationKey {
+                    node: key.node,
+                    pseudo_element: key.pseudo_element.clone(),
+                    is_transition: false,
+                    name: animation.name.to_string(),
+                    occurrence_or_start_bits: occ,
+                };
+                self.freshly_started
+                    .borrow_mut()
+                    .insert(tracked_key.clone());
+                if matches!(animation.state, AnimationState::Paused(_))
+                    && animation.started_at <= now
+                    && !tracked_css.contains(&tracked_key)
+                {
+                    self.add_animation_event(
+                        key,
+                        animation,
+                        TransitionOrAnimationEventType::AnimationStart,
+                        now,
+                        pipeline_id,
+                    );
+                    self.paused_started.borrow_mut().insert(tracked_key);
+                }
+                animation.is_new = false;
+            }
         }
 
         for transition in set.transitions.iter_mut() {
             if transition.is_new {
+                self.freshly_started.borrow_mut().insert(TrackedCssAnimationKey {
+                    node: key.node,
+                    pseudo_element: key.pseudo_element.clone(),
+                    is_transition: true,
+                    name: transition.property_animation.property_id().name().into(),
+                    occurrence_or_start_bits: transition.start_time.to_bits(),
+                });
                 self.add_transition_event(
                     key,
                     transition,
@@ -677,6 +1024,13 @@ impl AnimationManager {
                 });
             let elapsed_time = Finite::new(event.elapsed_time as f32).unwrap();
             let window = node.owner_window();
+            let document = node.owner_document();
+            let tracked_animation = document.tracked_css_animation_for_event(
+                event.node,
+                event.pseudo_element.as_ref(),
+                event.event_type.is_transition_event(),
+                event.property_or_animation_name.as_ref(),
+            );
 
             if event.event_type.is_transition_event() {
                 let event_init = TransitionEventInit {
@@ -684,6 +1038,7 @@ impl AnimationManager {
                     propertyName: property_or_animation_name,
                     elapsedTime: elapsed_time,
                     pseudoElement: pseudo_element,
+                    animation: tracked_animation,
                 };
                 TransitionEvent::new(cx, &window, event_atom, &event_init)
                     .upcast::<Event>()
@@ -694,6 +1049,7 @@ impl AnimationManager {
                     animationName: property_or_animation_name,
                     elapsedTime: elapsed_time,
                     pseudoElement: pseudo_element,
+                    animation: tracked_animation,
                 };
                 AnimationEvent::new(cx, &window, event_atom, &event_init)
                     .upcast::<Event>()
@@ -770,6 +1126,42 @@ pub(crate) struct TransitionOrAnimationEvent {
     pub(crate) property_or_animation_name: String,
     /// The elapsed time property to send with this transition event.
     pub(crate) elapsed_time: f64,
+}
+
+fn invalidate_enclosing_svg_if_svg(node: &Node, no_gc: &NoGC) {
+    if let Some(svg_el) = node.downcast::<SVGElement>() {
+        svg_el.invalidate_enclosing_svgs(no_gc);
+    }
+}
+
+fn is_animation_node_being_rendered(node: &Node, pseudo: Option<PseudoElement>) -> bool {
+    if node.is_being_rendered_or_delegates_rendering(pseudo) {
+        return true;
+    }
+    let Some(elem) = node.downcast::<Element>() else {
+        return false;
+    };
+    if !elem.is::<SVGElement>() || is_outermost_svg_element(elem) {
+        return false;
+    }
+    if node_should_cancel_style_only_reflow(node) {
+        return false;
+    }
+    node.ancestors().any(|ancestor| {
+        ancestor.is::<SVGSVGElement>() && ancestor.is_being_rendered_or_delegates_rendering(None)
+    })
+}
+
+fn node_should_cancel_style_only_reflow(node: &Node) -> bool {
+    if !node.is_connected() {
+        return true;
+    }
+    node.inclusive_ancestors(ShadowIncluding::Yes).any(|anc| {
+        anc.downcast::<Element>().is_some_and(|elem| {
+            elem.style_without_reflow()
+                .is_some_and(|style| element_has_explicit_display_none(elem, &style))
+        })
+    })
 }
 
 /// Inserts [opaque_node] into [rooted_nodes], if it isn't already present. This should be

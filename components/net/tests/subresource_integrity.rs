@@ -88,3 +88,48 @@ fn test_response_integrity_invalid() {
     *response.body.lock() = ResponseBody::Done(response_body);
     assert!(!is_response_integrity_valid(integrity_metadata, &response));
 }
+
+#[test]
+fn test_response_integrity_base64_variants_and_empty_body() {
+    let url: ServoUrl = ServoUrl::parse("http://servo.org").unwrap();
+    let response: Response = Response::new(
+        url.clone(),
+        ResourceFetchTiming::new(ResourceTimingType::Navigation),
+    );
+    *response.body.lock() = ResponseBody::Done(b"top".to_vec());
+
+    // Standard base64 (padded and unpadded)
+    assert!(is_response_integrity_valid(
+        "sha512-D6yns0qxG0E7+TwkevZ4Jt5t7Iy3ugmAajG/dlf6Pado1JqTyneKXICDiqFIkLMRExgtvg8PlxbKTkYfRejSOg==",
+        &response,
+    ));
+    assert!(is_response_integrity_valid(
+        "sha512-D6yns0qxG0E7+TwkevZ4Jt5t7Iy3ugmAajG/dlf6Pado1JqTyneKXICDiqFIkLMRExgtvg8PlxbKTkYfRejSOg",
+        &response,
+    ));
+    // URL-safe base64 with `-` and `_` (padded and unpadded)
+    assert!(is_response_integrity_valid(
+        "sha512-D6yns0qxG0E7-TwkevZ4Jt5t7Iy3ugmAajG_dlf6Pado1JqTyneKXICDiqFIkLMRExgtvg8PlxbKTkYfRejSOg==",
+        &response,
+    ));
+    assert!(is_response_integrity_valid(
+        "sha512-D6yns0qxG0E7-TwkevZ4Jt5t7Iy3ugmAajG_dlf6Pado1JqTyneKXICDiqFIkLMRExgtvg8PlxbKTkYfRejSOg",
+        &response,
+    ));
+    // Mixed standard `+` and url-safe `_` must fail
+    assert!(!is_response_integrity_valid(
+        "sha512-D6yns0qxG0E7+TwkevZ4Jt5t7Iy3ugmAajG_dlf6Pado1JqTyneKXICDiqFIkLMRExgtvg8PlxbKTkYfRejSOg==",
+        &response,
+    ));
+
+    // Empty null-body response must fail non-empty digest without panicking
+    let empty_response: Response = Response::new(
+        url,
+        ResourceFetchTiming::new(ResourceTimingType::Navigation),
+    );
+    *empty_response.body.lock() = ResponseBody::Empty;
+    assert!(!is_response_integrity_valid(
+        "sha512-D6yns0qxG0E7+TwkevZ4Jt5t7Iy3ugmAajG/dlf6Pado1JqTyneKXICDiqFIkLMRExgtvg8PlxbKTkYfRejSOg==",
+        &empty_response,
+    ));
+}

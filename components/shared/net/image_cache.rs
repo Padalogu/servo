@@ -52,11 +52,20 @@ pub enum Image {
     Vector(VectorImage),
 }
 
+#[derive(Clone, Copy, Debug, Default, Deserialize, MallocSizeOf, PartialEq, Serialize)]
+pub struct VectorIntrinsicSize {
+    pub width: Option<f32>,
+    pub height: Option<f32>,
+    pub aspect_ratio: Option<f32>,
+}
+
 #[derive(Clone, Debug, Deserialize, MallocSizeOf, Serialize)]
 pub struct VectorImage {
     pub id: VectorImageId,
     pub svg_id: Option<Uuid>,
     pub metadata: ImageMetadata,
+    #[serde(default)]
+    pub intrinsic_size: VectorIntrinsicSize,
     pub cors_status: CorsStatus,
     pub load_time: Option<CrossProcessInstant>,
 }

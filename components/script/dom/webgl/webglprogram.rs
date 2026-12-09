@@ -23,6 +23,7 @@ use crate::dom::bindings::inheritance::Castable;
 use crate::dom::bindings::reflector::DomGlobal;
 use crate::dom::bindings::root::{DomRoot, MutNullableDom};
 use crate::dom::bindings::str::DOMString;
+use crate::dom::webgl::vertexarrayobject::matrix_attribute_columns;
 use crate::dom::webgl::webglactiveinfo::WebGLActiveInfo;
 use crate::dom::webgl::webglobject::WebGLObject;
 use crate::dom::webgl::webglrenderingcontext::{Operation, WebGLRenderingContext};
@@ -323,16 +324,14 @@ impl WebGLProgram {
                 let Some(location) = active_attrib.location else {
                     continue;
                 };
-                let columns = match active_attrib.type_ {
-                    constants::FLOAT_MAT2 => 2,
-                    constants::FLOAT_MAT3 => 3,
-                    constants::FLOAT_MAT4 => 4,
-                    _ => 1,
-                };
+                let columns = matrix_attribute_columns(active_attrib.type_);
                 assert!(used_names.insert(&*active_attrib.name));
                 for column in 0..columns {
                     // https://www.khronos.org/registry/webgl/specs/latest/1.0/#6.31
-                    if !used_locs.insert(location + column) {
+                    let Some(slot) = location.checked_add(column) else {
+                        return Ok(());
+                    };
+                    if !used_locs.insert(slot) {
                         return Ok(());
                     }
                 }

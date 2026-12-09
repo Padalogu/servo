@@ -9,6 +9,7 @@ use std::collections::hash_map::Entry;
 use dom_struct::dom_struct;
 use html5ever::serialize::TraversalScope;
 use js::context::{JSContext, NoGC};
+use layout_api::QueryMsg;
 use script_bindings::cell::{DomRefCell, RefMut};
 use script_bindings::dom::UnrootedDom;
 use script_bindings::domstring::TracedDOMString;
@@ -25,8 +26,6 @@ use stylo_atoms::Atom;
 use crate::conversions::Convert;
 use crate::css::stylesheet_set::StylesheetSetRef;
 use crate::dom::animation::Animation;
-use crate::dom::animationtimeline::AnimationTimeline;
-use crate::dom::bindings::codegen::Bindings::DocumentBinding::DocumentMethods;
 use crate::dom::bindings::codegen::Bindings::ElementBinding::GetHTMLOptions;
 use crate::dom::bindings::codegen::Bindings::HTMLSlotElementBinding::HTMLSlotElement_Binding::HTMLSlotElementMethods;
 use crate::dom::bindings::codegen::Bindings::SanitizerBinding::{
@@ -218,30 +217,36 @@ impl ShadowRoot {
         owner_node: &Element,
         sheet: Arc<Stylesheet>,
     ) {
-        let stylesheets = &mut self.author_styles.borrow_mut().stylesheets;
+        {
+            let stylesheets = &mut self.author_styles.borrow_mut().stylesheets;
 
-        // FIXME(stevennovaryo): This is almost identical with the one in Document::add_stylesheet.
-        let insertion_point = stylesheets
-            .iter()
-            .find(|sheet_in_shadow| {
-                match &sheet_in_shadow.owner {
-                    StylesheetSource::Element(other_node) => owner_node
-                        .upcast::<Node>()
-                        .is_before(no_gc, other_node.upcast()),
-                    // Non-constructed stylesheet should be ordered before the
-                    // constructed ones.
-                    StylesheetSource::Constructed(_) => true,
-                }
-            })
-            .cloned();
+            // FIXME(stevennovaryo): This is almost identical with the one in Document::add_stylesheet.
+            let insertion_point = stylesheets
+                .iter()
+                .find(|sheet_in_shadow| {
+                    match &sheet_in_shadow.owner {
+                        StylesheetSource::Element(other_node) => owner_node
+                            .upcast::<Node>()
+                            .is_before(no_gc, other_node.upcast()),
+                        // Non-constructed stylesheet should be ordered before the
+                        // constructed ones.
+                        StylesheetSource::Constructed(_) => true,
+                    }
+                })
+                .cloned();
 
-        DocumentOrShadowRoot::add_stylesheet(
-            StylesheetSource::Element(Dom::from_ref(owner_node)),
-            StylesheetSetRef::Author(stylesheets),
-            sheet,
-            insertion_point,
-            self.document.style_shared_author_lock(),
-        );
+            DocumentOrShadowRoot::add_stylesheet(
+                StylesheetSource::Element(Dom::from_ref(owner_node)),
+                StylesheetSetRef::Author(stylesheets),
+                sheet,
+                insertion_point,
+                self.document.style_shared_author_lock(),
+            );
+        }
+
+        if self.upcast::<Node>().is_connected() {
+            self.invalidate_stylesheets(no_gc);
+        }
     }
 
     /// Append a constructed stylesheet to the back of shadow root stylesheet set.
@@ -270,7 +275,8 @@ impl ShadowRoot {
             owner,
             s,
             StylesheetSetRef::Author(&mut self.author_styles.borrow_mut().stylesheets),
-        )
+        );
+        self.document.invalidate_shadow_roots_stylesheets();
     }
 
     pub(crate) fn invalidate_stylesheets(&self, no_gc: &NoGC) {
@@ -631,11 +637,12 @@ impl ShadowRootMethods<crate::DomTypeHolder> for ShadowRoot {
     }
 
     /// <https://drafts.csswg.org/web-animations-1/#dom-documentorshadowroot-getanimations>
-    fn GetAnimations(&self) -> Vec<DomRoot<Animation>> {
+    fn GetAnimations(&self, cx: &mut JSContext) -> Vec<DomRoot<Animation>> {
         self.document
-            .Timeline()
-            .upcast::<AnimationTimeline>()
-            .animations_for_shadow_root(self)
+            .window()
+            .layout_reflow(cx, QueryMsg::StyleQuery);
+        self.document.sync_css_animations_if_active(cx, true);
+        self.document.web_animations_for_shadow_root(self)
     }
 
     /// <https://w3c.github.io/selection-api/#dom-documentorshadowroot-getselection>

@@ -33,10 +33,9 @@ use net_traits::blob_url_store::UrlWithBlobClaim;
 use net_traits::fetch::fetch_controller::FetchController;
 use net_traits::fetch::headers::extract_mime_type_as_dataurl_mime;
 use net_traits::http_status::HttpStatus;
-use net_traits::request::{CredentialsMode, Referrer, RequestBuilder, RequestId, RequestMode};
+use net_traits::request::{CredentialsMode, RequestBuilder, RequestId, RequestMode};
 use net_traits::{
-    FetchMetadata, FilteredMetadata, NetworkError, ReferrerPolicy, ResourceFetchTiming,
-    trim_http_whitespace,
+    FetchMetadata, FilteredMetadata, NetworkError, ResourceFetchTiming, trim_http_whitespace,
 };
 use script_bindings::cell::DomRefCell;
 use script_bindings::num::Finite;
@@ -61,7 +60,7 @@ use crate::dom::bindings::refcounted::Trusted;
 use crate::dom::bindings::reflector::DomGlobal;
 use crate::dom::bindings::root::{Dom, DomRoot, MutNullableDom};
 use crate::dom::bindings::str::{ByteString, DOMString, USVString, is_token};
-use crate::dom::blob::{Blob, normalize_type_string};
+use crate::dom::blob::Blob;
 use crate::dom::csp::{GlobalCspReporting, Violation};
 use crate::dom::document::{Document, HasBrowsingContext, IsHTMLDocument};
 use crate::dom::event::{Event, EventBubbles, EventCancelable};
@@ -249,15 +248,11 @@ pub(crate) struct XMLHttpRequest {
     generation_id: Cell<GenerationId>,
     response_status: Cell<Result<(), ()>>,
     #[no_trace]
-    referrer: Referrer,
-    #[no_trace]
-    referrer_policy: ReferrerPolicy,
-    #[no_trace]
     controller: DomRefCell<FetchController>,
 }
 
 impl XMLHttpRequest {
-    fn new_inherited(global: &GlobalScope, upload: &XMLHttpRequestUpload) -> XMLHttpRequest {
+    fn new_inherited(upload: &XMLHttpRequestUpload) -> XMLHttpRequest {
         XMLHttpRequest {
             eventtarget: XMLHttpRequestEventTarget::new_inherited(),
             ready_state: Cell::new(XMLHttpRequestState::Unsent),
@@ -288,8 +283,6 @@ impl XMLHttpRequest {
             fetch_time: Cell::new(Instant::now()),
             generation_id: Cell::new(GenerationId(0)),
             response_status: Cell::new(Ok(())),
-            referrer: global.get_referrer(),
-            referrer_policy: global.get_referrer_policy(),
             controller: DomRefCell::new(Default::default()),
         }
     }
@@ -302,7 +295,7 @@ impl XMLHttpRequest {
         let upload = XMLHttpRequestUpload::new(cx, global);
         reflect_dom_object_with_proto(
             cx,
-            Box::new(XMLHttpRequest::new_inherited(global, &upload)),
+            Box::new(XMLHttpRequest::new_inherited(&upload)),
             global,
             proto,
         )
@@ -743,7 +736,6 @@ impl XMLHttpRequestMethods<crate::DomTypeHolder> for XMLHttpRequest {
         }
 
         // Step 6
-        // TODO - set referrer_policy/referrer_url in request
         let credentials_mode = if self.with_credentials.get() {
             CredentialsMode::Include
         } else {
@@ -757,7 +749,7 @@ impl XMLHttpRequestMethods<crate::DomTypeHolder> for XMLHttpRequest {
         };
 
         let global = self.global();
-        let mut request = RequestBuilder::new(global.webview_id(), url, self.referrer.clone())
+        let mut request = RequestBuilder::new(global.webview_id(), url, global.get_referrer())
             .method(self.request_method.borrow().clone())
             .headers((*self.request_headers.borrow()).clone())
             .unsafe_request(true)
@@ -769,7 +761,7 @@ impl XMLHttpRequestMethods<crate::DomTypeHolder> for XMLHttpRequest {
             .credentials_mode(credentials_mode)
             .use_url_credentials(use_url_credentials)
             .with_global_scope(&global)
-            .referrer_policy(self.referrer_policy);
+            .referrer_policy(global.get_referrer_policy());
 
         // step 4 (second half)
         if let Some(content_type) = content_type {
@@ -869,6 +861,7 @@ impl XMLHttpRequestMethods<crate::DomTypeHolder> for XMLHttpRequest {
             self.change_ready_state(cx, XMLHttpRequestState::Unsent);
             self.response_status.set(Err(()));
             *self.status.safe_borrow_mut(cx.no_gc()) = HttpStatus::new_error();
+            self.response_url.safe_borrow_mut(cx.no_gc()).clear();
             self.response.safe_borrow_mut(cx.no_gc()).clear();
             self.response_headers.safe_borrow_mut(cx.no_gc()).clear();
         }
@@ -894,48 +887,37 @@ impl XMLHttpRequestMethods<crate::DomTypeHolder> for XMLHttpRequest {
         let headers = self.filter_response_headers();
         // > All custom header names are lower cased upon conversion to a HeaderName value.
         // https://docs.rs/http/latest/http/header/struct.HeaderName.html#representation
-        let headers = headers.get_all(HeaderName::from_str(name.as_str()?).ok()?);
-        let mut first = true;
-        let s = headers.iter().fold(Vec::new(), |mut vec, value| {
-            if !first {
-                vec.extend(", ".as_bytes());
-            }
-            if let Ok(v) = str::from_utf8(value.as_bytes()).map(|s| s.trim().as_bytes()) {
-                vec.extend(v);
-                first = false;
-            }
-            vec
-        });
-
-        // There was no header with that name so we never got to change that value
-        if first {
-            None
-        } else {
-            Some(ByteString::new(s))
-        }
+        let header_name = HeaderName::from_str(name.as_str()?).ok()?;
+        let mut values = headers.get_all(header_name).iter().peekable();
+        values.peek()?;
+        let combined = values
+            .map(|value| value.as_bytes())
+            .collect::<Vec<&[u8]>>()
+            .join(&[0x2C, 0x20][..]);
+        Some(ByteString::new(combined))
     }
 
     /// <https://xhr.spec.whatwg.org/#the-getallresponseheaders()-method>
     fn GetAllResponseHeaders(&self) -> ByteString {
         let headers = self.filter_response_headers();
-        let keys = headers.keys();
-        let v = keys.fold(Vec::new(), |mut vec, k| {
-            let values = headers.get_all(k);
-            vec.extend(k.as_str().as_bytes());
-            vec.extend(": ".as_bytes());
+        let mut names: Vec<&HeaderName> = headers.keys().collect();
+        names.sort_by(|a, b| a.as_str().cmp(b.as_str()));
+        let mut out = Vec::new();
+        for name in names {
+            out.extend(name.as_str().as_bytes());
+            out.extend(b": ");
             let mut first = true;
-            for value in values {
+            for value in headers.get_all(name) {
                 if !first {
-                    vec.extend(", ".as_bytes());
-                    first = false;
+                    out.extend(b", ");
                 }
-                vec.extend(value.as_bytes());
+                first = false;
+                out.extend(value.as_bytes());
             }
-            vec.extend("\r\n".as_bytes());
-            vec
-        });
+            out.extend(b"\r\n");
+        }
 
-        ByteString::new(v)
+        ByteString::new(out)
     }
 
     /// <https://xhr.spec.whatwg.org/#the-overridemimetype()-method>
@@ -1263,6 +1245,7 @@ impl XMLHttpRequest {
                 self.discard_subsequent_responses();
                 self.send_flag.set(false);
                 *self.status.safe_borrow_mut(cx.no_gc()) = HttpStatus::new_error();
+                self.response_url.safe_borrow_mut(cx.no_gc()).clear();
                 self.response_headers.safe_borrow_mut(cx.no_gc()).clear();
                 // XXXManishearth set response to NetworkError
                 self.change_ready_state(cx, XMLHttpRequestState::Done);
@@ -1400,8 +1383,8 @@ impl XMLHttpRequest {
         if let Some(response) = self.response_blob.get() {
             return response;
         }
-        // Step 2
-        let mime = normalize_type_string(&self.final_mime_type().to_string());
+        // Step 2: serialized final MIME type (preserving parameter value case and quoted tokens).
+        let mime = self.final_mime_type().to_string();
 
         // Step 3, 4
         let bytes = self.response.borrow().to_vec();
@@ -1482,12 +1465,9 @@ impl XMLHttpRequest {
             // return null. [HTML]
             //
             // TODO: The spec seems to suggest the charset should come from the XML parser here.
-            temp_doc = self.handle_xml(cx);
+            temp_doc = self.handle_xml(cx)?;
             charset = self.final_charset();
 
-            // Not sure it the parser should throw an error for this case
-            // The specification does not indicates this test,
-            // but for now we check the document has no child nodes
             let has_no_child_nodes = temp_doc.upcast::<Node>().children().next().is_none();
             if has_no_child_nodes {
                 return None;
@@ -1566,11 +1546,14 @@ impl XMLHttpRequest {
         document
     }
 
-    fn handle_xml(&self, cx: &mut JSContext) -> DomRoot<Document> {
+    fn handle_xml(&self, cx: &mut JSContext) -> Option<DomRoot<Document>> {
         let charset = self.final_charset().unwrap_or(UTF_8);
         let wr = self.global();
         let response = self.response.borrow();
         let (decoded, _, _) = charset.decode(&response);
+        if !is_well_formed_xml(&decoded) {
+            return None;
+        }
         let document = self.new_doc(cx, IsHTMLDocument::NonHTMLDocument);
         // TODO: Disable scripting while parsing
         ServoParser::parse_xml_document(
@@ -1580,7 +1563,7 @@ impl XMLHttpRequest {
             wr.get_url(),
             None,
         );
-        document
+        Some(document)
     }
 
     fn new_doc(&self, cx: &mut JSContext, is_html_document: IsHTMLDocument) -> DomRoot<Document> {
@@ -1849,4 +1832,272 @@ pub(crate) fn is_field_value(slice: &[u8]) -> bool {
             _ => false, // Previous character was a CR/LF but not part of the [CRLF] (SP|HT) rule
         }
     })
+}
+
+fn is_xml_ws(b: u8) -> bool {
+    matches!(b, b' ' | b'\t' | b'\r' | b'\n')
+}
+
+fn is_xml_name_start(c: char) -> bool {
+    !c.is_ascii_digit() &&
+        !c.is_ascii_whitespace() &&
+        !matches!(
+            c,
+            '-' | '.' | '<' | '>' | '&' | '=' | '?' | '!' | '/' | '"' | '\'' | ';'
+        )
+}
+
+fn is_xml_name_char(c: char) -> bool {
+    !c.is_ascii_whitespace() &&
+        !matches!(
+            c,
+            '<' | '>' | '&' | '=' | '?' | '!' | '/' | '"' | '\'' | ';'
+        )
+}
+
+fn scan_xml_name(s: &str) -> Option<(&str, usize)> {
+    let mut chars = s.char_indices();
+    let (_, first) = chars.next()?;
+    if !is_xml_name_start(first) {
+        return None;
+    }
+    let mut end = s.len();
+    for (idx, ch) in chars {
+        if !is_xml_name_char(ch) {
+            end = idx;
+            break;
+        }
+    }
+    Some((&s[..end], end))
+}
+
+fn skip_xml_ws(s: &str, i: &mut usize) -> bool {
+    let start = *i;
+    let bytes = s.as_bytes();
+    while *i < bytes.len() && is_xml_ws(bytes[*i]) {
+        *i += 1;
+    }
+    *i > start
+}
+
+fn validate_xml_reference(s: &str) -> Option<usize> {
+    // `s` starts immediately after '&'
+    let semi = s.find(';')?;
+    let body = &s[..semi];
+    if body.is_empty() {
+        return None;
+    }
+    if let Some(hex) = body.strip_prefix("#x") {
+        if hex.is_empty() || !hex.bytes().all(|b| b.is_ascii_hexdigit()) {
+            return None;
+        }
+        return u32::from_str_radix(hex, 16).ok().map(|_| semi + 1);
+    }
+    if let Some(dec) = body.strip_prefix('#') {
+        if dec.is_empty() || !dec.bytes().all(|b| b.is_ascii_digit()) {
+            return None;
+        }
+        return dec.parse::<u32>().ok().map(|_| semi + 1);
+    }
+    let (name, len) = scan_xml_name(body)?;
+    if name.len() != body.len() || len != body.len() {
+        return None;
+    }
+    Some(semi + 1)
+}
+
+/// Checks XML 1.0 syntactic well-formedness (tags, nesting, single root, CDATA, entity refs)
+/// so `responseXML` returns `null` for malformed XML documents.
+fn is_well_formed_xml(input: &str) -> bool {
+    let s = input.strip_prefix('\u{FEFF}').unwrap_or(input);
+    let bytes = s.as_bytes();
+    let mut i = 0;
+    let mut stack: Vec<&str> = Vec::new();
+    let mut saw_root = false;
+
+    while i < bytes.len() {
+        if s[i..].starts_with("<!--") {
+            let Some(end_rel) = s[i + 4..].find("-->") else {
+                return false;
+            };
+            if s[i + 4..i + 4 + end_rel].contains("--") {
+                return false;
+            }
+            i += 4 + end_rel + 3;
+        } else if s[i..].starts_with("<![CDATA[") {
+            if stack.is_empty() {
+                return false;
+            }
+            let Some(end_rel) = s[i + 9..].find("]]>") else {
+                return false;
+            };
+            i += 9 + end_rel + 3;
+        } else if s[i..].starts_with("<?") {
+            let Some(end_rel) = s[i + 2..].find("?>") else {
+                return false;
+            };
+            if scan_xml_name(&s[i + 2..i + 2 + end_rel]).is_none() {
+                return false;
+            }
+            i += 2 + end_rel + 2;
+        } else if s[i..].starts_with("<!DOCTYPE") &&
+            bytes.get(i + 9).is_some_and(|b| is_xml_ws(*b))
+        {
+            if !stack.is_empty() || saw_root {
+                return false;
+            }
+            i += 9;
+            let mut quote: Option<u8> = None;
+            let mut bracket_depth = 0usize;
+            let mut closed = false;
+            while i < bytes.len() {
+                let b = bytes[i];
+                if let Some(q) = quote {
+                    if b == q {
+                        quote = None;
+                    }
+                    i += 1;
+                } else if bracket_depth > 0 && bytes[i] == b'<' && s[i..].starts_with("<!--") {
+                    let Some(end_rel) = s[i + 4..].find("-->") else {
+                        return false;
+                    };
+                    i += 4 + end_rel + 3;
+                } else if b == b'"' || b == b'\'' {
+                    quote = Some(b);
+                    i += 1;
+                } else if b == b'[' {
+                    bracket_depth += 1;
+                    i += 1;
+                } else if b == b']' {
+                    bracket_depth = bracket_depth.saturating_sub(1);
+                    i += 1;
+                } else if b == b'>' && bracket_depth == 0 {
+                    i += 1;
+                    closed = true;
+                    break;
+                } else {
+                    i += 1;
+                }
+            }
+            if !closed {
+                return false;
+            }
+        } else if s[i..].starts_with("<!") {
+            return false;
+        } else if s[i..].starts_with("</") {
+            i += 2;
+            let Some((name, len)) = scan_xml_name(&s[i..]) else {
+                return false;
+            };
+            i += len;
+            skip_xml_ws(s, &mut i);
+            if bytes.get(i) != Some(&b'>') {
+                return false;
+            }
+            i += 1;
+            if stack.pop() != Some(name) {
+                return false;
+            }
+        } else if bytes[i] == b'<' {
+            if stack.is_empty() && saw_root {
+                return false;
+            }
+            i += 1;
+            let Some((name, len)) = scan_xml_name(&s[i..]) else {
+                return false;
+            };
+            i += len;
+            let mut seen_attrs: Vec<&str> = Vec::new();
+            loop {
+                let had_ws = skip_xml_ws(s, &mut i);
+                if s[i..].starts_with("/>") {
+                    if stack.is_empty() {
+                        saw_root = true;
+                    }
+                    i += 2;
+                    break;
+                }
+                if bytes.get(i) == Some(&b'>') {
+                    if stack.is_empty() {
+                        saw_root = true;
+                    }
+                    stack.push(name);
+                    i += 1;
+                    break;
+                }
+                if !had_ws {
+                    return false;
+                }
+                let Some((attr_name, attr_len)) = scan_xml_name(&s[i..]) else {
+                    return false;
+                };
+                if seen_attrs.contains(&attr_name) {
+                    return false;
+                }
+                seen_attrs.push(attr_name);
+                i += attr_len;
+                skip_xml_ws(s, &mut i);
+                if bytes.get(i) != Some(&b'=') {
+                    return false;
+                }
+                i += 1;
+                skip_xml_ws(s, &mut i);
+                let Some(&quote) = bytes.get(i) else {
+                    return false;
+                };
+                if quote != b'"' && quote != b'\'' {
+                    return false;
+                }
+                i += 1;
+                let mut closed = false;
+                while i < bytes.len() {
+                    let b = bytes[i];
+                    if b == quote {
+                        i += 1;
+                        closed = true;
+                        break;
+                    } else if b == b'<' {
+                        return false;
+                    } else if b == b'&' {
+                        let Some(ref_len) = validate_xml_reference(&s[i + 1..]) else {
+                            return false;
+                        };
+                        i += 1 + ref_len;
+                    } else {
+                        i += 1;
+                    }
+                }
+                if !closed {
+                    return false;
+                }
+                let next_ok = i < bytes.len() &&
+                    (is_xml_ws(bytes[i]) || bytes[i] == b'>' || s[i..].starts_with("/>"));
+                if !next_ok {
+                    return false;
+                }
+            }
+        } else if bytes[i] == b'&' {
+            if stack.is_empty() {
+                return false;
+            }
+            let Some(ref_len) = validate_xml_reference(&s[i + 1..]) else {
+                return false;
+            };
+            i += 1 + ref_len;
+        } else {
+            let next = s[i..]
+                .find(['<', '&'])
+                .map_or(bytes.len(), |rel| i + rel);
+            let chunk = &s[i..next];
+            if chunk.contains("]]>") {
+                return false;
+            }
+            if stack.is_empty() && chunk.bytes().any(|b| !is_xml_ws(b)) {
+                return false;
+            }
+            i = next;
+        }
+    }
+
+    saw_root && stack.is_empty()
 }

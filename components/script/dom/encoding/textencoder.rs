@@ -14,7 +14,9 @@ use js::typedarray::HeapUint8Array;
 use script_bindings::reflector::{Reflector, reflect_dom_object_with_proto};
 use script_bindings::trace::RootedTraceableBox;
 
-use crate::dom::bindings::buffer_source::create_buffer_source;
+use crate::dom::bindings::buffer_source::{
+    create_buffer_source, encode_into_allow_shared_uint8_array,
+};
 use crate::dom::bindings::codegen::Bindings::TextEncoderBinding::{
     TextEncoderEncodeIntoResult, TextEncoderMethods,
 };
@@ -74,49 +76,13 @@ impl TextEncoderMethods<crate::DomTypeHolder> for TextEncoder {
         &self,
         no_gc: &NoGC,
         source: USVString,
-        mut destination: CustomAutoRooterGuard<typedarray::Uint8Array>,
+        destination: CustomAutoRooterGuard<typedarray::Uint8Array>,
     ) -> TextEncoderEncodeIntoResult {
-        let dest = destination.as_mut_slice_safe(no_gc).unwrap_or(&mut []);
-
-        let available = dest.len();
-
-        // Bail out if the destination has no space available.
-        if available == 0 {
-            return TextEncoderEncodeIntoResult {
-                read: Some(0),
-                written: Some(0),
-            };
-        }
-
-        let mut read = 0;
-        let mut written = 0;
-
-        // Step 3, 4, 5, 6
-        // Turn the source into a queue of scalar values.
-        // Iterate over the source values.
-        for result in source.0.chars() {
-            let utf8_len = result.len_utf8();
-            if available - written >= utf8_len {
-                // Step 6.4.1
-                // If destination’s byte length − written is greater than or equal to the number of bytes in result
-                read += if result > '\u{FFFF}' { 2 } else { 1 };
-
-                // Write the bytes in result into destination, with startingOffset set to written.
-                let target = &mut dest[written..written + utf8_len];
-                result.encode_utf8(target);
-
-                // Increment written by the number of bytes in result.
-                written += utf8_len;
-            } else {
-                // Step 6.4.2
-                // Bail out when destination buffer is full.
-                break;
-            }
-        }
+        let (read, written) = encode_into_allow_shared_uint8_array(&destination, no_gc, &source.0);
 
         TextEncoderEncodeIntoResult {
             read: Some(read),
-            written: Some(written as _),
+            written: Some(written),
         }
     }
 }

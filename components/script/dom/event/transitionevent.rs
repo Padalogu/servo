@@ -9,6 +9,7 @@ use script_bindings::domstring::TracedDOMString;
 use script_bindings::reflector::reflect_dom_object_with_proto;
 use stylo_atoms::Atom;
 
+use crate::dom::animations::animation::Animation;
 use crate::dom::bindings::codegen::Bindings::EventBinding::EventMethods;
 use crate::dom::bindings::codegen::Bindings::TransitionEventBinding::{
     TransitionEventInit, TransitionEventMethods,
@@ -16,7 +17,7 @@ use crate::dom::bindings::codegen::Bindings::TransitionEventBinding::{
 use crate::dom::bindings::error::Fallible;
 use crate::dom::bindings::inheritance::Castable;
 use crate::dom::bindings::num::Finite;
-use crate::dom::bindings::root::DomRoot;
+use crate::dom::bindings::root::{DomRoot, MutNullableDom};
 use crate::dom::bindings::str::DOMString;
 use crate::dom::event::Event;
 use crate::dom::window::Window;
@@ -28,6 +29,7 @@ pub(crate) struct TransitionEvent {
     property_name: Atom,
     elapsed_time: Finite<f32>,
     pseudo_element: TracedDOMString,
+    animation: MutNullableDom<Animation>,
 }
 
 impl TransitionEvent {
@@ -37,6 +39,7 @@ impl TransitionEvent {
             property_name: Atom::from(init.propertyName.clone()),
             elapsed_time: init.elapsedTime,
             pseudo_element: init.pseudoElement.clone().traced(),
+            animation: MutNullableDom::new(init.animation.as_deref()),
         }
     }
 
@@ -101,6 +104,11 @@ impl TransitionEventMethods<crate::DomTypeHolder> for TransitionEvent {
     /// <https://drafts.csswg.org/css-transitions/#Events-TransitionEvent-pseudoElement>
     fn PseudoElement(&self) -> DOMString {
         self.pseudo_element.clone().root()
+    }
+
+    /// <https://drafts.csswg.org/css-transitions-2/#dom-transitionevent-animation>
+    fn GetAnimation(&self) -> Option<DomRoot<Animation>> {
+        self.animation.get()
     }
 
     /// <https://dom.spec.whatwg.org/#dom-event-istrusted>

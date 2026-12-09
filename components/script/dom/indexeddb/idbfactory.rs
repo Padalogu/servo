@@ -344,8 +344,9 @@ impl IDBFactory {
                 };
                 let connection = request.connection();
 
-                // Step 10.2: fire a version change event named versionchange at entry with db’s version and version.
-                connection.dispatch_versionchange(cx, old_version, Some(version));
+                // Step 10.2 / Delete Step 6: fire a version change event named versionchange
+                // at entry with db’s version and version (null for delete).
+                connection.dispatch_versionchange(cx, old_version, version);
 
                 // Step 10.3: Wait for all of the events to be fired.
                 // Note: backend is at this step; sending a message to continue algo there.
@@ -377,7 +378,7 @@ impl IDBFactory {
                 };
 
                 // Step 10.4: fire a version change event named blocked at request with db’s version and version.
-                request.dispatch_blocked(cx, old_version, Some(version));
+                request.dispatch_blocked(cx, old_version, version);
             },
             ConnectionMsg::TxnMaybeCommit { db_name, txn } => {
                 let factory = Trusted::new(self);

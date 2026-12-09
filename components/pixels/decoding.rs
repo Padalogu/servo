@@ -16,7 +16,7 @@ use image::{
 use log::debug;
 
 use crate::{
-    CorsStatus, ImageFrame, ImageMetadata, PixelFormat, RasterImage, Repeat,
+    CorsStatus, ImageFrame, ImageMetadata, PixelFormat, RasterImage, Repeat, SnapshotColorSpace,
     rgba8_premultiply_inplace,
 };
 
@@ -253,10 +253,115 @@ impl<'a> ServoImageDecoder<'a> for DefaultImageDecoder<'a> {
     }
 }
 
+fn parse_icc_xyz_tag(icc: &[u8], toff: usize, tlen: usize) -> Option<[f32; 3]> {
+    if tlen < 20 || !toff.checked_add(20).is_some_and(|end| end <= icc.len()) {
+        return None;
+    }
+    if &icc[toff..toff + 4] != b"XYZ " {
+        return None;
+    }
+    let read_fixed = |offset: usize| -> f32 {
+        i32::from_be_bytes([
+            icc[offset],
+            icc[offset + 1],
+            icc[offset + 2],
+            icc[offset + 3],
+        ]) as f32 /
+            65536.0
+    };
+    Some([
+        read_fixed(toff + 8),
+        read_fixed(toff + 12),
+        read_fixed(toff + 16),
+    ])
+}
+
+fn detect_color_space_from_icc(icc: Option<&[u8]>) -> SnapshotColorSpace {
+    let Some(icc) = icc else {
+        return SnapshotColorSpace::Srgb;
+    };
+    if icc.len() < 132 {
+        return SnapshotColorSpace::Srgb;
+    }
+
+    let tag_count =
+        (u32::from_be_bytes([icc[128], icc[129], icc[130], icc[131]]) as usize).min(256);
+    let mut r_xyz = None;
+    let mut g_xyz = None;
+    let mut b_xyz = None;
+
+    for i in 0..tag_count {
+        let off = 132 + i * 12;
+        if off + 12 > icc.len() {
+            break;
+        }
+        let sig = &icc[off..off + 4];
+        let toff =
+            u32::from_be_bytes([icc[off + 4], icc[off + 5], icc[off + 6], icc[off + 7]]) as usize;
+        let tlen =
+            u32::from_be_bytes([icc[off + 8], icc[off + 9], icc[off + 10], icc[off + 11]]) as usize;
+        match sig {
+            b"rXYZ" => r_xyz = parse_icc_xyz_tag(icc, toff, tlen),
+            b"gXYZ" => g_xyz = parse_icc_xyz_tag(icc, toff, tlen),
+            b"bXYZ" => b_xyz = parse_icc_xyz_tag(icc, toff, tlen),
+            _ => {},
+        }
+    }
+
+    let (Some(r), Some(g), Some(b)) = (r_xyz, g_xyz, b_xyz) else {
+        return SnapshotColorSpace::Srgb;
+    };
+    let actual = [r, g, b];
+
+    const TOLERANCE: f32 = 0.025;
+    const PROFILES: [([[f32; 3]; 3], SnapshotColorSpace); 3] = [
+        (
+            [
+                [0.5151, 0.2412, -0.0011],
+                [0.2920, 0.6922, 0.0419],
+                [0.1571, 0.0666, 0.7841],
+            ],
+            SnapshotColorSpace::DisplayP3,
+        ),
+        (
+            [
+                [0.6097, 0.3111, 0.0195],
+                [0.2053, 0.6257, 0.0609],
+                [0.1492, 0.0632, 0.7446],
+            ],
+            SnapshotColorSpace::A98Rgb,
+        ),
+        (
+            [
+                [0.6735, 0.2790, -0.0019],
+                [0.1657, 0.6753, 0.0300],
+                [0.1251, 0.0456, 0.7969],
+            ],
+            SnapshotColorSpace::Rec2020,
+        ),
+    ];
+
+    for (expected, cs) in PROFILES {
+        let matches = actual.iter().zip(expected.iter()).all(|(a_row, e_row)| {
+            a_row
+                .iter()
+                .zip(e_row.iter())
+                .all(|(a, e)| (*a - *e).abs() <= TOLERANCE)
+        });
+        if matches {
+            return cs;
+        }
+    }
+
+    SnapshotColorSpace::Srgb
+}
+
 pub(crate) fn decode_static_image(
     cors_status: CorsStatus,
     mut image_decoder: impl ImageDecoder,
 ) -> Option<RasterImage> {
+    let color_space =
+        detect_color_space_from_icc(image_decoder.icc_profile().ok().flatten().as_deref());
     let orientation = image_decoder.orientation();
 
     let Ok(mut dynamic_image) = DynamicImage::from_decoder(image_decoder) else {
@@ -294,6 +399,7 @@ pub(crate) fn decode_static_image(
         load_time: None,
         is_opaque,
         loop_count: None,
+        color_space,
     })
 }
 
@@ -376,5 +482,6 @@ where
         bytes: Arc::new(bytes),
         is_opaque,
         loop_count: Some(loop_count),
+        color_space: SnapshotColorSpace::Srgb,
     })
 }

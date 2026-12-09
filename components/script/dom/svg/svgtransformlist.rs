@@ -2,17 +2,17 @@
  * License, v. 2.0. If a copy of the MPL was not distributed with this
  * file, You can obtain one at https://mozilla.org/MPL/2.0/. */
 
+use std::cell::Cell;
+
 use dom_struct::dom_struct;
 use euclid::default::Transform2D;
 use html5ever::{LocalName, ns};
 use js::context::JSContext;
 use script_bindings::cell::DomRefCell;
-use script_bindings::num::Finite;
 use script_bindings::reflector::{Reflector, reflect_dom_object};
-use script_bindings::str::DOMString;
+use style::attr::AttrValue;
 
 use crate::dom::bindings::codegen::Bindings::DOMMatrixBinding::DOMMatrix2DInit;
-use crate::dom::bindings::codegen::Bindings::SVGTransformBinding::SVGTransformMethods;
 use crate::dom::bindings::codegen::Bindings::SVGTransformListBinding::SVGTransformListMethods;
 use crate::dom::bindings::error::{Error, ErrorResult, Fallible};
 use crate::dom::bindings::reflector::DomGlobal;
@@ -20,7 +20,7 @@ use crate::dom::bindings::root::{Dom, DomRoot};
 use crate::dom::dommatrixreadonly::dommatrix2dinit_to_matrix;
 use crate::dom::element::Element;
 use crate::dom::node::NodeTraits;
-use crate::dom::svg::svgtransform::SVGTransform;
+use crate::dom::svg::svgtransform::{ParsedTransform, SVGTransform};
 
 #[dom_struct]
 pub(crate) struct SVGTransformList {
@@ -29,117 +29,100 @@ pub(crate) struct SVGTransformList {
     #[no_trace]
     attr_name: LocalName,
     items: DomRefCell<Vec<Dom<SVGTransform>>>,
+    read_only: bool,
+    syncing: Cell<bool>,
 }
 
-fn parse_numbers(args: &str) -> Vec<f64> {
-    args.split(|c: char| c.is_ascii_whitespace() || c == ',')
-        .filter(|tok| !tok.is_empty())
-        .filter_map(|tok| tok.parse::<f64>().ok().filter(|v| v.is_finite()))
-        .collect()
+fn parse_numbers(args: &str) -> Option<Vec<f64>> {
+    let trimmed = args.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let mut out = Vec::new();
+    for part in trimmed.split(',') {
+        let part = part.trim();
+        if part.is_empty() {
+            return None;
+        }
+        for tok in part.split_ascii_whitespace() {
+            let v = tok.parse::<f64>().ok().filter(|v| v.is_finite())?;
+            out.push(v);
+        }
+    }
+    Some(out)
 }
 
-fn parse_transform_attribute(
-    cx: &mut JSContext,
+pub(crate) fn parse_transform_attribute(
     owner: &Element,
     attr_name: &LocalName,
-) -> Vec<DomRoot<SVGTransform>> {
-    let raw = owner.get_string_attribute(attr_name);
-    let text = raw.str();
-    let global = owner.owner_window();
-    let global = global.as_global_scope();
+) -> Vec<ParsedTransform> {
+    let raw = owner
+        .get_attribute_string_value_with_namespace(&ns!(), attr_name)
+        .unwrap_or_default();
     let mut out = Vec::new();
-    let mut rest = text.trim();
+    let mut rest = raw.trim();
+    if rest.is_empty() || rest == "none" {
+        return out;
+    }
 
+    let mut first = true;
     while !rest.is_empty() {
+        if !first && let Some(after_comma) = rest.strip_prefix(',') {
+            rest = after_comma.trim_start();
+            if rest.is_empty() {
+                return Vec::new();
+            }
+        }
+        first = false;
+
         let Some(open) = rest.find('(') else {
-            break;
+            return Vec::new();
         };
         let Some(close_rel) = rest[open + 1..].find(')') else {
-            break;
+            return Vec::new();
         };
-        let name = rest[..open].trim().trim_start_matches(',');
+        let name = rest[..open].trim_end();
         let args = &rest[open + 1..open + 1 + close_rel];
-        let nums = parse_numbers(args);
+        let Some(nums) = parse_numbers(args) else {
+            return Vec::new();
+        };
 
-        let item = SVGTransform::new(cx, global);
-        let mut parsed = true;
-        match name {
-            "translate" if !nums.is_empty() => {
-                if let (Some(tx), Some(ty)) = (
-                    Finite::new(nums[0] as f32),
-                    Finite::new(*nums.get(1).unwrap_or(&0.0) as f32),
-                ) {
-                    SVGTransformMethods::<crate::DomTypeHolder>::SetTranslate(&*item, cx, tx, ty);
-                } else {
-                    parsed = false;
-                }
+        let parsed = match name {
+            "translate" if nums.len() == 1 || nums.len() == 2 => {
+                let tx = nums[0] as f32;
+                let ty = *nums.get(1).unwrap_or(&0.0) as f32;
+                (tx.is_finite() && ty.is_finite()).then(|| ParsedTransform::translate(tx, ty))
             },
-            "scale" if !nums.is_empty() => {
-                let sy_raw = *nums.get(1).unwrap_or(&nums[0]);
-                if let (Some(sx), Some(sy)) =
-                    (Finite::new(nums[0] as f32), Finite::new(sy_raw as f32))
-                {
-                    SVGTransformMethods::<crate::DomTypeHolder>::SetScale(&*item, cx, sx, sy);
-                } else {
-                    parsed = false;
-                }
+            "scale" if nums.len() == 1 || nums.len() == 2 => {
+                let sx = nums[0] as f32;
+                let sy = *nums.get(1).unwrap_or(&nums[0]) as f32;
+                (sx.is_finite() && sy.is_finite()).then(|| ParsedTransform::scale(sx, sy))
             },
-            "rotate" if !nums.is_empty() => {
-                let cx_raw = *nums.get(1).unwrap_or(&0.0);
-                let cy_raw = *nums.get(2).unwrap_or(&0.0);
-                if let (Some(a), Some(cx_f), Some(cy_f)) = (
-                    Finite::new(nums[0] as f32),
-                    Finite::new(cx_raw as f32),
-                    Finite::new(cy_raw as f32),
-                ) {
-                    SVGTransformMethods::<crate::DomTypeHolder>::SetRotate(
-                        &*item, cx, a, cx_f, cy_f,
-                    );
-                } else {
-                    parsed = false;
-                }
+            "rotate" if nums.len() == 1 || nums.len() == 3 => {
+                let a = nums[0] as f32;
+                let cx_f = *nums.get(1).unwrap_or(&0.0) as f32;
+                let cy_f = *nums.get(2).unwrap_or(&0.0) as f32;
+                (a.is_finite() && cx_f.is_finite() && cy_f.is_finite())
+                    .then(|| ParsedTransform::rotate(a, cx_f, cy_f))
             },
-            "skewX" if !nums.is_empty() => {
-                if let Some(a) = Finite::new(nums[0] as f32) {
-                    SVGTransformMethods::<crate::DomTypeHolder>::SetSkewX(&*item, cx, a);
-                } else {
-                    parsed = false;
-                }
+            "skewX" if nums.len() == 1 => {
+                let a = nums[0] as f32;
+                a.is_finite().then(|| ParsedTransform::skew_x(a))
             },
-            "skewY" if !nums.is_empty() => {
-                if let Some(a) = Finite::new(nums[0] as f32) {
-                    SVGTransformMethods::<crate::DomTypeHolder>::SetSkewY(&*item, cx, a);
-                } else {
-                    parsed = false;
-                }
+            "skewY" if nums.len() == 1 => {
+                let a = nums[0] as f32;
+                a.is_finite().then(|| ParsedTransform::skew_y(a))
             },
-            "matrix" if nums.len() >= 6 => {
-                let init = DOMMatrix2DInit {
-                    a: Some(nums[0]),
-                    b: Some(nums[1]),
-                    c: Some(nums[2]),
-                    d: Some(nums[3]),
-                    e: Some(nums[4]),
-                    f: Some(nums[5]),
-                    m11: None,
-                    m12: None,
-                    m21: None,
-                    m22: None,
-                    m41: None,
-                    m42: None,
-                };
-                if SVGTransformMethods::<crate::DomTypeHolder>::SetMatrix(&*item, cx, &init).is_err()
-                {
-                    parsed = false;
-                }
-            },
-            _ => {
-                parsed = false;
-            },
-        }
-        if parsed {
-            out.push(item);
-        }
+            "matrix" if nums.len() == 6 => Some(ParsedTransform::matrix(Transform2D::new(
+                nums[0], nums[1], nums[2], nums[3], nums[4], nums[5],
+            ))),
+            _ => None,
+        };
+
+        let Some(item) = parsed else {
+            return Vec::new();
+        };
+        out.push(item);
         rest = rest[open + 1 + close_rel + 1..].trim();
     }
 
@@ -151,24 +134,33 @@ impl SVGTransformList {
         owner: &Element,
         attr_name: LocalName,
         initial: Vec<DomRoot<SVGTransform>>,
+        read_only: bool,
     ) -> Self {
         Self {
             reflector_: Reflector::new(),
             owner: Dom::from_ref(owner),
             attr_name,
             items: DomRefCell::new(initial.iter().map(|i| Dom::from_ref(&**i)).collect()),
+            read_only,
+            syncing: Cell::new(false),
         }
     }
 
-    pub(crate) fn new(
+    fn new_with_read_only(
         cx: &mut JSContext,
         owner: &Element,
         attr_name: LocalName,
+        read_only: bool,
     ) -> DomRoot<Self> {
-        let initial = parse_transform_attribute(cx, owner, &attr_name);
+        let global = owner.owner_window();
+        let global = global.as_global_scope();
+        let initial: Vec<DomRoot<SVGTransform>> = parse_transform_attribute(owner, &attr_name)
+            .iter()
+            .map(|parsed| SVGTransform::new_from_parsed(cx, global, parsed))
+            .collect();
         let list = reflect_dom_object(
             cx,
-            Box::new(Self::new_inherited(owner, attr_name, initial)),
+            Box::new(Self::new_inherited(owner, attr_name, initial, read_only)),
             &*owner.owner_window(),
         );
         for item in list.items.borrow().iter() {
@@ -177,7 +169,77 @@ impl SVGTransformList {
         list
     }
 
+    pub(crate) fn new(cx: &mut JSContext, owner: &Element, attr_name: LocalName) -> DomRoot<Self> {
+        Self::new_with_read_only(cx, owner, attr_name, false)
+    }
+
+    pub(crate) fn new_readonly(
+        cx: &mut JSContext,
+        owner: &Element,
+        attr_name: LocalName,
+    ) -> DomRoot<Self> {
+        Self::new_with_read_only(cx, owner, attr_name, true)
+    }
+
+    pub(crate) fn is_read_only(&self) -> bool {
+        self.read_only
+    }
+
+    fn ensure_writable(&self) -> ErrorResult {
+        if self.read_only {
+            return Err(Error::NoModificationAllowed(None));
+        }
+        Ok(())
+    }
+
+    fn resolve_inserted_item(
+        &self,
+        cx: &mut JSContext,
+        new_item: &SVGTransform,
+    ) -> DomRoot<SVGTransform> {
+        if new_item.owner().is_some() {
+            SVGTransform::clone_detached(cx, &self.global(), new_item)
+        } else {
+            DomRoot::from_ref(new_item)
+        }
+    }
+
+    pub(crate) fn synchronize_from_attribute(&self, cx: &mut JSContext) {
+        if self.syncing.get() {
+            return;
+        }
+        let parsed = parse_transform_attribute(&self.owner, &self.attr_name);
+        let new_len = parsed.len();
+        let existing_len = {
+            let mut items = self.items.borrow_mut();
+            while items.len() > new_len {
+                if let Some(removed) = items.pop() {
+                    removed.set_owner(None);
+                }
+            }
+            for (item, val) in items.iter().zip(parsed.iter()) {
+                item.apply_parsed(val);
+            }
+            items.len()
+        };
+        if existing_len < new_len {
+            let global = self.global();
+            let added: Vec<DomRoot<SVGTransform>> = parsed[existing_len..]
+                .iter()
+                .map(|val| SVGTransform::new_from_parsed(cx, &global, val))
+                .collect();
+            let mut items = self.items.borrow_mut();
+            for item in added {
+                item.set_owner(Some(self));
+                items.push(Dom::from_ref(&*item));
+            }
+        }
+    }
+
     pub(crate) fn sync_attribute(&self, cx: &mut JSContext) {
+        if self.read_only {
+            return;
+        }
         let serialized = {
             let items = self.items.borrow();
             if items.is_empty() {
@@ -187,38 +249,23 @@ impl SVGTransformList {
                 Some(parts.join(" "))
             }
         };
+        self.syncing.set(true);
         match serialized {
             Some(value) => {
-                self.owner
-                    .set_string_attribute(cx, &self.attr_name, DOMString::from(value));
+                self.owner.set_attribute_with_namespace(
+                    cx,
+                    self.attr_name.clone(),
+                    AttrValue::String(value),
+                    self.attr_name.clone(),
+                    ns!(),
+                    None,
+                );
             },
             None => {
                 self.owner.remove_attribute(cx, &ns!(), &self.attr_name);
             },
         }
-    }
-
-    fn detach_from_previous_owner(&self, item: &SVGTransform) {
-        if let Some(prev_owner) = item.owner() {
-            if std::ptr::eq(&*prev_owner as *const Self, self as *const Self) {
-                let mut items = self.items.borrow_mut();
-                if let Some(pos) = items
-                    .iter()
-                    .position(|existing| std::ptr::eq(&**existing, item))
-                {
-                    items.remove(pos);
-                }
-            } else {
-                let mut prev_items = prev_owner.items.borrow_mut();
-                if let Some(pos) = prev_items
-                    .iter()
-                    .position(|existing| std::ptr::eq(&**existing, item))
-                {
-                    prev_items.remove(pos);
-                }
-            }
-            item.set_owner(None);
-        }
+        self.syncing.set(false);
     }
 
     fn clear_items(&self) {
@@ -242,6 +289,7 @@ impl SVGTransformListMethods<crate::DomTypeHolder> for SVGTransformList {
 
     /// <https://svgwg.org/svg2-draft/coords.html#__svg__SVGTransformList__clear>
     fn Clear(&self, cx: &mut JSContext) -> ErrorResult {
+        self.ensure_writable()?;
         self.clear_items();
         self.sync_attribute(cx);
         Ok(())
@@ -253,12 +301,13 @@ impl SVGTransformListMethods<crate::DomTypeHolder> for SVGTransformList {
         cx: &mut JSContext,
         new_item: &SVGTransform,
     ) -> Fallible<DomRoot<SVGTransform>> {
-        self.detach_from_previous_owner(new_item);
+        self.ensure_writable()?;
+        let item = self.resolve_inserted_item(cx, new_item);
         self.clear_items();
-        new_item.set_owner(Some(self));
-        self.items.borrow_mut().push(Dom::from_ref(new_item));
+        item.set_owner(Some(self));
+        self.items.borrow_mut().push(Dom::from_ref(&*item));
         self.sync_attribute(cx);
-        Ok(DomRoot::from_ref(new_item))
+        Ok(item)
     }
 
     /// <https://svgwg.org/svg2-draft/coords.html#__svg__SVGTransformList__getItem>
@@ -277,15 +326,16 @@ impl SVGTransformListMethods<crate::DomTypeHolder> for SVGTransformList {
         new_item: &SVGTransform,
         index: u32,
     ) -> Fallible<DomRoot<SVGTransform>> {
-        self.detach_from_previous_owner(new_item);
+        self.ensure_writable()?;
+        let item = self.resolve_inserted_item(cx, new_item);
         {
             let mut items = self.items.borrow_mut();
             let pos = (index as usize).min(items.len());
-            new_item.set_owner(Some(self));
-            items.insert(pos, Dom::from_ref(new_item));
+            item.set_owner(Some(self));
+            items.insert(pos, Dom::from_ref(&*item));
         }
         self.sync_attribute(cx);
-        Ok(DomRoot::from_ref(new_item))
+        Ok(item)
     }
 
     /// <https://svgwg.org/svg2-draft/coords.html#__svg__SVGTransformList__replaceItem>
@@ -295,29 +345,28 @@ impl SVGTransformListMethods<crate::DomTypeHolder> for SVGTransformList {
         new_item: &SVGTransform,
         index: u32,
     ) -> Fallible<DomRoot<SVGTransform>> {
+        self.ensure_writable()?;
         let len = self.items.borrow().len();
         if (index as usize) >= len {
             return Err(Error::IndexSize(None));
         }
-        self.detach_from_previous_owner(new_item);
+        let item = self.resolve_inserted_item(cx, new_item);
         {
             let mut items = self.items.borrow_mut();
-            let pos = (index as usize).min(items.len().saturating_sub(1));
-            if pos < items.len() {
-                items[pos].set_owner(None);
-                new_item.set_owner(Some(self));
-                items[pos] = Dom::from_ref(new_item);
-            } else {
-                new_item.set_owner(Some(self));
-                items.push(Dom::from_ref(new_item));
-            }
+            let Some(slot) = items.get_mut(index as usize) else {
+                return Err(Error::IndexSize(None));
+            };
+            slot.set_owner(None);
+            item.set_owner(Some(self));
+            *slot = Dom::from_ref(&*item);
         }
         self.sync_attribute(cx);
-        Ok(DomRoot::from_ref(new_item))
+        Ok(item)
     }
 
     /// <https://svgwg.org/svg2-draft/coords.html#__svg__SVGTransformList__removeItem>
     fn RemoveItem(&self, cx: &mut JSContext, index: u32) -> Fallible<DomRoot<SVGTransform>> {
+        self.ensure_writable()?;
         let removed = {
             let mut items = self.items.borrow_mut();
             if (index as usize) >= items.len() {
@@ -337,15 +386,21 @@ impl SVGTransformListMethods<crate::DomTypeHolder> for SVGTransformList {
         cx: &mut JSContext,
         new_item: &SVGTransform,
     ) -> Fallible<DomRoot<SVGTransform>> {
-        self.detach_from_previous_owner(new_item);
-        new_item.set_owner(Some(self));
-        self.items.borrow_mut().push(Dom::from_ref(new_item));
+        self.ensure_writable()?;
+        let item = self.resolve_inserted_item(cx, new_item);
+        item.set_owner(Some(self));
+        self.items.borrow_mut().push(Dom::from_ref(&*item));
         self.sync_attribute(cx);
-        Ok(DomRoot::from_ref(new_item))
+        Ok(item)
     }
 
     /// <https://svgwg.org/svg2-draft/coords.html#__svg__SVGTransformList__IndexedSetter>
-    fn IndexedSetter(&self, cx: &mut JSContext, index: u32, new_item: &SVGTransform) -> ErrorResult {
+    fn IndexedSetter(
+        &self,
+        cx: &mut JSContext,
+        index: u32,
+        new_item: &SVGTransform,
+    ) -> ErrorResult {
         self.ReplaceItem(cx, new_item, index).map(|_| ())
     }
 
@@ -365,6 +420,7 @@ impl SVGTransformListMethods<crate::DomTypeHolder> for SVGTransformList {
 
     /// <https://svgwg.org/svg2-draft/coords.html#__svg__SVGTransformList__consolidate>
     fn Consolidate(&self, cx: &mut JSContext) -> Fallible<Option<DomRoot<SVGTransform>>> {
+        self.ensure_writable()?;
         let matrices: Vec<[f64; 6]> = self
             .items
             .borrow()

@@ -494,6 +494,16 @@ impl IDBTransaction {
         self.pending_request_count.set(remaining);
     }
 
+    pub(crate) fn begin_internal_op(&self) {
+        self.pending_request_count
+            .set(self.pending_request_count.get() + 1);
+    }
+
+    pub(crate) fn finish_internal_op(&self, cx: &mut JSContext) {
+        self.request_finished();
+        self.maybe_commit(cx);
+    }
+
     pub(crate) fn initiate_abort(&self, cx: &mut JSContext, error: Error) {
         // https://w3c.github.io/IndexedDB/#transaction-lifetime
         // Step 4: An abort will also be initiated following a failed request that is not handled by script.

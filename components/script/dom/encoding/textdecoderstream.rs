@@ -6,15 +6,15 @@ use std::rc::Rc;
 
 use dom_struct::dom_struct;
 use encoding_rs::Encoding;
-use js::conversions::{FromJSValConvertible, ToJSValConvertible};
+use js::conversions::ToJSValConvertible;
 use js::jsval::UndefinedValue;
 use js::rust::{HandleObject as SafeHandleObject, HandleValue as SafeHandleValue};
 use script_bindings::reflector::{Reflector, reflect_dom_object_with_proto};
 
 use crate::DomTypes;
+use crate::dom::bindings::buffer_source::read_allow_shared_buffer_source;
 use crate::dom::bindings::codegen::Bindings::TextDecoderBinding;
 use crate::dom::bindings::codegen::Bindings::TextDecoderStreamBinding::TextDecoderStreamMethods;
-use crate::dom::bindings::codegen::UnionTypes::ArrayBufferViewOrArrayBuffer;
 use crate::dom::bindings::error::{Error, Fallible};
 use crate::dom::bindings::root::{Dom, DomRoot};
 use crate::dom::bindings::str::DOMString;
@@ -32,14 +32,6 @@ pub(crate) fn decode_and_enqueue_a_chunk(
     controller: &TransformStreamDefaultController,
 ) -> Fallible<()> {
     // Step 1. Let bufferSource be the result of converting chunk to an AllowSharedBufferSource.
-    let conversion_result =
-        ArrayBufferViewOrArrayBuffer::from_jsval(cx, chunk, ()).map_err(|_| {
-            Error::Type(c"Unable to convert chunk into ArrayBuffer or ArrayBufferView".to_owned())
-        })?;
-    let buffer_source = conversion_result.get_success_value().ok_or_else(|| {
-        Error::Type(c"Unable to convert chunk into ArrayBuffer or ArrayBufferView".to_owned())
-    })?;
-
     // Step 2. Push a copy of bufferSource to decoder’s I/O queue.
     // Step 3. Let output be the I/O queue of scalar values « end-of-queue ».
     // Step 4. While true:
@@ -50,7 +42,10 @@ pub(crate) fn decode_and_enqueue_a_chunk(
     // Step 4.3 Let result be the result of processing an item with item, decoder’s decoder,
     //      decoder’s I/O queue, output, and decoder’s error mode.
     // Step 4.4 If result is error, then throw a TypeError.
-    let output_chunk = decoder.decode(cx.no_gc(), Some(buffer_source), false)?;
+    let output_chunk = {
+        let buffer_bytes = read_allow_shared_buffer_source(chunk, cx.no_gc())?;
+        decoder.decode(Some(buffer_bytes.as_ref()), false)?
+    };
 
     // Step 4.2.2 If outputChunk is not the empty string, then enqueue
     //      outputChunk in decoder’s transform.
@@ -79,7 +74,7 @@ pub(crate) fn flush_and_enqueue(
     //      with decoder and output.
     // Step 2.3.3 Return.
     // Step 2.3.4 Otherwise, if result is error, throw a TypeError.
-    let output_chunk = decoder.decode(cx.no_gc(), None, true)?;
+    let output_chunk = decoder.decode(None, true)?;
 
     // Step 2.3.2 If outputChunk is not the empty string, then enqueue
     //      outputChunk in decoder’s transform.

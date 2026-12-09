@@ -15,6 +15,7 @@ interface Animation : EventTarget {
               attribute AnimationEffect?         effect;
               attribute AnimationTimeline?       timeline;
               attribute double?                  startTime;
+  [SetterThrows]
               attribute double?                  currentTime;
               attribute double                   playbackRate;
   readonly attribute AnimationPlayState       playState;
@@ -22,16 +23,21 @@ interface Animation : EventTarget {
   readonly attribute boolean                  pending;
   readonly attribute Promise<Animation>       ready;
   readonly attribute Promise<Animation>       finished;
+  readonly attribute double?                  overallProgress;
               attribute EventHandler             onfinish;
               attribute EventHandler             oncancel;
               attribute EventHandler             onremove;
   undefined cancel();
+  [Throws]
   undefined finish();
+  [Throws]
   undefined play();
+  [Throws]
   undefined pause();
   undefined updatePlaybackRate(double playbackRate);
+  [Throws]
   undefined reverse();
   undefined persist();
-  [CEReactions]
+  [CEReactions, Throws]
   undefined commitStyles();
 };

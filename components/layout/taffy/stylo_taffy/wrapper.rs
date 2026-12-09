@@ -4,6 +4,7 @@
 
 use std::ops::Deref;
 
+use style::logical_geometry::{LogicalAxis, PhysicalSide, WritingMode};
 use style::properties::ComputedValues;
 use style::values::CustomIdent;
 use style::values::computed::{BorderSideWidth, GridTemplateAreas, LengthPercentage};
@@ -20,15 +21,100 @@ use crate::style_ext::ComputedValuesExt;
 /// implements Taffy's layout traits and can used with Taffy's layout algorithms.
 pub struct TaffyStyloStyle<T: Deref<Target = ComputedValues>> {
     pub style: T,
+    pub container_writing_mode: WritingMode,
     pub fragment_flags: FragmentFlags,
+    pub container_items_alignment: Option<(stylo::AlignFlags, stylo::AlignFlags)>,
 }
 
 impl<T: Deref<Target = ComputedValues>> TaffyStyloStyle<T> {
-    pub fn new(style: T, fragment_flags: FragmentFlags) -> Self {
+    pub fn new(
+        style: T,
+        container_writing_mode: WritingMode,
+        fragment_flags: FragmentFlags,
+        container_items_alignment: Option<(stylo::AlignFlags, stylo::AlignFlags)>,
+    ) -> Self {
         Self {
             style,
+            container_writing_mode,
             fragment_flags,
+            container_items_alignment,
         }
+    }
+
+    #[inline]
+    fn map_sides_to_taffy<R>(&self, left: R, right: R, top: R, bottom: R) -> taffy::Rect<R> {
+        let wm = self.container_writing_mode;
+        if !wm.is_vertical() {
+            return taffy::Rect {
+                left,
+                right,
+                top,
+                bottom,
+            };
+        }
+
+        let top_is_taffy_left =
+            (wm.inline_start_physical_side() == PhysicalSide::Top) == wm.is_bidi_ltr();
+        let (taffy_left, taffy_right) = if top_is_taffy_left {
+            (top, bottom)
+        } else {
+            (bottom, top)
+        };
+        let (taffy_top, taffy_bottom) = if wm.block_start_physical_side() == PhysicalSide::Left {
+            (left, right)
+        } else {
+            (right, left)
+        };
+        taffy::Rect {
+            left: taffy_left,
+            right: taffy_right,
+            top: taffy_top,
+            bottom: taffy_bottom,
+        }
+    }
+
+    #[inline]
+    fn map_axes_to_taffy<R>(&self, x: R, y: R) -> taffy::Size<R> {
+        if self.container_writing_mode.is_vertical() {
+            taffy::Size {
+                width: y,
+                height: x,
+            }
+        } else {
+            taffy::Size {
+                width: x,
+                height: y,
+            }
+        }
+    }
+
+    #[inline]
+    fn resolve_child_self_alignment(
+        &self,
+        child_flag: stylo::AlignFlags,
+        parent_flag: Option<stylo::AlignFlags>,
+        axis: LogicalAxis,
+    ) -> Option<taffy::AlignSelf> {
+        let flag = match (child_flag.value(), parent_flag) {
+            (stylo::AlignFlags::AUTO, Some(parent))
+                if matches!(
+                    parent.value(),
+                    stylo::AlignFlags::SELF_START |
+                        stylo::AlignFlags::SELF_END |
+                        stylo::AlignFlags::LEFT |
+                        stylo::AlignFlags::RIGHT
+                ) =>
+            {
+                parent
+            },
+            _ => child_flag,
+        };
+        convert::self_alignment(
+            flag,
+            axis,
+            self.style.writing_mode,
+            self.container_writing_mode,
+        )
     }
 }
 
@@ -68,9 +154,13 @@ impl<T: Deref<Target = ComputedValues>> taffy::CoreStyle for TaffyStyloStyle<T> 
     #[inline]
     fn overflow(&self) -> taffy::Point<taffy::Overflow> {
         let box_styles = self.style.get_box();
+        let size = self.map_axes_to_taffy(
+            convert::overflow(box_styles.overflow_x),
+            convert::overflow(box_styles.overflow_y),
+        );
         taffy::Point {
-            x: convert::overflow(box_styles.overflow_x),
-            y: convert::overflow(box_styles.overflow_y),
+            x: size.width,
+            y: size.height,
         }
     }
 
@@ -98,66 +188,72 @@ impl<T: Deref<Target = ComputedValues>> taffy::CoreStyle for TaffyStyloStyle<T> 
     #[inline]
     fn inset(&self) -> taffy::Rect<taffy::LengthPercentageAuto> {
         let position_styles = self.style.get_position();
-        taffy::Rect {
-            left: convert::inset(&position_styles.left),
-            right: convert::inset(&position_styles.right),
-            top: convert::inset(&position_styles.top),
-            bottom: convert::inset(&position_styles.bottom),
-        }
+        self.map_sides_to_taffy(
+            convert::inset(&position_styles.left),
+            convert::inset(&position_styles.right),
+            convert::inset(&position_styles.top),
+            convert::inset(&position_styles.bottom),
+        )
     }
 
     #[inline]
     fn size(&self) -> taffy::Size<taffy::Dimension> {
         let position_styles = self.style.get_position();
-        taffy::Size {
-            width: convert::dimension(&position_styles.width),
-            height: convert::dimension(&position_styles.height),
-        }
+        self.map_axes_to_taffy(
+            convert::dimension(&position_styles.width),
+            convert::dimension(&position_styles.height),
+        )
     }
 
     #[inline]
     fn min_size(&self) -> taffy::Size<taffy::LengthPercentageAuto> {
         let position_styles = self.style.get_position();
-        taffy::Size {
-            width: convert::min_size(&position_styles.min_width),
-            height: convert::min_size(&position_styles.min_height),
-        }
+        self.map_axes_to_taffy(
+            convert::min_size(&position_styles.min_width),
+            convert::min_size(&position_styles.min_height),
+        )
     }
 
     #[inline]
     fn max_size(&self) -> taffy::Size<taffy::LengthPercentageAuto> {
         let position_styles = self.style.get_position();
-        taffy::Size {
-            width: convert::max_size(&position_styles.max_width),
-            height: convert::max_size(&position_styles.max_height),
-        }
+        self.map_axes_to_taffy(
+            convert::max_size(&position_styles.max_width),
+            convert::max_size(&position_styles.max_height),
+        )
     }
 
     #[inline]
     fn aspect_ratio(&self) -> Option<f32> {
-        convert::aspect_ratio(self.style.get_position().aspect_ratio)
+        convert::aspect_ratio(self.style.get_position().aspect_ratio).map(|ratio| {
+            if self.container_writing_mode.is_vertical() {
+                1.0 / ratio
+            } else {
+                ratio
+            }
+        })
     }
 
     #[inline]
     fn margin(&self) -> taffy::Rect<taffy::LengthPercentageAuto> {
         let margin_styles = self.style.get_margin();
-        taffy::Rect {
-            left: convert::margin(&margin_styles.margin_left),
-            right: convert::margin(&margin_styles.margin_right),
-            top: convert::margin(&margin_styles.margin_top),
-            bottom: convert::margin(&margin_styles.margin_bottom),
-        }
+        self.map_sides_to_taffy(
+            convert::margin(&margin_styles.margin_left),
+            convert::margin(&margin_styles.margin_right),
+            convert::margin(&margin_styles.margin_top),
+            convert::margin(&margin_styles.margin_bottom),
+        )
     }
 
     #[inline]
     fn padding(&self) -> taffy::Rect<taffy::LengthPercentage> {
         let padding_styles = self.style.get_padding();
-        taffy::Rect {
-            left: convert::length_percentage(&padding_styles.padding_left.0),
-            right: convert::length_percentage(&padding_styles.padding_right.0),
-            top: convert::length_percentage(&padding_styles.padding_top.0),
-            bottom: convert::length_percentage(&padding_styles.padding_bottom.0),
-        }
+        self.map_sides_to_taffy(
+            convert::length_percentage(&padding_styles.padding_left.0),
+            convert::length_percentage(&padding_styles.padding_right.0),
+            convert::length_percentage(&padding_styles.padding_top.0),
+            convert::length_percentage(&padding_styles.padding_bottom.0),
+        )
     }
 
     #[inline]
@@ -170,12 +266,12 @@ impl<T: Deref<Target = ComputedValues>> taffy::CoreStyle for TaffyStyloStyle<T> 
                 width.0.to_f32_px()
             })
         };
-        taffy::Rect {
-            left: resolve(&border.border_left_width, border.border_left_style),
-            right: resolve(&border.border_right_width, border.border_right_style),
-            top: resolve(&border.border_top_width, border.border_top_style),
-            bottom: resolve(&border.border_bottom_width, border.border_bottom_style),
-        }
+        self.map_sides_to_taffy(
+            resolve(&border.border_left_width, border.border_left_style),
+            resolve(&border.border_right_width, border.border_right_style),
+            resolve(&border.border_top_width, border.border_top_style),
+            resolve(&border.border_bottom_width, border.border_bottom_style),
+        )
     }
 }
 
@@ -400,22 +496,38 @@ impl<T: Deref<Target = ComputedValues>> taffy::GridContainerStyle for TaffyStylo
 
     #[inline]
     fn align_content(&self) -> taffy::AlignContent {
-        convert::content_alignment(self.style.get_position().align_content)
+        convert::content_alignment(
+            self.style.get_position().align_content,
+            LogicalAxis::Block,
+            self.container_writing_mode,
+        )
     }
 
     #[inline]
     fn justify_content(&self) -> taffy::JustifyContent {
-        convert::content_alignment(self.style.get_position().justify_content)
+        convert::content_alignment(
+            self.style.get_position().justify_content,
+            LogicalAxis::Inline,
+            self.container_writing_mode,
+        )
     }
 
     #[inline]
     fn align_items(&self) -> taffy::AlignItems {
-        convert::items_alignment(self.style.get_position().align_items.0)
+        convert::items_alignment(
+            self.style.get_position().align_items.0,
+            LogicalAxis::Block,
+            self.container_writing_mode,
+        )
     }
 
     #[inline]
     fn justify_items(&self) -> taffy::AlignItems {
-        convert::items_alignment(self.style.get_position().justify_items.computed.0.0)
+        convert::items_alignment(
+            self.style.get_position().justify_items.computed.0.0,
+            LogicalAxis::Inline,
+            self.container_writing_mode,
+        )
     }
 }
 
@@ -440,11 +552,19 @@ impl<T: Deref<Target = ComputedValues>> taffy::GridItemStyle for TaffyStyloStyle
 
     #[inline]
     fn align_self(&self) -> Option<taffy::AlignSelf> {
-        convert::self_alignment(self.style.get_position().align_self.0)
+        self.resolve_child_self_alignment(
+            self.style.get_position().align_self.0,
+            self.container_items_alignment.map(|(align, _)| align),
+            LogicalAxis::Block,
+        )
     }
 
     #[inline]
     fn justify_self(&self) -> Option<taffy::AlignSelf> {
-        convert::self_alignment(self.style.get_position().justify_self.0)
+        self.resolve_child_self_alignment(
+            self.style.get_position().justify_self.0,
+            self.container_items_alignment.map(|(_, justify)| justify),
+            LogicalAxis::Inline,
+        )
     }
 }

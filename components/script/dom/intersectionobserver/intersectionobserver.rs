@@ -40,6 +40,7 @@ use crate::dom::domrectreadonly::DOMRectReadOnly;
 use crate::dom::element::Element;
 use crate::dom::intersectionobserverentry::IntersectionObserverEntry;
 use crate::dom::node::{Node, NodeTraits};
+use crate::dom::svg::svggraphicselement::SVGGraphicsElement;
 use crate::dom::window::Window;
 
 #[cfg_attr(crown, crown::unrooted_must_root_lint::must_root)]
@@ -543,11 +544,12 @@ impl IntersectionObserver {
                 if element.owner_document() != target.owner_document() {
                     return IntersectionObservationOutput::default_skipped();
                 }
+                let layout_target = layout_proxy_node_for_target(target);
                 if !element
                     .owner_window()
                     .is_containing_block_descendant_query_without_reflow(
                         element.upcast(),
-                        target.upcast(),
+                        &layout_target,
                     )
                 {
                     return IntersectionObservationOutput::default_skipped();
@@ -558,7 +560,7 @@ impl IntersectionObserver {
 
         // Step 7
         // > Set targetRect to the DOMRectReadOnly obtained by getting the bounding box for target.
-        let maybe_target_rect = target.upcast::<Node>().border_box_without_reflow();
+        let maybe_target_rect = target_bounding_box_without_reflow(target);
 
         // Following the implementation of Gecko, we will skip further processing if these
         // information not available. This would also handle display none element.
@@ -935,10 +937,8 @@ fn compute_the_intersection(
     // We had delegated the computation of this to the caller of the function.
 
     // > 2. Let container be the containing block of target.
-    let mut container = match target
-        .upcast::<Node>()
-        .containing_block_node_without_reflow()
-    {
+    let layout_target = layout_proxy_node_for_target(target);
+    let mut container = match layout_target.containing_block_node_without_reflow() {
         Some(node) => ElementOrDocument::Element(DomRoot::downcast(node).unwrap()),
         None => ElementOrDocument::Document(target.owner_document()),
     };
@@ -1048,6 +1048,48 @@ fn compute_the_intersection(
     Some(intersection_rect)
 }
 
+/// Returns `true` when `target` is connected and its border box intersects the top-level
+/// viewport expanded by `margin_px` CSS pixels. Falls back to `true` when there is no local
+/// top-level document (e.g. remote iframe) so lazy images never stall indefinitely.
+pub(crate) fn is_element_near_viewport(
+    cx: &mut JSContext,
+    target: &Element,
+    margin_px: f32,
+) -> bool {
+    if !target.upcast::<Node>().is_in_a_document_tree() {
+        return false;
+    }
+    let document = target.owner_document();
+    if !document.is_fully_active() {
+        return false;
+    }
+    let Some(target_rect) = target_bounding_box_without_reflow(target) else {
+        return false;
+    };
+    let Some(top_doc) = document.window().top_level_document_if_local() else {
+        return true;
+    };
+    let viewport = top_doc.window().viewport_details().size;
+    let viewport_rect = Rect::from_size(Size2D::new(
+        Au::from_f32_px(viewport.width),
+        Au::from_f32_px(viewport.height),
+    ));
+    let root_bounds = viewport_rect.outer_rect(SideOffsets2D::new_all_same(Au::from_f32_px(
+        margin_px,
+    )));
+    let scroll_margin = parse_a_margin(Some(&DOMString::from(format!("{margin_px}px"))))
+        .unwrap_or_else(|_| parse_a_margin(None).expect("0px margin parses cleanly"));
+    compute_the_intersection(
+        cx,
+        target,
+        &ElementOrDocument::Document(top_doc),
+        root_bounds,
+        target_rect,
+        &scroll_margin,
+    )
+    .is_some()
+}
+
 /// The values from computing step 2.2.4-2.2.14 in
 /// <https://w3c.github.io/IntersectionObserver/#update-intersection-observations-algo>.
 /// See [`IntersectionObserver::maybe_compute_intersection_output`].
@@ -1107,6 +1149,25 @@ impl IntersectionObservationOutput {
             root_bounds,
         }
     }
+}
+
+fn target_bounding_box_without_reflow(target: &Element) -> Option<Rect<Au, CSSPixel>> {
+    target.upcast::<Node>().border_box_without_reflow().or_else(|| {
+        target
+            .downcast::<SVGGraphicsElement>()
+            .and_then(|svg| svg.client_bounding_rect_without_reflow())
+    })
+}
+
+fn layout_proxy_node_for_target(target: &Element) -> DomRoot<Node> {
+    if target.upcast::<Node>().border_box_without_reflow().is_none() &&
+        let Some(svg_root) = target
+            .downcast::<SVGGraphicsElement>()
+            .and_then(|svg| svg.enclosing_svg_element())
+    {
+        return DomRoot::upcast(svg_root);
+    }
+    DomRoot::from_ref(target.upcast())
 }
 
 impl script_bindings::callback::OwnerWindow<crate::DomTypeHolder> for IntersectionObserver {}

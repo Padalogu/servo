@@ -32,7 +32,7 @@ use crate::dom::document::Document;
 use crate::dom::documentfragment::DocumentFragment;
 use crate::dom::documenttype::DocumentType;
 use crate::dom::element::Element;
-use crate::dom::html::htmlscriptelement::HTMLScriptElement;
+use crate::dom::html::htmlscriptelement::RootedScriptElement;
 use crate::dom::html::htmltemplateelement::HTMLTemplateElement;
 use crate::dom::node::Node;
 use crate::dom::processinginstruction::ProcessingInstruction;
@@ -99,11 +99,11 @@ impl Tokenizer {
         Tokenizer { inner }
     }
 
-    pub(crate) fn feed(&self, input: &BufferQueue) -> TokenizerResult<DomRoot<HTMLScriptElement>> {
+    pub(crate) fn feed(&self, input: &BufferQueue) -> TokenizerResult<RootedScriptElement> {
         match self.inner.feed(input) {
             TokenizerResult::Done => TokenizerResult::Done,
             TokenizerResult::Script(script) => {
-                TokenizerResult::Script(DomRoot::from_ref(script.downcast().unwrap()))
+                TokenizerResult::Script(RootedScriptElement::from_node(&script).unwrap())
             },
             TokenizerResult::EncodingIndicator(encoding) => {
                 TokenizerResult::EncodingIndicator(encoding)

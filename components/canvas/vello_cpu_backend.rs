@@ -145,6 +145,209 @@ impl VelloCPUDrawTarget {
         transformed_rect.cast().contains_rect(&viewport) && // whole viewport is cleared
             clip.contains_rect(&viewport) // viewport is not clipped
     }
+
+    fn draw_unscaled_pixmap(&mut self, pixmap: Arc<vello_cpu::Pixmap>, origin: Point2D<f64>) {
+        let dest_rect = Rect::new(
+            origin,
+            Size2D::new(pixmap.width() as f64, pixmap.height() as f64),
+        );
+        self.ctx.set_transform(kurbo::Affine::IDENTITY);
+        self.ctx.set_paint(vello_cpu::Image {
+            image: vello_cpu::ImageSource::Pixmap(pixmap),
+            sampler: peniko::ImageSampler {
+                x_extend: peniko::Extend::Pad,
+                y_extend: peniko::Extend::Pad,
+                quality: peniko::ImageQuality::Low,
+                alpha: 1.0,
+            },
+        });
+        self.ctx
+            .set_paint_transform(kurbo::Affine::translate((origin.x, origin.y)));
+        self.ctx.fill_rect(&dest_rect.into());
+        self.ctx.reset_paint_transform();
+    }
+}
+
+fn box_blur_horizontal(
+    src: &[f32],
+    dst: &mut [f32],
+    width: usize,
+    height: usize,
+    left_r: usize,
+    right_r: usize,
+) {
+    let inv = 1.0_f64 / (left_r + 1 + right_r) as f64;
+    for y in 0..height {
+        let row_src = &src[y * width..(y + 1) * width];
+        let row_dst = &mut dst[y * width..(y + 1) * width];
+        let mut sum = 0.0_f64;
+        for &val in &row_src[..=right_r.min(width - 1)] {
+            sum += val as f64;
+        }
+        for x in 0..width {
+            row_dst[x] = (sum * inv) as f32;
+            if let Some(&val) = row_src.get(x + right_r + 1) {
+                sum += val as f64;
+            }
+            if let Some(old_x) = x.checked_sub(left_r) {
+                sum -= row_src[old_x] as f64;
+            }
+        }
+    }
+}
+
+fn box_blur_vertical(
+    src: &[f32],
+    dst: &mut [f32],
+    width: usize,
+    height: usize,
+    top_r: usize,
+    bottom_r: usize,
+) {
+    let inv = 1.0_f64 / (top_r + 1 + bottom_r) as f64;
+    for x in 0..width {
+        let mut sum = 0.0_f64;
+        for y in 0..=bottom_r.min(height - 1) {
+            sum += src[y * width + x] as f64;
+        }
+        for y in 0..height {
+            dst[y * width + x] = (sum * inv) as f32;
+            if y + bottom_r + 1 < height {
+                sum += src[(y + bottom_r + 1) * width + x] as f64;
+            }
+            if let Some(old_y) = y.checked_sub(top_r) {
+                sum -= src[old_y * width + x] as f64;
+            }
+        }
+    }
+}
+
+fn create_shadow_pixmap(
+    surface: &vello_cpu::Pixmap,
+    shadow_options: &ShadowOptions,
+) -> Option<(Arc<vello_cpu::Pixmap>, usize)> {
+    let shadow_color = shadow_options.color.into_srgb_legacy();
+    let sa = shadow_color.alpha.clamp(0.0, 1.0);
+    if sa <= 0.0 {
+        return None;
+    }
+    let sr = shadow_color.components.0.clamp(0.0, 1.0);
+    let sg = shadow_color.components.1.clamp(0.0, 1.0);
+    let sb = shadow_color.components.2.clamp(0.0, 1.0);
+
+    let src_w = surface.width() as usize;
+    let src_h = surface.height() as usize;
+    let src_bytes = surface.data_as_u8_slice();
+
+    let sigma = if shadow_options.blur.is_finite() && shadow_options.blur > 0.0 {
+        (shadow_options.blur * 0.5) as f32
+    } else {
+        0.0
+    };
+
+    let (alpha_buf, out_w, out_h, pad) = if sigma < 0.15 {
+        let alphas: Vec<f32> = src_bytes
+            .chunks_exact(4)
+            .map(|px| px[3] as f32 / 255.0)
+            .collect();
+        (alphas, src_w, src_h, 0)
+    } else if sigma < 2.0 {
+        let radius = (3.0 * sigma).ceil() as usize;
+        let out_w = src_w + 2 * radius;
+        let out_h = src_h + 2 * radius;
+        let mut kernel = Vec::with_capacity(2 * radius + 1);
+        let two_sigma_sq = 2.0 * sigma * sigma;
+        let mut sum = 0.0_f32;
+        for k in -(radius as isize)..=(radius as isize) {
+            let w = (-((k * k) as f32) / two_sigma_sq).exp();
+            kernel.push(w);
+            sum += w;
+        }
+        for w in &mut kernel {
+            *w /= sum;
+        }
+
+        let mut tmp = vec![0.0_f32; out_w * src_h];
+        for y in 0..src_h {
+            for ox in 0..out_w {
+                let sx_center = ox as isize - radius as isize;
+                let mut acc = 0.0_f32;
+                for (ki, &kw) in kernel.iter().enumerate() {
+                    let sx = sx_center + ki as isize - radius as isize;
+                    if sx >= 0 && (sx as usize) < src_w {
+                        let a = src_bytes[(y * src_w + sx as usize) * 4 + 3] as f32 / 255.0;
+                        acc += a * kw;
+                    }
+                }
+                tmp[y * out_w + ox] = acc;
+            }
+        }
+
+        let mut alphas = vec![0.0_f32; out_w * out_h];
+        for oy in 0..out_h {
+            let sy_center = oy as isize - radius as isize;
+            for ox in 0..out_w {
+                let mut acc = 0.0_f32;
+                for (ki, &kw) in kernel.iter().enumerate() {
+                    let sy = sy_center + ki as isize - radius as isize;
+                    if sy >= 0 && (sy as usize) < src_h {
+                        acc += tmp[sy as usize * out_w + ox] * kw;
+                    }
+                }
+                alphas[oy * out_w + ox] = acc;
+            }
+        }
+        (alphas, out_w, out_h, radius)
+    } else {
+        let d = ((sigma * 3.0 * (2.0 * std::f32::consts::PI).sqrt() / 4.0) + 0.5)
+            .floor()
+            .max(1.0) as usize;
+        let pad = if d % 2 == 1 {
+            3 * (d / 2)
+        } else {
+            3 * (d / 2) - 1
+        };
+        let out_w = src_w + 2 * pad;
+        let out_h = src_h + 2 * pad;
+        let mut buf_a = vec![0.0_f32; out_w * out_h];
+        let mut buf_b = vec![0.0_f32; out_w * out_h];
+        for y in 0..src_h {
+            for x in 0..src_w {
+                buf_a[(y + pad) * out_w + (x + pad)] =
+                    src_bytes[(y * src_w + x) * 4 + 3] as f32 / 255.0;
+            }
+        }
+        let passes = if d % 2 == 1 {
+            let h = d / 2;
+            [(h, h), (h, h), (h, h)]
+        } else {
+            let h = d / 2;
+            [(h - 1, h), (h, h - 1), (h, h)]
+        };
+        box_blur_horizontal(&buf_a, &mut buf_b, out_w, out_h, passes[0].0, passes[0].1);
+        box_blur_horizontal(&buf_b, &mut buf_a, out_w, out_h, passes[1].0, passes[1].1);
+        box_blur_horizontal(&buf_a, &mut buf_b, out_w, out_h, passes[2].0, passes[2].1);
+        box_blur_vertical(&buf_b, &mut buf_a, out_w, out_h, passes[0].0, passes[0].1);
+        box_blur_vertical(&buf_a, &mut buf_b, out_w, out_h, passes[1].0, passes[1].1);
+        box_blur_vertical(&buf_b, &mut buf_a, out_w, out_h, passes[2].0, passes[2].1);
+        (buf_a, out_w, out_h, pad)
+    };
+
+    let (Ok(w16), Ok(h16)) = (u16::try_from(out_w), u16::try_from(out_h)) else {
+        return None;
+    };
+    let mut shadow_pixmap = vello_cpu::Pixmap::new(w16, h16);
+    for (alpha, dst_px) in alpha_buf
+        .into_iter()
+        .zip(shadow_pixmap.data_as_u8_slice_mut().chunks_exact_mut(4))
+    {
+        let out_a = (alpha * sa).clamp(0.0, 1.0);
+        dst_px[0] = (sr * out_a * 255.0).round() as u8;
+        dst_px[1] = (sg * out_a * 255.0).round() as u8;
+        dst_px[2] = (sb * out_a * 255.0).round() as u8;
+        dst_px[3] = (out_a * 255.0).round() as u8;
+    }
+    Some((Arc::new(shadow_pixmap), pad))
 }
 
 fn worker_thread_count(size: &Size2D<u16>) -> u16 {
@@ -328,19 +531,31 @@ impl GenericDrawTarget for VelloCPUDrawTarget {
     }
 
     fn draw_surface_with_shadow(
-        &self,
-        _surface: Self::SourceSurface,
-        _dest: &Point2D<f32>,
-        _shadow_options: ShadowOptions,
-        _composition_options: CompositionOptions,
+        &mut self,
+        surface: Self::SourceSurface,
+        dest: &Point2D<f32>,
+        shadow_options: ShadowOptions,
+        composition_options: CompositionOptions,
     ) {
-        log::warn!("no support for drawing shadows");
-        /*
-        We will need to do some changes to support drawing shadows with vello, as current abstraction is made for azure.
-        In vello we do not need new draw target (we will use layers) and we need to pass whole rect.
-        offsets will be applied to rect directly. shadow blur will be passed directly to let backend do transforms.
-        */
-        // self_.scene.draw_blurred_rounded_rect(self_.transform, rect, color, 0.0, sigma);
+        if surface.width() == 0 || surface.height() == 0 {
+            return;
+        }
+        self.ensure_drawing();
+
+        if let Some((shadow_pixmap, pad)) = create_shadow_pixmap(&surface, &shadow_options) {
+            let shadow_origin = Point2D::new(
+                dest.x as f64 + shadow_options.offset_x - pad as f64,
+                dest.y as f64 + shadow_options.offset_y - pad as f64,
+            );
+            self.with_composition(composition_options.composition_operation, move |self_| {
+                Self::draw_unscaled_pixmap(self_, shadow_pixmap, shadow_origin);
+            });
+        }
+
+        let foreground_origin = Point2D::new(dest.x as f64, dest.y as f64);
+        self.with_composition(composition_options.composition_operation, move |self_| {
+            Self::draw_unscaled_pixmap(self_, surface, foreground_origin);
+        });
     }
 
     fn fill(

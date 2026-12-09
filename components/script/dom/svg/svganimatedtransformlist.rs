@@ -17,27 +17,31 @@ use crate::dom::svg::svgtransformlist::SVGTransformList;
 pub(crate) struct SVGAnimatedTransformList {
     reflector_: Reflector,
     base_val: Dom<SVGTransformList>,
+    anim_val: Dom<SVGTransformList>,
 }
 
 impl SVGAnimatedTransformList {
-    fn new_inherited(base_val: &SVGTransformList) -> Self {
+    fn new_inherited(base_val: &SVGTransformList, anim_val: &SVGTransformList) -> Self {
         Self {
             reflector_: Reflector::new(),
             base_val: Dom::from_ref(base_val),
+            anim_val: Dom::from_ref(anim_val),
         }
     }
 
-    pub(crate) fn new(
-        cx: &mut JSContext,
-        owner: &Element,
-        attr_name: LocalName,
-    ) -> DomRoot<Self> {
-        let base_val = SVGTransformList::new(cx, owner, attr_name);
+    pub(crate) fn new(cx: &mut JSContext, owner: &Element, attr_name: LocalName) -> DomRoot<Self> {
+        let base_val = SVGTransformList::new(cx, owner, attr_name.clone());
+        let anim_val = SVGTransformList::new_readonly(cx, owner, attr_name);
         reflect_dom_object(
             cx,
-            Box::new(Self::new_inherited(&base_val)),
+            Box::new(Self::new_inherited(&base_val, &anim_val)),
             &*owner.owner_window(),
         )
+    }
+
+    pub(crate) fn synchronize_from_attribute(&self, cx: &mut JSContext) {
+        self.base_val.synchronize_from_attribute(cx);
+        self.anim_val.synchronize_from_attribute(cx);
     }
 }
 
@@ -49,6 +53,6 @@ impl SVGAnimatedTransformListMethods<crate::DomTypeHolder> for SVGAnimatedTransf
 
     /// <https://svgwg.org/svg2-draft/types.html#__svg__SVGAnimatedTransformList__animVal>
     fn AnimVal(&self) -> DomRoot<SVGTransformList> {
-        DomRoot::from_ref(&*self.base_val)
+        DomRoot::from_ref(&*self.anim_val)
     }
 }

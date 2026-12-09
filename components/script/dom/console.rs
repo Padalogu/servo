@@ -24,12 +24,12 @@ use js::jsval::{Int32Value, ObjectValue, UndefinedValue};
 use js::realm::CurrentRealm;
 #[cfg(feature = "devtools")]
 use js::rust::wrappers2::{
-    GetArrayLength, GetSavedFrameColumn, GetSavedFrameFunctionDisplayName, GetSavedFrameLine,
-    GetSavedFrameSource, JS_GetElement, JS_GetFunctionDisplayId, JS_GetFunctionId,
-    JS_ValueToFunction, MapEntries, MapSize,
+    GetSavedFrameColumn, GetSavedFrameFunctionDisplayName, GetSavedFrameLine, GetSavedFrameSource,
+    JS_GetFunctionDisplayId, JS_GetFunctionId, JS_ValueToFunction, MapEntries, MapSize,
 };
 use js::rust::wrappers2::{
-    GetBuiltinClass, JS_ClearPendingException, JS_Stringify, JS_ValueToSource,
+    GetArrayLength, GetBuiltinClass, JS_ClearPendingException, JS_GetElement, JS_Stringify,
+    JS_ValueToSource,
 };
 #[cfg(feature = "devtools")]
 use js::rust::{CapturedJSStack, describe_scripted_caller, for_of};
@@ -54,6 +54,17 @@ use crate::dom::workerglobalscope::WorkerGlobalScope;
 const MAX_LOG_DEPTH: usize = 10;
 /// The maximum elements in an object logged by console methods.
 const MAX_LOG_CHILDREN: usize = 15;
+/// The maximum total JS object nodes visited when stringifying a single console argument.
+const MAX_LOG_NODES: usize = 256;
+/// The maximum object depth serialized for devtools console previews.
+#[cfg(feature = "devtools")]
+const MAX_DEVTOOLS_DEPTH: usize = 4;
+/// The maximum own properties, array items, or map entries per object for devtools previews.
+#[cfg(feature = "devtools")]
+const MAX_DEVTOOLS_CHILDREN: usize = 64;
+/// The maximum total JS object nodes visited when building a single devtools console argument.
+#[cfg(feature = "devtools")]
+const MAX_DEVTOOLS_NODES: usize = 256;
 
 /// <https://developer.mozilla.org/en-US/docs/Web/API/Console>
 #[cfg_attr(crown, crown::unrooted_must_root_lint::must_root)]
@@ -73,7 +84,7 @@ impl Console {
         Self::send_to_embedder(global, level.clone(), formatted_message);
 
         #[cfg(feature = "devtools")]
-        {
+        if global.devtools_chan().is_some() {
             let console_message =
                 Self::build_message(cx, level, vec![DebuggerValue::StringValue(message)], None);
             Self::send_to_devtools(global, console_message);
@@ -90,7 +101,9 @@ impl Console {
         include_stacktrace: IncludeStackTrace,
     ) {
         #[cfg(feature = "devtools")]
-        let devtools_arguments: Vec<DebuggerValue>;
+        let has_devtools = global.devtools_chan().is_some();
+        #[cfg(feature = "devtools")]
+        let mut devtools_arguments = Vec::new();
 
         // If the first argument is a string, apply sprintf-style substitutions per the
         // WHATWG Console spec formatter. The result is a single formatted string followed
@@ -100,15 +113,11 @@ impl Console {
             let remaining = &messages[consumed..];
 
             #[cfg(feature = "devtools")]
-            {
+            if has_devtools {
                 let mut arguments: Vec<DebuggerValue> =
                     vec![DebuggerValue::StringValue(formatted.clone())];
                 for msg in remaining {
-                    arguments.push(devtools::console_argument_from_handle_value(
-                        cx,
-                        *msg,
-                        &mut Vec::new(),
-                    ));
+                    arguments.push(devtools::console_argument_from_handle_value(cx, *msg));
                 }
                 devtools_arguments = arguments;
             }
@@ -122,21 +131,18 @@ impl Console {
             embedder_msg.into()
         } else {
             #[cfg(feature = "devtools")]
-            {
-                let arguments: Vec<DebuggerValue> = messages
+            if has_devtools {
+                devtools_arguments = messages
                     .iter()
-                    .map(|msg| {
-                        devtools::console_argument_from_handle_value(cx, *msg, &mut Vec::new())
-                    })
+                    .map(|msg| devtools::console_argument_from_handle_value(cx, *msg))
                     .collect();
-                devtools_arguments = arguments;
             }
 
             stringify_handle_values(cx, &messages)
         };
 
         #[cfg(feature = "devtools")]
-        {
+        if has_devtools {
             let stacktrace =
                 (include_stacktrace == IncludeStackTrace::Yes).then_some(get_js_stack(cx));
             Console::send_to_devtools(
@@ -173,13 +179,48 @@ impl Console {
 fn handle_value_to_string(cx: &mut JSContext, value: HandleValue) -> DOMString {
     match std::ptr::NonNull::new(unsafe { JS_ValueToSource(cx, value) }) {
         Some(js_str) => unsafe { jsstr_to_string(cx, js_str) }.into(),
-        None => DOMString::from_static("<error converting value to string>"),
+        None => {
+            unsafe { JS_ClearPendingException(cx) };
+            DOMString::from_static("<error converting value to string>")
+        },
     }
 }
 
 #[cfg(feature = "devtools")]
 mod devtools {
     use super::*;
+
+    struct DevtoolsTraversalState {
+        ancestors: Vec<u64>,
+        depth: usize,
+        remaining_nodes: usize,
+    }
+
+    impl DevtoolsTraversalState {
+        fn new() -> Self {
+            Self {
+                ancestors: Vec::new(),
+                depth: 0,
+                remaining_nodes: MAX_DEVTOOLS_NODES,
+            }
+        }
+    }
+
+    #[expect(unsafe_code)]
+    fn shallow_object_class(cx: &mut JSContext, handle_value: HandleValue) -> String {
+        rooted!(&in(cx) let object = handle_value.to_object());
+        let mut object_class = ESClass::Other;
+        if !unsafe { GetBuiltinClass(cx, object.handle(), &mut object_class as *mut _) } {
+            unsafe { JS_ClearPendingException(cx) };
+            return "Object".into();
+        }
+        match object_class {
+            ESClass::Array => "Array".into(),
+            ESClass::Map => "Map".into(),
+            ESClass::Function => "Function".into(),
+            _ => "Object".into(),
+        }
+    }
 
     impl Console {
         pub(super) fn build_message(
@@ -221,13 +262,21 @@ mod devtools {
     pub(super) fn console_argument_from_handle_value(
         cx: &mut JSContext,
         handle_value: HandleValue,
-        seen: &mut Vec<u64>,
+    ) -> DebuggerValue {
+        let mut state = DevtoolsTraversalState::new();
+        console_argument_from_handle_value_with_state(cx, handle_value, &mut state)
+    }
+
+    fn console_argument_from_handle_value_with_state(
+        cx: &mut JSContext,
+        handle_value: HandleValue,
+        state: &mut DevtoolsTraversalState,
     ) -> DebuggerValue {
         #[expect(unsafe_code)]
         fn inner(
             cx: &mut JSContext,
             handle_value: HandleValue,
-            seen: &mut Vec<u64>,
+            state: &mut DevtoolsTraversalState,
         ) -> Result<DebuggerValue, ()> {
             if handle_value.is_string() {
                 let js_string = ptr::NonNull::new(handle_value.to_string()).unwrap();
@@ -246,19 +295,36 @@ mod devtools {
             }
 
             if handle_value.is_object() {
+                let bits = handle_value.asBits_;
                 // JS objects can create circular reference, and we want to avoid recursing infinitely
-                if seen.contains(&handle_value.asBits_) {
+                if state.ancestors.contains(&bits) {
                     // FIXME: Handle this properly
                     return Ok(DebuggerValue::StringValue("[circular]".into()));
                 }
 
-                seen.push(handle_value.asBits_);
-                rooted!(&in(cx) let object = handle_value.to_object());
-                let console_object = console_object_from_handle_value(cx, handle_value, seen);
-                let prototype = object_prototype_debugger_value(cx, object.handle(), seen)?;
-                let js_value = seen.pop();
-                debug_assert_eq!(js_value, Some(handle_value.asBits_));
+                if state.depth >= MAX_DEVTOOLS_DEPTH || state.remaining_nodes == 0 {
+                    return Ok(DebuggerValue::ObjectValue {
+                        actor: None,
+                        class: shallow_object_class(cx, handle_value),
+                        own_property_length: None,
+                        preview: None,
+                        prototype: None,
+                    });
+                }
 
+                state.remaining_nodes -= 1;
+                state.depth += 1;
+                state.ancestors.push(bits);
+
+                rooted!(&in(cx) let object = handle_value.to_object());
+                let console_object = console_object_from_handle_value(cx, handle_value, state);
+                let prototype = object_prototype_debugger_value(cx, object.handle(), state);
+
+                let js_value = state.ancestors.pop();
+                debug_assert_eq!(js_value, Some(bits));
+                state.depth -= 1;
+
+                let prototype = prototype?;
                 if let Some((class, preview)) = console_object {
                     return Ok(DebuggerValue::ObjectValue {
                         actor: None,
@@ -278,7 +344,7 @@ mod devtools {
             Ok(DebuggerValue::StringValue(stringified_value.into()))
         }
 
-        match inner(cx, handle_value, seen) {
+        match inner(cx, handle_value, state) {
             Ok(arg) => arg,
             Err(()) => {
                 report_pending_exception(&mut CurrentRealm::assert(cx));
@@ -291,8 +357,12 @@ mod devtools {
     fn object_prototype_debugger_value(
         cx: &mut JSContext,
         object: HandleObject,
-        seen: &mut Vec<u64>,
+        state: &mut DevtoolsTraversalState,
     ) -> Result<Option<Box<DebuggerValue>>, ()> {
+        if state.depth != 1 || state.remaining_nodes == 0 {
+            return Ok(None);
+        }
+
         rooted!(&in(cx) let mut prototype = ptr::null_mut::<jsapi::JSObject>());
         if !JS_GetPrototype(cx, object, prototype.handle_mut()) {
             return Err(());
@@ -302,10 +372,10 @@ mod devtools {
         }
 
         rooted!(&in(cx) let prototype = ObjectValue(prototype.get()));
-        Ok(Some(Box::new(console_argument_from_handle_value(
+        Ok(Some(Box::new(console_argument_from_handle_value_with_state(
             cx,
             prototype.handle(),
-            seen,
+            state,
         ))))
     }
 
@@ -328,7 +398,7 @@ mod devtools {
     fn console_map_object_from_handle_value(
         cx: &mut JSContext,
         handle_object: HandleObject,
-        seen: &mut Vec<u64>,
+        state: &mut DevtoolsTraversalState,
     ) -> Option<(String, ObjectPreview)> {
         rooted!(&in(cx) let mut iterator = UndefinedValue());
         if !unsafe { MapEntries(cx, handle_object, iterator.handle_mut()) } {
@@ -337,6 +407,9 @@ mod devtools {
 
         let mut entries = Vec::new();
         for_of(cx, iterator.handle(), |cx, entry| {
+            if entries.len() >= MAX_DEVTOOLS_CHILDREN {
+                return Ok(std::ops::ControlFlow::Break(()));
+            }
             if !entry.is_object() {
                 return Err(().into());
             }
@@ -353,8 +426,8 @@ mod devtools {
             }
 
             entries.push((
-                console_argument_from_handle_value(cx, key.handle(), seen),
-                console_argument_from_handle_value(cx, value.handle(), seen),
+                console_argument_from_handle_value_with_state(cx, key.handle(), state),
+                console_argument_from_handle_value_with_state(cx, value.handle(), state),
             ));
 
             Ok(std::ops::ControlFlow::Continue(()))
@@ -380,7 +453,7 @@ mod devtools {
     fn console_object_from_handle_value(
         cx: &mut JSContext,
         handle_value: HandleValue,
-        seen: &mut Vec<u64>,
+        state: &mut DevtoolsTraversalState,
     ) -> Option<(String, ObjectPreview)> {
         rooted!(&in(cx) let object = handle_value.to_object());
         let mut object_class = ESClass::Other;
@@ -396,7 +469,41 @@ mod devtools {
         }
 
         if object_class == ESClass::Map {
-            return console_map_object_from_handle_value(cx, object.handle(), seen);
+            return console_map_object_from_handle_value(cx, object.handle(), state);
+        }
+
+        if object_class == ESClass::Array {
+            let mut len = 0u32;
+            if !unsafe { GetArrayLength(cx, object.handle(), &mut len) } {
+                return None;
+            }
+            if len as usize > MAX_DEVTOOLS_CHILDREN {
+                let mut ordered = Vec::with_capacity(MAX_DEVTOOLS_CHILDREN);
+                for index in 0..MAX_DEVTOOLS_CHILDREN as u32 {
+                    rooted!(&in(cx) let mut element = UndefinedValue());
+                    if !unsafe { JS_GetElement(cx, object.handle(), index, element.handle_mut()) } {
+                        return None;
+                    }
+                    ordered.push(console_argument_from_handle_value_with_state(
+                        cx,
+                        element.handle(),
+                        state,
+                    ));
+                }
+                return Some((
+                    "Array".into(),
+                    ObjectPreview {
+                        kind: "ArrayLike".into(),
+                        size: None,
+                        entries: None,
+                        own_properties_length: Some(0),
+                        own_properties: Some(Vec::new()),
+                        function: None,
+                        array_length: Some(len),
+                        items: Some(ordered),
+                    },
+                ));
+            }
         }
 
         let mut own_properties = Vec::new();
@@ -413,7 +520,8 @@ mod devtools {
             return None;
         }
 
-        for id in ids.iter() {
+        let total_own_properties = ids.len().min(u32::MAX as usize) as u32;
+        for id in ids.iter().take(MAX_DEVTOOLS_CHILDREN) {
             rooted!(&in(cx) let id = *id);
             rooted!(&in(cx) let mut descriptor = PropertyDescriptor::default());
 
@@ -439,7 +547,7 @@ mod devtools {
                 accessor_value_from_property_descriptor(&descriptor)
             } else {
                 rooted!(&in(cx) let property = descriptor.value_);
-                console_argument_from_handle_value(cx, property.handle(), seen)
+                console_argument_from_handle_value_with_state(cx, property.handle(), state)
             };
 
             if object_class == ESClass::Array && id.is_int() {
@@ -533,13 +641,19 @@ mod devtools {
             _ => ("Object".into(), "Object".into(), None, None, None),
         };
 
+        let reported_own_properties_length = if object_class == ESClass::Array {
+            own_properties.len().min(u32::MAX as usize) as u32
+        } else {
+            total_own_properties
+        };
+
         Some((
             class,
             ObjectPreview {
                 kind,
                 size: None,
                 entries: None,
-                own_properties_length: Some(own_properties.len() as u32),
+                own_properties_length: Some(reported_own_properties_length),
                 own_properties: Some(own_properties),
                 function,
                 array_length,
@@ -578,15 +692,40 @@ pub(crate) fn stringify_handle_value(cx: &mut JSContext, message: HandleValue) -
         let jsstr = std::ptr::NonNull::new(message.to_string()).unwrap();
         return unsafe { jsstr_to_string(cx, jsstr) }.into();
     }
+    fn clear_pending_and_invalid(cx: &mut JSContext) -> DOMString {
+        unsafe { JS_ClearPendingException(cx) };
+        DOMString::from_static("/* invalid */")
+    }
     fn stringify_object_from_handle_value(
         cx: &mut JSContext,
         value: HandleValue,
-        parents: Vec<u64>,
+        parents: &mut Vec<u64>,
+        remaining_nodes: &mut usize,
     ) -> DOMString {
         rooted!(&in(cx) let mut obj = value.to_object());
         let mut object_class = ESClass::Other;
         if !unsafe { GetBuiltinClass(cx, obj.handle(), &mut object_class as *mut _) } {
-            return DOMString::from_static("/* invalid */");
+            return clear_pending_and_invalid(cx);
+        }
+        if object_class == ESClass::Array {
+            let mut len = 0u32;
+            if !unsafe { GetArrayLength(cx, obj.handle(), &mut len) } {
+                return clear_pending_and_invalid(cx);
+            }
+            if len as usize > MAX_LOG_CHILDREN {
+                let mut props = Vec::with_capacity(MAX_LOG_CHILDREN + 1);
+                for index in 0..MAX_LOG_CHILDREN as u32 {
+                    rooted!(&in(cx) let mut element = UndefinedValue());
+                    if !unsafe { JS_GetElement(cx, obj.handle(), index, element.handle_mut()) } {
+                        return clear_pending_and_invalid(cx);
+                    }
+                    let value_string =
+                        stringify_inner(cx, element.handle(), parents, remaining_nodes);
+                    props.push(String::from(value_string));
+                }
+                props.push("…".to_string());
+                return DOMString::from(format!("[{}]", itertools::join(props, ", ")));
+            }
         }
         let mut ids = IdVector::new(cx);
         if !GetPropertyKeys(
@@ -595,7 +734,7 @@ pub(crate) fn stringify_handle_value(cx: &mut JSContext, message: HandleValue) -
             jsapi::JSITER_OWNONLY | jsapi::JSITER_SYMBOLS,
             ids.handle_mut(),
         ) {
-            return DOMString::from_static("/* invalid */");
+            return clear_pending_and_invalid(cx);
         }
         let truncate = ids.len() > MAX_LOG_CHILDREN;
         if object_class != ESClass::Array && object_class != ESClass::Object {
@@ -607,7 +746,7 @@ pub(crate) fn stringify_handle_value(cx: &mut JSContext, message: HandleValue) -
         }
 
         let mut explicit_keys = object_class == ESClass::Object;
-        let mut props = Vec::with_capacity(ids.len());
+        let mut props = Vec::with_capacity(ids.len().min(MAX_LOG_CHILDREN + 1));
         for id in ids.iter().take(MAX_LOG_CHILDREN) {
             rooted!(&in(cx) let id = *id);
             rooted!(&in(cx) let mut desc = PropertyDescriptor::default());
@@ -620,12 +759,12 @@ pub(crate) fn stringify_handle_value(cx: &mut JSContext, message: HandleValue) -
                 desc.handle_mut(),
                 &mut is_none,
             ) {
-                return DOMString::from_static("/* invalid */");
+                return clear_pending_and_invalid(cx);
             }
 
             rooted!(&in(cx) let mut property = UndefinedValue());
             if !JS_GetPropertyById(cx, obj.handle(), id.handle(), property.handle_mut()) {
-                return DOMString::from_static("/* invalid */");
+                return clear_pending_and_invalid(cx);
             }
 
             if !explicit_keys {
@@ -639,12 +778,12 @@ pub(crate) fn stringify_handle_value(cx: &mut JSContext, message: HandleValue) -
                     explicit_keys = false;
                 }
             }
-            let value_string = stringify_inner(cx, property.handle(), parents.clone());
+            let value_string = stringify_inner(cx, property.handle(), parents, remaining_nodes);
             if explicit_keys {
                 let key = if id.is_string() || id.is_symbol() || id.is_int() {
                     rooted!(&in(cx) let mut key_value = UndefinedValue());
                     if !JS_IdToValue(cx, id.handle().get(), key_value.handle_mut()) {
-                        return DOMString::from_static("/* invalid */");
+                        return clear_pending_and_invalid(cx);
                     }
                     handle_value_to_string(cx, key_value.handle())
                 } else {
@@ -664,7 +803,12 @@ pub(crate) fn stringify_handle_value(cx: &mut JSContext, message: HandleValue) -
             DOMString::from(format!("{{{}}}", itertools::join(props, ", ")))
         }
     }
-    fn stringify_inner(cx: &mut JSContext, value: HandleValue, mut parents: Vec<u64>) -> DOMString {
+    fn stringify_inner(
+        cx: &mut JSContext,
+        value: HandleValue,
+        parents: &mut Vec<u64>,
+        remaining_nodes: &mut usize,
+    ) -> DOMString {
         if parents.len() >= MAX_LOG_DEPTH {
             return DOMString::from_static("...");
         }
@@ -678,16 +822,25 @@ pub(crate) fn stringify_handle_value(cx: &mut JSContext, message: HandleValue) -
         } else if !value.is_object() {
             return handle_value_to_string(cx, value);
         }
+        if *remaining_nodes == 0 {
+            return DOMString::from_static("...");
+        }
+        *remaining_nodes -= 1;
         parents.push(value_bits);
 
-        if value.is_object() &&
-            let Some(repr) = maybe_stringify_dom_object(cx, value)
-        {
-            return repr;
-        }
-        stringify_object_from_handle_value(cx, value, parents)
+        let result = if let Some(repr) = maybe_stringify_dom_object(cx, value) {
+            repr
+        } else {
+            stringify_object_from_handle_value(cx, value, parents, remaining_nodes)
+        };
+
+        let popped = parents.pop();
+        debug_assert_eq!(popped, Some(value_bits));
+        result
     }
-    stringify_inner(cx, message, Vec::new())
+    let mut parents = Vec::new();
+    let mut remaining_nodes = MAX_LOG_NODES;
+    stringify_inner(cx, message, &mut parents, &mut remaining_nodes)
 }
 
 #[expect(unsafe_code)]
@@ -703,6 +856,7 @@ fn maybe_stringify_dom_object(cx: &mut JSContext, value: HandleValue) -> Option<
     }
     rooted!(&in(cx) let class_name = unsafe { ToString(cx, value) });
     let Some(class_name) = NonNull::new(class_name.get()) else {
+        unsafe { JS_ClearPendingException(cx) };
         return Some(DOMString::from_static(
             "<error converting DOM object to string>",
         ));
@@ -737,6 +891,7 @@ fn maybe_stringify_dom_object(cx: &mut JSContext, value: HandleValue) -> Option<
         )
     };
     if !stringify_result {
+        unsafe { JS_ClearPendingException(cx) };
         return Some(DOMString::from_static(
             "<error converting DOM object to string>",
         ));
@@ -1134,9 +1289,8 @@ impl consoleMethods<crate::DomTypeHolder> for Console {
         };
 
         #[cfg(feature = "devtools")]
-        {
-            let data =
-                devtools::console_argument_from_handle_value(cx, tabular_data, &mut Vec::new());
+        if global.devtools_chan().is_some() {
+            let data = devtools::console_argument_from_handle_value(cx, tabular_data);
 
             // Types we can't preview (e.g. Set today) come back as a string like "<error>".
             // Firefox's frontend also falls back to a plain log for unsupported data.
@@ -1241,11 +1395,12 @@ impl consoleMethods<crate::DomTypeHolder> for Console {
         item: HandleValue,
         _options: Option<*mut jsapi::JSObject>,
     ) {
+        let prefix = global.current_group_label().unwrap_or_default();
+
         #[cfg(feature = "devtools")]
-        {
+        if global.devtools_chan().is_some() {
             // Step 1. Let object be item with generic JavaScript object formatting applied.
-            let argument = devtools::console_argument_from_handle_value(cx, item, &mut Vec::new());
-            let prefix = global.current_group_label().unwrap_or_default();
+            let argument = devtools::console_argument_from_handle_value(cx, item);
             // Step 2. Perform Printer("dir", « object », options).
             Console::send_to_devtools(
                 global,
@@ -1256,17 +1411,19 @@ impl consoleMethods<crate::DomTypeHolder> for Console {
                 ConsoleLogLevel::Dir,
                 format!("{prefix}{}", stringify_debugger_value(&argument)),
             );
+            return;
         }
 
-        #[cfg(not(feature = "devtools"))]
-        {
-            let prefix = global.current_group_label().unwrap_or_default();
-            Self::send_to_embedder(
-                global,
-                ConsoleLogLevel::Dir,
-                format!("{prefix}{}", stringify_handle_value(cx, item)),
-            );
-        }
+        Self::send_to_embedder(
+            global,
+            ConsoleLogLevel::Dir,
+            format!("{prefix}{}", stringify_handle_value(cx, item)),
+        );
+    }
+
+    /// <https://console.spec.whatwg.org/#dirxml>
+    fn Dirxml(cx: &mut JSContext, global: &GlobalScope, data: Vec<HandleValue>) {
+        Console::Log(cx, global, data);
     }
 
     /// <https://developer.mozilla.org/en-US/docs/Web/API/Console/assert>

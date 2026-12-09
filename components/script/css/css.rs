@@ -7,7 +7,6 @@
 use std::sync::LazyLock;
 
 use style::context::QuirksMode;
-use style::error_reporting::ParseErrorReporter;
 use style::parser::ParserContext;
 use style::stylesheets::{CssRuleType, Origin, UrlExtraData};
 use style_traits::ParsingMode;
@@ -29,29 +28,6 @@ pub(crate) fn parser_context_for_document<'a>(
 ) -> ParserContext<'a> {
     let quirks_mode = document.quirks_mode();
     let error_reporter = document.window().css_error_reporter();
-
-    ParserContext::new(
-        Origin::Author,
-        url_data,
-        Some(rule_type),
-        parsing_mode,
-        quirks_mode,
-        /* namespaces = */ Default::default(),
-        Some(error_reporter),
-        None,
-        /* attr_taint = */ Default::default(),
-    )
-}
-
-/// Like [`parser_context_for_document`], but with a custom error reporter.
-pub(crate) fn parser_context_for_document_with_reporter<'a>(
-    document: &'a Document,
-    rule_type: CssRuleType,
-    parsing_mode: ParsingMode,
-    url_data: &'a UrlExtraData,
-    error_reporter: &'a dyn ParseErrorReporter,
-) -> ParserContext<'a> {
-    let quirks_mode = document.quirks_mode();
 
     ParserContext::new(
         Origin::Author,

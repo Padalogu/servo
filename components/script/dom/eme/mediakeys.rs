@@ -15,8 +15,9 @@ use script_bindings::str::DOMString;
 use servo_media::player::cenc::ClearKeyStore;
 
 use crate::dom::bindings::buffer_source::get_buffer_source_copy;
+use crate::dom::bindings::codegen::Bindings::MediaKeyStatusMapBinding::MediaKeyStatus;
 use crate::dom::bindings::codegen::Bindings::MediaKeysBinding::{
-    MediaKeySessionType, MediaKeysMethods,
+    MediaKeySessionType, MediaKeysMethods, MediaKeysPolicy,
 };
 use crate::dom::bindings::error::{Error, Fallible};
 use crate::dom::bindings::reflector::DomGlobal;
@@ -122,6 +123,18 @@ impl MediaKeysMethods<crate::DomTypeHolder> for MediaKeys {
             self,
             session_type,
         ))
+    }
+
+    /// <https://w3c.github.io/encrypted-media/#dom-mediakeys-getstatusforpolicy>
+    fn GetStatusForPolicy(&self, cx: &mut CurrentRealm, policy: &MediaKeysPolicy) -> RootedPromise {
+        let promise = Promise::new_in_realm(cx);
+        let status = if policy.minHdcpVersion.is_empty() {
+            MediaKeyStatus::Usable
+        } else {
+            MediaKeyStatus::Output_restricted
+        };
+        promise.resolve_native(cx, &status);
+        promise
     }
 
     /// <https://w3c.github.io/encrypted-media/#dom-mediakeys-setservercertificate>

@@ -74,6 +74,9 @@ pub use media::{
     GlApi as MediaGlApi, GlContext as MediaGlContext, NativeDisplay as MediaNativeDisplay,
 };
 pub use net::image_cache::should_panic_hook_suppress_termination;
+pub use net::request_interceptor::{
+    FastWebResourceDecision, FastWebResourceFilter, HttpTraceEvent, HttpTraceObserver,
+};
 pub use net_traits::CookieSource;
 // This API should probably not be exposed in this way. Instead there should be a fully
 // fleshed out public domains API if we want to expose it.
@@ -124,7 +127,8 @@ pub use crate::webview_delegate::{
     AlertDialog, AllowOrDenyRequest, AuthenticationRequest, BluetoothDeviceSelectionRequest,
     ColorPicker, ConfirmDialog, ContextMenu, CreateNewWebViewRequest, EmbedderControl, FilePicker,
     InputMethodControl, NavigationRequest, PermissionRequest, PromptDialog, SelectElement,
-    SimpleDialog, WebResourceLoad, WebViewDelegate,
+    SimpleDialog, WebAuthnCreateRequest, WebAuthnGetRequest, WebAuthnIsUvpaaRequest,
+    WebResourceLoad, WebViewDelegate,
 };
 
 #[cfg(feature = "webxr")]

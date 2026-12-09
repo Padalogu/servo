@@ -339,6 +339,11 @@ impl<'dom> LayoutDom<'dom, Node> {
         self.downcast::<SVGSVGElement>().map(|svg| svg.data())
     }
 
+    pub(crate) fn take_svg_skip_layout_requeue(self) -> bool {
+        self.downcast::<SVGSVGElement>()
+            .is_some_and(|svg| svg.take_skip_layout_requeue())
+    }
+
     pub(crate) fn iframe_browsing_context_id(self) -> Option<BrowsingContextId> {
         self.downcast::<HTMLIFrameElement>()
             .and_then(|iframe_element| iframe_element.browsing_context_id())

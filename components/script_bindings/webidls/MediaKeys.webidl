@@ -9,8 +9,13 @@ enum MediaKeySessionType {
   "persistent-license"
 };
 
+dictionary MediaKeysPolicy {
+  DOMString minHdcpVersion = "";
+};
+
 [Exposed=Window]
 interface MediaKeys {
   [Throws] MediaKeySession createSession(optional MediaKeySessionType sessionType = "temporary");
+  Promise<MediaKeyStatus> getStatusForPolicy(optional MediaKeysPolicy policy = {});
   Promise<boolean> setServerCertificate(BufferSource serverCertificate);
 };

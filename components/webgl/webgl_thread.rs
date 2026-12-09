@@ -331,6 +331,7 @@ impl WebGLThread {
                 Err(_) => break,
             }
         }
+        self.shutdown_all_contexts();
     }
 
     /// Enable GL_POINT_SPRITE and GL_PROGRAM_POINT_SIZE on desktop OpenGL.
@@ -420,11 +421,9 @@ impl WebGLThread {
                 }
             },
             WebGLMsg::Exit => {
-                // Call remove_context functions in order to correctly delete WebRender image keys.
-                let context_ids: Vec<WebGLContextId> = self.contexts.keys().copied().collect();
-                for id in context_ids {
-                    self.remove_webgl_context(id);
-                }
+                // Call shutdown_all_contexts in order to delete WebRender image keys
+                // and explicitly destroy all swap chains and surfman contexts.
+                self.shutdown_all_contexts();
                 return true;
             },
         }
@@ -784,22 +783,41 @@ impl WebGLThread {
 
     /// Removes a WebGLContext and releases attached resources.
     fn remove_webgl_context(&mut self, context_id: WebGLContextId) {
+        self.remove_webgl_context_internal(context_id, false);
+    }
+
+    /// Destroys all remaining WebGL contexts unconditionally during thread shutdown.
+    fn shutdown_all_contexts(&mut self) {
+        let context_ids: Vec<WebGLContextId> = self.contexts.keys().copied().collect();
+        for id in context_ids {
+            self.remove_webgl_context_internal(id, true);
+        }
+    }
+
+    fn remove_webgl_context_internal(
+        &mut self,
+        context_id: WebGLContextId,
+        force_on_exit: bool,
+    ) {
         {
             let mut busy_webgl_context_map = self.busy_webgl_context_map.write();
-            let entry = busy_webgl_context_map.entry(context_id);
-            match entry {
-                Entry::Vacant(..) => {},
-                Entry::Occupied(occupied_entry) if *occupied_entry.get() > 0 => {
-                    // WebRender is in the process of rendering this WebGL context, so wait until it
-                    // finishes in order to release it.
-                    if let Some(context_data) = self.contexts.get_mut(&context_id) {
-                        context_data.marked_for_deletion = true;
-                    }
-                    return;
-                },
-                Entry::Occupied(occupied_entry) => {
-                    occupied_entry.remove();
-                },
+            if force_on_exit {
+                busy_webgl_context_map.remove(&context_id);
+            } else {
+                match busy_webgl_context_map.entry(context_id) {
+                    Entry::Vacant(..) => {},
+                    Entry::Occupied(occupied_entry) if *occupied_entry.get() > 0 => {
+                        // WebRender is in the process of rendering this WebGL context, so wait until it
+                        // finishes in order to release it.
+                        if let Some(context_data) = self.contexts.get_mut(&context_id) {
+                            context_data.marked_for_deletion = true;
+                        }
+                        return;
+                    },
+                    Entry::Occupied(occupied_entry) => {
+                        occupied_entry.remove();
+                    },
+                }
             }
         }
 
@@ -814,10 +832,22 @@ impl WebGLThread {
 
         if !self.contexts.contains_key(&context_id) {
             return;
-        };
+        }
 
         // We need to make the context current so its resources can be disposed of.
-        self.make_current_if_needed(context_id);
+        if force_on_exit {
+            if let Some(data) = self.contexts.get(&context_id) &&
+                Some(context_id) != self.bound_context_id
+            {
+                if let Err(err) = data.device.make_context_current(&data.ctx) {
+                    warn!("Failed to make WebGL context {context_id:?} current on exit: {err:?}");
+                } else {
+                    self.bound_context_id = Some(context_id);
+                }
+            }
+        } else {
+            self.make_current_if_needed(context_id);
+        }
 
         // Destroy WebXR layers associated with this context
         #[cfg(feature = "webxr")]
@@ -837,12 +867,25 @@ impl WebGLThread {
         };
 
         // Destroy the swap chains
-        self.webrender_swap_chains
+        if let Err(err) = self
+            .webrender_swap_chains
             .destroy(context_id, &data.device, &mut data.ctx)
-            .unwrap();
+        {
+            if force_on_exit {
+                warn!("Failed to destroy WebGL swap chain {context_id:?} on exit: {err:?}");
+            } else {
+                panic!("Failed to destroy WebGL swap chain {context_id:?}: {err:?}");
+            }
+        }
 
         // Destroy the context
-        data.device.destroy_context(&mut data.ctx).unwrap();
+        if let Err(err) = data.device.destroy_context(&mut data.ctx) {
+            if force_on_exit {
+                warn!("Failed to destroy WebGL context {context_id:?} on exit: {err:?}");
+            } else {
+                panic!("Failed to destroy WebGL context {context_id:?}: {err:?}");
+            }
+        }
 
         // Removing a GLContext may make the current bound context_id dirty.
         self.bound_context_id = None;
@@ -884,6 +927,9 @@ impl WebGLThread {
                 .expect("Where's the swap chain?");
 
             debug!("Swapping {:?}", context_id);
+            // Ensure GPU rendering into the back buffer finishes before transferring its
+            // EGLImage across contexts to WebRender.
+            unsafe { data.gl.finish() };
             swap_chain
                 .swap_buffers(
                     &data.device,
@@ -1043,8 +1089,10 @@ impl WebGLThread {
         };
 
         if let Some(old_image_key) = info.image_key.replace(image_key) {
+            if old_image_key == image_key {
+                return;
+            }
             self.paint_api.delete_image(old_image_key);
-            return;
         }
 
         self.paint_api.add_image(

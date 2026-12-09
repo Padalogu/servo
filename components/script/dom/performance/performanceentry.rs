@@ -2,7 +2,8 @@
  * License, v. 2.0. If a copy of the MPL was not distributed with this
  * file, You can obtain one at https://mozilla.org/MPL/2.0/. */
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use dom_struct::dom_struct;
 use js::context::JSContext;
@@ -114,10 +115,15 @@ impl From<DOMString> for NameOrUrl {
     }
 }
 
+static NEXT_ENTRY_ID: AtomicU64 = AtomicU64::new(1);
+
 /// <https://www.w3.org/TR/performance-timeline/#dom-performanceentry>
 #[dom_struct]
 pub(crate) struct PerformanceEntry {
     reflector_: Reflector,
+
+    /// <https://www.w3.org/TR/performance-timeline/#dom-performanceentry-id>
+    id: u64,
 
     /// <https://www.w3.org/TR/performance-timeline/#dom-performanceentry-name>
     /// The name of this entry or the URL. This conversion is done lazily in order
@@ -137,6 +143,9 @@ pub(crate) struct PerformanceEntry {
     /// <https://www.w3.org/TR/performance-timeline/#dom-performanceentry-duration>
     #[no_trace]
     duration: Duration,
+
+    /// <https://www.w3.org/TR/performance-timeline/#dom-performanceentry-navigationid>
+    navigation_id: Cell<Option<u64>>,
 }
 
 impl PerformanceEntry {
@@ -155,10 +164,18 @@ impl PerformanceEntry {
     ) -> PerformanceEntry {
         PerformanceEntry {
             reflector_: Reflector::new(),
+            id: NEXT_ENTRY_ID.fetch_add(1, Ordering::Relaxed),
             name: name_or_url.into(),
             entry_type,
             start_time,
             duration,
+            navigation_id: Cell::new(None),
+        }
+    }
+
+    pub(crate) fn init_navigation_id(&self, navigation_id: u64) {
+        if self.navigation_id.get().is_none() {
+            self.navigation_id.set(Some(navigation_id));
         }
     }
 
@@ -174,6 +191,11 @@ impl PerformanceEntry {
 }
 
 impl PerformanceEntryMethods<crate::DomTypeHolder> for PerformanceEntry {
+    /// <https://w3c.github.io/performance-timeline/#dom-performanceentry-id>
+    fn Id(&self) -> u64 {
+        self.id
+    }
+
     /// <https://w3c.github.io/performance-timeline/#dom-performanceentry-name>
     fn Name(&self) -> DOMString {
         {
@@ -209,5 +231,15 @@ impl PerformanceEntryMethods<crate::DomTypeHolder> for PerformanceEntry {
         } else {
             self.duration.to_dom_high_res_time_stamp()
         }
+    }
+
+    /// <https://w3c.github.io/performance-timeline/#dom-performanceentry-navigationid>
+    fn NavigationId(&self, cx: &mut JSContext) -> u64 {
+        if let Some(id) = self.navigation_id.get() {
+            return id;
+        }
+        let id = self.global().performance(cx).navigation_id();
+        self.navigation_id.set(Some(id));
+        id
     }
 }

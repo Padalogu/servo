@@ -13,7 +13,7 @@ use app_units::Au;
 use cssparser::Parser;
 use cssparser::color::clamp_unit_f32;
 use euclid::default::{Point2D, Rect, Size2D, Transform2D};
-use euclid::{Vector2D, vec2};
+use euclid::{Scale, Vector2D, vec2};
 use fonts::{
     FontBaseline, FontContext, FontGroup, FontIdentifier, FontMetrics, FontRef, ShapingFlags,
     ShapingOptions,
@@ -22,7 +22,7 @@ use icu_locale_core::subtags::Language;
 use js::context::{JSContext, NoGC};
 use net_traits::image_cache::{ImageCache, ImageResponse};
 use net_traits::request::CorsSettings;
-use pixels::{Snapshot, SnapshotAlphaMode, SnapshotPixelFormat};
+use pixels::{Snapshot, SnapshotAlphaMode, SnapshotColorSpace, SnapshotPixelFormat};
 use script_bindings::cell::DomRefCell;
 use servo_arc::Arc as ServoArc;
 use servo_base::generic_channel::GenericBufferedSender;
@@ -37,16 +37,33 @@ use servo_constellation_traits::ScriptToConstellationMessage;
 use servo_url::{ImmutableOrigin, ServoUrl};
 use style::Zero;
 use style::color::{AbsoluteColor, ColorFlags, ColorSpace};
+use style::computed_values::direction::T as StyleDirection;
 use style::computed_values::font_variant_position::T as FontVariantPosition;
+use style::context::QuirksMode;
+use style::device::Device;
+use style::device::servo::{FontMetricsProvider, MediaData};
+use style::font_metrics::FontMetrics as StyleFontMetrics;
+use style::media_queries::MediaType;
+use style::properties::ComputedValues;
 use style::properties::longhands::font_variant_caps::computed_value::T as FontVariantCaps;
+use style::properties::shorthands::font as css_font_shorthand;
 use style::properties::style_structs::Font;
+use style::queries::values::PrefersColorScheme;
+use style::servo::media_features::PointerCapabilities;
 use style::stylesheets::CssRuleType;
 use style::values::computed::color::Color as ComputedColor;
-use style::values::computed::font::FontStyle;
+use style::values::computed::font::{
+    self as computed_font, FontStyle, GenericFontFamily, QueryFontMetricsFlags,
+};
 use style::values::computed::{
-    FontFeatureSettings, FontVariantEastAsian, FontVariantLigatures, FontVariantNumeric,
+    CSSPixelLength, Context as ComputedContext, FontFeatureSettings, FontSize,
+    FontVariantEastAsian, FontVariantLigatures, FontVariantNumeric, Length, NonNegativeLength,
+    ToComputedValue,
 };
 use style::values::specified::color::Color;
+use style::values::specified::font::{
+    self as specified_font, FontSize as SpecifiedFontSize, KeywordInfo,
+};
 use style_traits::values::ToCss;
 use style_traits::{CssWriter, ParsingMode};
 use unicode_script::Script;
@@ -56,8 +73,9 @@ use crate::canvas_context::{CanvasContext, OffscreenRenderingContext, RenderingC
 use crate::conversions::Convert;
 use crate::css::css::{ANONYMOUS_CONTENT_URL_DATA, parser_context_for_anonymous_content};
 use crate::dom::bindings::codegen::Bindings::CanvasRenderingContext2DBinding::{
-    CanvasDirection, CanvasFillRule, CanvasImageSource, CanvasLineCap, CanvasLineJoin,
-    CanvasTextAlign, CanvasTextBaseline, ImageDataMethods,
+    CanvasColorType, CanvasDirection, CanvasFillRule, CanvasImageSource, CanvasLineCap,
+    CanvasLineJoin, CanvasTextAlign, CanvasTextBaseline, ImageDataMethods, ImageDataSettings,
+    PredefinedColorSpace,
 };
 use crate::dom::bindings::codegen::Bindings::DOMMatrixBinding::DOMMatrix2DInit;
 use crate::dom::bindings::codegen::UnionTypes::{
@@ -76,10 +94,12 @@ use crate::dom::dommatrixreadonly::dommatrix2dinit_to_matrix;
 use crate::dom::element::Element;
 use crate::dom::globalscope::GlobalScope;
 use crate::dom::html::htmlcanvaselement::HTMLCanvasElement;
+use crate::dom::html::htmlelement::HTMLElement;
 use crate::dom::html::htmlimageelement::HTMLImageElement;
 use crate::dom::html::htmlvideoelement::HTMLVideoElement;
 use crate::dom::imagebitmap::ImageBitmap;
 use crate::dom::imagedata::ImageData;
+use crate::dom::iterators::ShadowIncluding;
 use crate::dom::node::{Node, NodeTraits};
 use crate::dom::offscreencanvas::OffscreenCanvas;
 use crate::dom::paintworkletglobalscope::PaintWorkletGlobalScope;
@@ -97,11 +117,17 @@ pub(super) enum CanvasFillOrStrokeStyle {
 }
 
 impl CanvasFillOrStrokeStyle {
-    fn to_fill_or_stroke_style(&self) -> FillOrStrokeStyle {
+    fn to_fill_or_stroke_style(&self, color_space: PredefinedColorSpace) -> FillOrStrokeStyle {
         match self {
-            CanvasFillOrStrokeStyle::Color(rgba) => FillOrStrokeStyle::Color(*rgba),
-            CanvasFillOrStrokeStyle::Gradient(gradient) => gradient.to_fill_or_stroke_style(),
-            CanvasFillOrStrokeStyle::Pattern(pattern) => pattern.to_fill_or_stroke_style(),
+            CanvasFillOrStrokeStyle::Color(rgba) => {
+                FillOrStrokeStyle::Color(color_in_canvas_space(*rgba, color_space))
+            },
+            CanvasFillOrStrokeStyle::Gradient(gradient) => {
+                gradient.to_fill_or_stroke_style(color_space)
+            },
+            CanvasFillOrStrokeStyle::Pattern(pattern) => {
+                pattern.to_fill_or_stroke_style(color_space)
+            },
         }
     }
 }
@@ -177,12 +203,12 @@ impl CanvasContextState {
         }
     }
 
-    fn shadow_options(&self) -> ShadowOptions {
+    fn shadow_options(&self, color_space: PredefinedColorSpace) -> ShadowOptions {
         ShadowOptions {
             offset_x: self.shadow_offset_x,
             offset_y: self.shadow_offset_y,
             blur: self.shadow_blur,
-            color: self.shadow_color,
+            color: color_in_canvas_space(self.shadow_color, color_space),
         }
     }
 
@@ -205,6 +231,8 @@ pub(super) struct CanvasState {
     canvas_id: CanvasId,
     #[no_trace]
     size: Cell<Size2D<u64>>,
+    color_space: PredefinedColorSpace,
+    color_type: CanvasColorType,
     state: DomRefCell<CanvasContextState>,
     origin_clean: Cell<bool>,
     #[ignore_malloc_size_of = "ImageCache"]
@@ -276,7 +304,12 @@ pub(super) fn round_rect_error(error: RangeError) -> Error {
 }
 
 impl CanvasState {
-    pub(super) fn new(global: &GlobalScope, size: Size2D<u64>) -> Option<CanvasState> {
+    pub(super) fn new(
+        global: &GlobalScope,
+        size: Size2D<u64>,
+        color_space: PredefinedColorSpace,
+        color_type: CanvasColorType,
+    ) -> Option<CanvasState> {
         debug!("Creating new canvas rendering context.");
         let (sender, receiver) =
             profile_traits::generic_channel::channel(global.time_profiler_chan().clone()).unwrap();
@@ -301,6 +334,8 @@ impl CanvasState {
         Some(CanvasState {
             canvas_id,
             size: Cell::new(size),
+            color_space,
+            color_type,
             state: DomRefCell::new(CanvasContextState::new()),
             origin_clean: Cell::new(true),
             image_cache: global.image_cache(),
@@ -623,7 +658,7 @@ impl CanvasState {
         dw: Option<f64>,
         dh: Option<f64>,
     ) {
-        let Some(snapshot) = image.get_raster_image_data() else {
+        let Some(mut snapshot) = image.get_raster_image_data() else {
             return;
         };
 
@@ -642,6 +677,7 @@ impl CanvasState {
             return;
         }
 
+        convert_snapshot_to_canvas_space(&mut snapshot, self.color_space);
         let smoothing_enabled = self.state.borrow().image_smoothing_enabled;
 
         self.send_canvas_command(CanvasCommand::DrawImage(
@@ -649,7 +685,7 @@ impl CanvasState {
             dest_rect,
             source_rect,
             smoothing_enabled,
-            self.state.borrow().shadow_options(),
+            self.state.borrow().shadow_options(self.color_space),
             self.state.borrow().composition_options(),
             self.state.borrow().transform,
         ));
@@ -672,7 +708,7 @@ impl CanvasState {
         dw: Option<f64>,
         dh: Option<f64>,
     ) {
-        let Some(snapshot) = video.get_current_frame_data() else {
+        let Some(mut snapshot) = video.get_current_frame_data() else {
             return;
         };
 
@@ -691,6 +727,7 @@ impl CanvasState {
             return;
         }
 
+        convert_snapshot_to_canvas_space(&mut snapshot, self.color_space);
         let smoothing_enabled = self.state.borrow().image_smoothing_enabled;
 
         self.send_canvas_command(CanvasCommand::DrawImage(
@@ -698,7 +735,7 @@ impl CanvasState {
             dest_rect,
             source_rect,
             smoothing_enabled,
-            self.state.borrow().shadow_options(),
+            self.state.borrow().shadow_options(self.color_space),
             self.state.borrow().composition_options(),
             self.state.borrow().transform,
         ));
@@ -744,59 +781,79 @@ impl CanvasState {
             match *context {
                 OffscreenRenderingContext::Context2d(ref context) => {
                     self.buffered_sender.flush().unwrap();
-                    context.send_canvas_command_immediate(CanvasCommand::DrawImageInOther(
-                        self.get_canvas_id(),
-                        dest_rect,
-                        source_rect,
-                        smoothing_enabled,
-                        self.state.borrow().shadow_options(),
-                        self.state.borrow().composition_options(),
-                        self.state.borrow().transform,
-                    ));
+                    let src_cs = context.color_space();
+                    if src_cs != self.color_space {
+                        let Some(mut snapshot) = context.get_image_data() else {
+                            return Ok(());
+                        };
+                        convert_snapshot_color_space(&mut snapshot, src_cs, self.color_space);
+                        self.send_canvas_command(CanvasCommand::DrawImage(
+                            snapshot.into_shared(),
+                            dest_rect,
+                            source_rect,
+                            smoothing_enabled,
+                            self.state.borrow().shadow_options(self.color_space),
+                            self.state.borrow().composition_options(),
+                            self.state.borrow().transform,
+                        ));
+                    } else {
+                        context.send_canvas_command_immediate(CanvasCommand::DrawImageInOther(
+                            self.get_canvas_id(),
+                            dest_rect,
+                            source_rect,
+                            smoothing_enabled,
+                            self.state.borrow().shadow_options(self.color_space),
+                            self.state.borrow().composition_options(),
+                            self.state.borrow().transform,
+                        ));
+                    }
                 },
                 OffscreenRenderingContext::BitmapRenderer(ref context) => {
-                    let Some(snapshot) = context.get_image_data() else {
+                    let Some(mut snapshot) = context.get_image_data() else {
                         return Ok(());
                     };
+                    convert_snapshot_to_canvas_space(&mut snapshot, self.color_space);
 
                     self.send_canvas_command(CanvasCommand::DrawImage(
                         snapshot.into_shared(),
                         dest_rect,
                         source_rect,
                         smoothing_enabled,
-                        self.state.borrow().shadow_options(),
+                        self.state.borrow().shadow_options(self.color_space),
                         self.state.borrow().composition_options(),
                         self.state.borrow().transform,
                     ));
                 },
                 #[cfg(feature = "webgl")]
                 OffscreenRenderingContext::WebGL(ref context) => {
-                    let Some(snapshot) = context.get_image_data() else {
+                    let Some(mut snapshot) = context.get_image_data() else {
                         return Ok(());
                     };
+                    convert_snapshot_to_canvas_space(&mut snapshot, self.color_space);
 
                     self.send_canvas_command(CanvasCommand::DrawImage(
                         snapshot.into_shared(),
                         dest_rect,
                         source_rect,
                         smoothing_enabled,
-                        self.state.borrow().shadow_options(),
+                        self.state.borrow().shadow_options(self.color_space),
                         self.state.borrow().composition_options(),
                         self.state.borrow().transform,
                     ));
                 },
                 #[cfg(feature = "webgl")]
                 OffscreenRenderingContext::WebGL2(ref context) => {
-                    let Some(snapshot) = context.get_image_data() else {
+                    let Some(mut snapshot) = context.get_image_data() else {
                         return Ok(());
                     };
+                    convert_snapshot_to_canvas_space(&mut snapshot, self.color_space);
 
                     self.send_canvas_command(CanvasCommand::DrawImage(
                         snapshot.into_shared(),
                         dest_rect,
                         source_rect,
                         smoothing_enabled,
-                        self.state.borrow().shadow_options(),
+                        self.state.borrow().shadow_options(self.color_space),
                         self.state.borrow().composition_options(),
                         self.state.borrow().transform,
                     ));
@@ -808,7 +865,7 @@ impl CanvasState {
                 image_size,
                 dest_rect,
                 source_rect,
-                self.state.borrow().shadow_options(),
+                self.state.borrow().shadow_options(self.color_space),
                 self.state.borrow().composition_options(),
                 self.state.borrow().transform,
             ));
@@ -856,27 +913,45 @@ impl CanvasState {
             match *context {
                 RenderingContext::Context2d(ref context) => {
                     self.buffered_sender.flush().unwrap();
-                    context.send_canvas_command_immediate(CanvasCommand::DrawImageInOther(
-                        self.get_canvas_id(),
-                        dest_rect,
-                        source_rect,
-                        smoothing_enabled,
-                        self.state.borrow().shadow_options(),
-                        self.state.borrow().composition_options(),
-                        self.state.borrow().transform,
-                    ));
+                    let src_cs = context.color_space();
+                    if src_cs != self.color_space {
+                        let Some(mut snapshot) = context.get_image_data() else {
+                            return Ok(());
+                        };
+                        convert_snapshot_color_space(&mut snapshot, src_cs, self.color_space);
+                        self.send_canvas_command(CanvasCommand::DrawImage(
+                            snapshot.into_shared(),
+                            dest_rect,
+                            source_rect,
+                            smoothing_enabled,
+                            self.state.borrow().shadow_options(self.color_space),
+                            self.state.borrow().composition_options(),
+                            self.state.borrow().transform,
+                        ));
+                    } else {
+                        context.send_canvas_command_immediate(CanvasCommand::DrawImageInOther(
+                            self.get_canvas_id(),
+                            dest_rect,
+                            source_rect,
+                            smoothing_enabled,
+                            self.state.borrow().shadow_options(self.color_space),
+                            self.state.borrow().composition_options(),
+                            self.state.borrow().transform,
+                        ));
+                    }
                 },
                 RenderingContext::BitmapRenderer(ref context) => {
-                    let Some(snapshot) = context.get_image_data() else {
+                    let Some(mut snapshot) = context.get_image_data() else {
                         return Ok(());
                     };
+                    convert_snapshot_to_canvas_space(&mut snapshot, self.color_space);
 
                     self.send_canvas_command(CanvasCommand::DrawImage(
                         snapshot.into_shared(),
                         dest_rect,
                         source_rect,
                         smoothing_enabled,
-                        self.state.borrow().shadow_options(),
+                        self.state.borrow().shadow_options(self.color_space),
                         self.state.borrow().composition_options(),
                         self.state.borrow().transform,
                     ));
@@ -888,43 +963,68 @@ impl CanvasState {
                     match *context {
                         OffscreenRenderingContext::Context2d(ref context) => {
                             self.buffered_sender.flush().unwrap();
-                            context.send_canvas_command_immediate(CanvasCommand::DrawImageInOther(
-                                self.get_canvas_id(),
-                                dest_rect,
-                                source_rect,
-                                smoothing_enabled,
-                                self.state.borrow().shadow_options(),
-                                self.state.borrow().composition_options(),
-                                self.state.borrow().transform,
-                            ));
+                            let src_cs = context.color_space();
+                            if src_cs != self.color_space {
+                                let Some(mut snapshot) = context.get_image_data() else {
+                                    return Ok(());
+                                };
+                                convert_snapshot_color_space(
+                                    &mut snapshot,
+                                    src_cs,
+                                    self.color_space,
+                                );
+                                self.send_canvas_command(CanvasCommand::DrawImage(
+                                    snapshot.into_shared(),
+                                    dest_rect,
+                                    source_rect,
+                                    smoothing_enabled,
+                                    self.state.borrow().shadow_options(self.color_space),
+                                    self.state.borrow().composition_options(),
+                                    self.state.borrow().transform,
+                                ));
+                            } else {
+                                context.send_canvas_command_immediate(
+                                    CanvasCommand::DrawImageInOther(
+                                        self.get_canvas_id(),
+                                        dest_rect,
+                                        source_rect,
+                                        smoothing_enabled,
+                                        self.state.borrow().shadow_options(self.color_space),
+                                        self.state.borrow().composition_options(),
+                                        self.state.borrow().transform,
+                                    ),
+                                );
+                            }
                         },
                         OffscreenRenderingContext::BitmapRenderer(ref context) => {
-                            let Some(snapshot) = context.get_image_data() else {
+                            let Some(mut snapshot) = context.get_image_data() else {
                                 return Ok(());
                             };
+                            convert_snapshot_to_canvas_space(&mut snapshot, self.color_space);
 
                             self.send_canvas_command(CanvasCommand::DrawImage(
                                 snapshot.into_shared(),
                                 dest_rect,
                                 source_rect,
                                 smoothing_enabled,
-                                self.state.borrow().shadow_options(),
+                                self.state.borrow().shadow_options(self.color_space),
                                 self.state.borrow().composition_options(),
                                 self.state.borrow().transform,
                             ));
                         },
                         #[cfg(feature = "webgl")]
                         OffscreenRenderingContext::WebGL(ref context) => {
-                            let Some(snapshot) = context.get_image_data() else {
+                            let Some(mut snapshot) = context.get_image_data() else {
                                 return Ok(());
                             };
+                            convert_snapshot_to_canvas_space(&mut snapshot, self.color_space);
 
                             self.send_canvas_command(CanvasCommand::DrawImage(
                                 snapshot.into_shared(),
                                 dest_rect,
                                 source_rect,
                                 smoothing_enabled,
-                                self.state.borrow().shadow_options(),
+                                self.state.borrow().shadow_options(self.color_space),
                                 self.state.borrow().composition_options(),
                                 self.state.borrow().transform,
                             ));
@@ -932,16 +1032,17 @@ impl CanvasState {
 
                         #[cfg(feature = "webgl")]
                         OffscreenRenderingContext::WebGL2(ref context) => {
-                            let Some(snapshot) = context.get_image_data() else {
+                            let Some(mut snapshot) = context.get_image_data() else {
                                 return Ok(());
                             };
+                            convert_snapshot_to_canvas_space(&mut snapshot, self.color_space);
 
                             self.send_canvas_command(CanvasCommand::DrawImage(
                                 snapshot.into_shared(),
                                 dest_rect,
                                 source_rect,
                                 smoothing_enabled,
-                                self.state.borrow().shadow_options(),
+                                self.state.borrow().shadow_options(self.color_space),
                                 self.state.borrow().composition_options(),
                                 self.state.borrow().transform,
                             ));
@@ -958,7 +1059,7 @@ impl CanvasState {
                 image_size,
                 dest_rect,
                 source_rect,
-                self.state.borrow().shadow_options(),
+                self.state.borrow().shadow_options(self.color_space),
                 self.state.borrow().composition_options(),
                 self.state.borrow().transform,
             ));
@@ -984,7 +1085,7 @@ impl CanvasState {
         dh: Option<f64>,
     ) -> ErrorResult {
         debug!("Fetching image {}.", url);
-        let snapshot = self
+        let mut snapshot = self
             .fetch_image_data(url, cors_setting)
             .ok_or(Error::InvalidState(None))?;
         let image_size = snapshot.size();
@@ -1002,13 +1103,14 @@ impl CanvasState {
             return Ok(());
         }
 
+        convert_snapshot_to_canvas_space(&mut snapshot, self.color_space);
         let smoothing_enabled = self.state.borrow().image_smoothing_enabled;
         self.send_canvas_command(CanvasCommand::DrawImage(
             snapshot.into_shared(),
             dest_rect,
             source_rect,
             smoothing_enabled,
-            self.state.borrow().shadow_options(),
+            self.state.borrow().shadow_options(self.color_space),
             self.state.borrow().composition_options(),
             self.state.borrow().transform,
         ));
@@ -1031,7 +1133,7 @@ impl CanvasState {
         dw: Option<f64>,
         dh: Option<f64>,
     ) {
-        let Some(snapshot) = bitmap.bitmap_data().clone() else {
+        let Some(mut snapshot) = bitmap.bitmap_data().clone() else {
             return;
         };
 
@@ -1050,6 +1152,7 @@ impl CanvasState {
             return;
         }
 
+        convert_snapshot_to_canvas_space(&mut snapshot, self.color_space);
         let smoothing_enabled = self.state.borrow().image_smoothing_enabled;
 
         self.send_canvas_command(CanvasCommand::DrawImage(
@@ -1057,7 +1160,7 @@ impl CanvasState {
             dest_rect,
             source_rect,
             smoothing_enabled,
-            self.state.borrow().shadow_options(),
+            self.state.borrow().shadow_options(self.color_space),
             self.state.borrow().composition_options(),
             self.state.borrow().transform,
         ));
@@ -1152,11 +1255,15 @@ impl CanvasState {
     /// <https://html.spec.whatwg.org/multipage/#dom-context-2d-fillrect>
     pub(super) fn fill_rect(&self, x: f64, y: f64, width: f64, height: f64) {
         if let Some(rect) = self.create_drawable_rect(x, y, width, height) {
-            let style = self.state.borrow().fill_style.to_fill_or_stroke_style();
+            let style = self
+                .state
+                .borrow()
+                .fill_style
+                .to_fill_or_stroke_style(self.color_space);
             self.send_canvas_command(CanvasCommand::FillRect(
                 rect,
                 style,
-                self.state.borrow().shadow_options(),
+                self.state.borrow().shadow_options(self.color_space),
                 self.state.borrow().composition_options(),
                 self.state.borrow().transform,
             ));
@@ -1176,12 +1283,16 @@ impl CanvasState {
     /// <https://html.spec.whatwg.org/multipage/#dom-context-2d-strokerect>
     pub(super) fn stroke_rect(&self, x: f64, y: f64, width: f64, height: f64) {
         if let Some(rect) = self.create_drawable_rect(x, y, width, height) {
-            let style = self.state.borrow().stroke_style.to_fill_or_stroke_style();
+            let style = self
+                .state
+                .borrow()
+                .stroke_style
+                .to_fill_or_stroke_style(self.color_space);
             self.send_canvas_command(CanvasCommand::StrokeRect(
                 rect,
                 style,
                 self.state.borrow().line_options(),
-                self.state.borrow().shadow_options(),
+                self.state.borrow().shadow_options(self.color_space),
                 self.state.borrow().composition_options(),
                 self.state.borrow().transform,
             ));
@@ -1391,9 +1502,11 @@ impl CanvasState {
                     return Ok(None);
                 }
 
-                image
+                let mut snapshot = image
                     .get_raster_image_data()
-                    .ok_or(Error::InvalidState(None))?
+                    .ok_or(Error::InvalidState(None))?;
+                convert_snapshot_to_canvas_space(&mut snapshot, self.color_space);
+                snapshot
             },
             CanvasImageSource::HTMLVideoElement(ref video) => {
                 // <https://html.spec.whatwg.org/multipage/#check-the-usability-of-the-image-argument>
@@ -1401,9 +1514,11 @@ impl CanvasState {
                     return Ok(None);
                 }
 
-                video
+                let mut snapshot = video
                     .get_current_frame_data()
-                    .ok_or(Error::InvalidState(None))?
+                    .ok_or(Error::InvalidState(None))?;
+                convert_snapshot_to_canvas_space(&mut snapshot, self.color_space);
+                snapshot
             },
             CanvasImageSource::HTMLCanvasElement(ref canvas) => {
                 // <https://html.spec.whatwg.org/multipage/#check-the-usability-of-the-image-argument>
@@ -1411,7 +1526,25 @@ impl CanvasState {
                     return Err(Error::InvalidState(None));
                 }
 
-                canvas.get_image_data().ok_or(Error::InvalidState(None))?
+                let mut snapshot = canvas.get_image_data().ok_or(Error::InvalidState(None))?;
+                let src_cs = canvas.context().and_then(|context| match *context {
+                    RenderingContext::Context2d(ref ctx) => Some(ctx.color_space()),
+                    RenderingContext::Placeholder(ref ctx) => {
+                        ctx.context().and_then(|c| match *c {
+                            OffscreenRenderingContext::Context2d(ref ctx) => {
+                                Some(ctx.color_space())
+                            },
+                            _ => None,
+                        })
+                    },
+                    _ => None,
+                });
+                if let Some(src_cs) = src_cs {
+                    convert_snapshot_color_space(&mut snapshot, src_cs, self.color_space);
+                } else {
+                    convert_snapshot_to_canvas_space(&mut snapshot, self.color_space);
+                }
+                snapshot
             },
             CanvasImageSource::ImageBitmap(ref bitmap) => {
                 // <https://html.spec.whatwg.org/multipage/#check-the-usability-of-the-image-argument>
@@ -1419,10 +1552,12 @@ impl CanvasState {
                     return Err(Error::InvalidState(None));
                 }
 
-                bitmap
+                let mut snapshot = bitmap
                     .bitmap_data()
                     .clone()
-                    .ok_or(Error::InvalidState(None))?
+                    .ok_or(Error::InvalidState(None))?;
+                convert_snapshot_to_canvas_space(&mut snapshot, self.color_space);
+                snapshot
             },
             CanvasImageSource::OffscreenCanvas(ref canvas) => {
                 // <https://html.spec.whatwg.org/multipage/#check-the-usability-of-the-image-argument>
@@ -1430,12 +1565,26 @@ impl CanvasState {
                     return Err(Error::InvalidState(None));
                 }
 
-                canvas.get_image_data().ok_or(Error::InvalidState(None))?
+                let mut snapshot = canvas.get_image_data().ok_or(Error::InvalidState(None))?;
+                let src_cs = canvas.context().and_then(|context| match *context {
+                    OffscreenRenderingContext::Context2d(ref ctx) => Some(ctx.color_space()),
+                    _ => None,
+                });
+                if let Some(src_cs) = src_cs {
+                    convert_snapshot_color_space(&mut snapshot, src_cs, self.color_space);
+                } else {
+                    convert_snapshot_to_canvas_space(&mut snapshot, self.color_space);
+                }
+                snapshot
             },
-            CanvasImageSource::CSSStyleValue(ref value) => value
-                .get_url(self.base_url.clone())
-                .and_then(|url| self.fetch_image_data(url, None))
-                .ok_or(Error::InvalidState(None))?,
+            CanvasImageSource::CSSStyleValue(ref value) => {
+                let mut snapshot = value
+                    .get_url(self.base_url.clone())
+                    .and_then(|url| self.fetch_image_data(url, None))
+                    .ok_or(Error::InvalidState(None))?;
+                convert_snapshot_to_canvas_space(&mut snapshot, self.color_space);
+                snapshot
+            },
         };
 
         if repetition.is_empty() {
@@ -1545,6 +1694,7 @@ impl CanvasState {
 
         let Some((bounds, text_run)) = self.text_with_size(
             global_scope,
+            canvas,
             &text.str(),
             Point2D::new(x, y),
             size,
@@ -1555,8 +1705,11 @@ impl CanvasState {
         self.send_canvas_command(CanvasCommand::FillText(
             bounds,
             text_run,
-            self.state.borrow().fill_style.to_fill_or_stroke_style(),
-            self.state.borrow().shadow_options(),
+            self.state
+                .borrow()
+                .fill_style
+                .to_fill_or_stroke_style(self.color_space),
+            self.state.borrow().shadow_options(self.color_space),
             self.state.borrow().composition_options(),
             self.state.borrow().transform,
         ));
@@ -1591,6 +1744,7 @@ impl CanvasState {
 
         let Some((bounds, text_run)) = self.text_with_size(
             global_scope,
+            canvas,
             &text.str(),
             Point2D::new(x, y),
             size,
@@ -1601,9 +1755,12 @@ impl CanvasState {
         self.send_canvas_command(CanvasCommand::StrokeText(
             bounds,
             text_run,
-            self.state.borrow().stroke_style.to_fill_or_stroke_style(),
+            self.state
+                .borrow()
+                .stroke_style
+                .to_fill_or_stroke_style(self.color_space),
             self.state.borrow().line_options(),
-            self.state.borrow().shadow_options(),
+            self.state.borrow().shadow_options(self.color_space),
             self.state.borrow().composition_options(),
             self.state.borrow().transform,
         ));
@@ -1667,13 +1824,12 @@ impl CanvasState {
         let alphabetic_baseline = baseline.alphabetic_baseline as f64;
         let hanging_baseline = baseline.hanging_baseline as f64;
 
-        let state = self.state.borrow();
-        let anchor_x = match state.text_align {
-            CanvasTextAlign::End => total_advance,
-            CanvasTextAlign::Center => total_advance / 2.,
+        let anchor_x = match self.resolved_text_align(canvas) {
             CanvasTextAlign::Right => total_advance,
+            CanvasTextAlign::Center => total_advance / 2.,
             _ => 0.,
         } as f64;
+        let state = self.state.borrow();
         let anchor_y = match state.text_baseline {
             CanvasTextBaseline::Top => ascent,
             CanvasTextBaseline::Hanging => hanging_baseline,
@@ -1708,16 +1864,15 @@ impl CanvasState {
         canvas: Option<&HTMLCanvasElement>,
         value: DOMString,
     ) {
-        let canvas = match canvas {
-            Some(element) => element,
-            None => return, // offscreen canvas doesn't have a placeholder canvas
+        let resolved_font_style = match canvas {
+            Some(element) => {
+                let node = element.upcast::<Node>();
+                let window = element.owner_window();
+                window.resolved_font_style_query(cx, node, String::from(value))
+            },
+            None => resolve_offscreen_font(&value.str()),
         };
-        let node = canvas.upcast::<Node>();
-        let window = canvas.owner_window();
-
-        let Some(resolved_font_style) =
-            window.resolved_font_style_query(cx, node, String::from(value))
-        else {
+        let Some(resolved_font_style) = resolved_font_style else {
             // This will happen when there is a syntax error.
             return;
         };
@@ -1729,7 +1884,7 @@ impl CanvasState {
             .borrow()
             .font_style
             .clone()
-            .unwrap_or_else(|| ServoArc::new(Font::initial_values()))
+            .unwrap_or_else(|| ServoArc::new(default_canvas_font()))
     }
 
     /// <https://html.spec.whatwg.org/multipage/#dom-context-2d-font>
@@ -1894,11 +2049,20 @@ impl CanvasState {
         global: &GlobalScope,
         sw: i32,
         sh: i32,
+        settings: &ImageDataSettings,
     ) -> Fallible<DomRoot<ImageData>> {
         if sw == 0 || sh == 0 {
             return Err(Error::IndexSize(None));
         }
-        ImageData::new(cx, global, sw.unsigned_abs(), sh.unsigned_abs(), None)
+        let target_cs = settings.colorSpace.unwrap_or(self.color_space);
+        ImageData::new_with_color_space(
+            cx,
+            global,
+            sw.unsigned_abs(),
+            sh.unsigned_abs(),
+            None,
+            target_cs,
+        )
     }
 
     /// <https://html.spec.whatwg.org/multipage/#dom-context-2d-createimagedata>
@@ -1908,7 +2072,14 @@ impl CanvasState {
         global: &GlobalScope,
         imagedata: &ImageData,
     ) -> Fallible<DomRoot<ImageData>> {
-        ImageData::new(cx, global, imagedata.Width(), imagedata.Height(), None)
+        ImageData::new_with_color_space(
+            cx,
+            global,
+            imagedata.Width(),
+            imagedata.Height(),
+            None,
+            imagedata.ColorSpace(),
+        )
     }
 
     /// <https://html.spec.whatwg.org/multipage/#dom-context-2d-getimagedata>
@@ -1922,6 +2093,7 @@ impl CanvasState {
         sy: i32,
         sw: i32,
         sh: i32,
+        settings: &ImageDataSettings,
     ) -> Fallible<DomRoot<ImageData>> {
         // FIXME(nox): There are many arithmetic operations here that can
         // overflow or underflow, this should probably be audited.
@@ -1934,12 +2106,20 @@ impl CanvasState {
             return Err(Error::Security(None));
         }
 
+        let target_cs = settings.colorSpace.unwrap_or(self.color_space);
         let (origin, size) = adjust_size_sign(Point2D::new(sx, sy), Size2D::new(sw, sh));
         let read_rect = match pixels::clip(origin, size.to_u32(), canvas_size) {
             Some(rect) => rect,
             None => {
                 // All the pixels are outside the canvas surface.
-                return ImageData::new(cx, global, size.width, size.height, None);
+                return ImageData::new_with_color_space(
+                    cx,
+                    global,
+                    size.width,
+                    size.height,
+                    None,
+                    target_cs,
+                );
             },
         };
 
@@ -1957,12 +2137,19 @@ impl CanvasState {
                 },
                 SnapshotPixelFormat::RGBA,
             );
+            if self.color_type == CanvasColorType::Unorm8 {
+                convert_snapshot_style_color_space(
+                    &mut snapshot,
+                    storage_color_space(self.color_space),
+                    predefined_to_style_color_space(target_cs),
+                );
+            }
             Some(snapshot.into())
         } else {
             None
         };
 
-        ImageData::new(cx, global, size.width, size.height, data)
+        ImageData::new_with_color_space(cx, global, size.width, size.height, data, target_cs)
     }
 
     /// <https://html.spec.whatwg.org/multipage/#dom-context-2d-putimagedata>
@@ -2040,8 +2227,15 @@ impl CanvasState {
         };
 
         // Step 7.
-        let snapshot =
+        let mut snapshot =
             imagedata.get_snapshot_rect(no_gc, Rect::new(src_rect.origin, dst_rect.size));
+        if self.color_type == CanvasColorType::Unorm8 {
+            convert_snapshot_style_color_space(
+                &mut snapshot,
+                predefined_to_style_color_space(imagedata.ColorSpace()),
+                storage_color_space(self.color_space),
+            );
+        }
         // Flushing is not required for correctness, but optimization heuristics for heavy command.
         self.send_canvas_command_immediate(CanvasCommand::PutImageData(
             dst_rect,
@@ -2146,12 +2340,16 @@ impl CanvasState {
 
     /// <https://html.spec.whatwg.org/multipage/#dom-context-2d-fill>
     pub(super) fn fill_(&self, path: Path, fill_rule: CanvasFillRule) {
-        let style = self.state.borrow().fill_style.to_fill_or_stroke_style();
+        let style = self
+            .state
+            .borrow()
+            .fill_style
+            .to_fill_or_stroke_style(self.color_space);
         self.send_canvas_command(CanvasCommand::FillPath(
             style,
             path,
             fill_rule.convert(),
-            self.state.borrow().shadow_options(),
+            self.state.borrow().shadow_options(self.color_space),
             self.state.borrow().composition_options(),
             self.state.borrow().transform,
         ));
@@ -2164,12 +2362,16 @@ impl CanvasState {
     }
 
     pub(super) fn stroke_(&self, path: Path) {
-        let style = self.state.borrow().stroke_style.to_fill_or_stroke_style();
+        let style = self
+            .state
+            .borrow()
+            .stroke_style
+            .to_fill_or_stroke_style(self.color_space);
         self.send_canvas_command(CanvasCommand::StrokePath(
             path,
             style,
             self.state.borrow().line_options(),
-            self.state.borrow().shadow_options(),
+            self.state.borrow().shadow_options(self.color_space),
             self.state.borrow().composition_options(),
             self.state.borrow().transform,
         ));
@@ -2429,6 +2631,7 @@ impl CanvasState {
     fn text_with_size(
         &self,
         global_scope: &GlobalScope,
+        canvas: Option<&HTMLCanvasElement>,
         text: &str,
         origin: Point2D<f64>,
         size: f64,
@@ -2480,13 +2683,24 @@ impl CanvasState {
         if let Some(max_width) = max_width {
             let new_size = (max_width / total_advance * size).floor().max(5.);
             if total_advance > max_width && new_size != size {
-                return self.text_with_size(global_scope, &text, origin, new_size, Some(max_width));
+                return self.text_with_size(
+                    global_scope,
+                    canvas,
+                    &text,
+                    origin,
+                    new_size,
+                    Some(max_width),
+                );
             }
         }
 
         // > Step 7: Find the anchor point for the line of text.
-        let start =
-            self.find_anchor_point_for_line_of_text(origin, first_font.metrics(), total_advance);
+        let start = self.find_anchor_point_for_line_of_text(
+            canvas,
+            origin,
+            first_font.metrics(),
+            total_advance,
+        );
 
         // > Step 8: Let result be an array constructed by iterating over each glyph in the inline box
         // > from left to right (if any), adding to the array, for each glyph, the shape of the glyph
@@ -2497,9 +2711,7 @@ impl CanvasState {
             for glyph_and_position in text_run.glyphs_and_positions.iter_mut() {
                 glyph_and_position.point += Vector2D::new(start.x as f32, start.y as f32);
             }
-            bounds
-                .get_or_insert(text_run.bounds)
-                .union(&text_run.bounds);
+            bounds = Some(bounds.map_or(text_run.bounds, |b: Rect<f64>| b.union(&text_run.bounds)));
         }
 
         Some((
@@ -2568,29 +2780,35 @@ impl CanvasState {
         runs
     }
 
-    /// Find the *anchor_point* for the given parameters of a line of text.
-    /// See <https://html.spec.whatwg.org/multipage/#text-preparation-algorithm>.
-    fn find_anchor_point_for_line_of_text(
-        &self,
-        origin: Point2D<f64>,
-        metrics: &FontMetrics,
-        width: f64,
-    ) -> Point2D<f64> {
-        let state = self.state.borrow();
-        let is_rtl = match state.direction {
+    fn is_rtl(&self, canvas: Option<&HTMLCanvasElement>) -> bool {
+        match self.state.borrow().direction {
             CanvasDirection::Ltr => false,
             CanvasDirection::Rtl => true,
-            CanvasDirection::Inherit => false, // TODO: resolve direction wrt to canvas element
-        };
+            CanvasDirection::Inherit => canvas.is_some_and(element_direction_is_rtl),
+        }
+    }
 
-        let text_align = match self.text_align() {
+    fn resolved_text_align(&self, canvas: Option<&HTMLCanvasElement>) -> CanvasTextAlign {
+        let is_rtl = self.is_rtl(canvas);
+        match self.text_align() {
             CanvasTextAlign::Start if is_rtl => CanvasTextAlign::Right,
             CanvasTextAlign::Start => CanvasTextAlign::Left,
             CanvasTextAlign::End if is_rtl => CanvasTextAlign::Left,
             CanvasTextAlign::End => CanvasTextAlign::Right,
             text_align => text_align,
-        };
-        let anchor_x = match text_align {
+        }
+    }
+
+    /// Find the *anchor_point* for the given parameters of a line of text.
+    /// See <https://html.spec.whatwg.org/multipage/#text-preparation-algorithm>.
+    fn find_anchor_point_for_line_of_text(
+        &self,
+        canvas: Option<&HTMLCanvasElement>,
+        origin: Point2D<f64>,
+        metrics: &FontMetrics,
+        width: f64,
+    ) -> Point2D<f64> {
+        let anchor_x = match self.resolved_text_align(canvas) {
             CanvasTextAlign::Center => -width / 2.,
             CanvasTextAlign::Right => -width,
             _ => 0.,
@@ -2609,6 +2827,236 @@ impl CanvasState {
 
         origin + Vector2D::new(anchor_x, anchor_y)
     }
+}
+
+fn predefined_to_style_color_space(color_space: PredefinedColorSpace) -> ColorSpace {
+    match color_space {
+        PredefinedColorSpace::Srgb => ColorSpace::Srgb,
+        PredefinedColorSpace::Srgb_linear => ColorSpace::SrgbLinear,
+        PredefinedColorSpace::Display_p3 => ColorSpace::DisplayP3,
+        PredefinedColorSpace::Display_p3_linear => ColorSpace::DisplayP3Linear,
+    }
+}
+
+/// Backing-store color space for 8-bit canvas framebuffers: linear wide-gamut
+/// contexts store transfer-encoded sRGB/Display P3 pixels to avoid linear 8-bit
+/// quantization while keeping logical `colorSpace` metadata unchanged.
+fn storage_color_space(color_space: PredefinedColorSpace) -> ColorSpace {
+    match color_space {
+        PredefinedColorSpace::Srgb | PredefinedColorSpace::Srgb_linear => ColorSpace::Srgb,
+        PredefinedColorSpace::Display_p3 | PredefinedColorSpace::Display_p3_linear => {
+            ColorSpace::DisplayP3
+        },
+    }
+}
+
+pub(super) fn color_in_canvas_space(
+    color: AbsoluteColor,
+    color_space: PredefinedColorSpace,
+) -> AbsoluteColor {
+    let target_space = storage_color_space(color_space);
+    let converted = color.to_color_space(target_space);
+    let c0 = if converted.flags.contains(ColorFlags::C0_IS_NONE) {
+        0.0
+    } else {
+        converted.components.0
+    }
+    .clamp(0.0, 1.0);
+    let c1 = if converted.flags.contains(ColorFlags::C1_IS_NONE) {
+        0.0
+    } else {
+        converted.components.1
+    }
+    .clamp(0.0, 1.0);
+    let c2 = if converted.flags.contains(ColorFlags::C2_IS_NONE) {
+        0.0
+    } else {
+        converted.components.2
+    }
+    .clamp(0.0, 1.0);
+    let alpha = if converted.flags.contains(ColorFlags::ALPHA_IS_NONE) {
+        0.0
+    } else {
+        converted.alpha
+    }
+    .clamp(0.0, 1.0);
+    let mut packed = AbsoluteColor::new(ColorSpace::Srgb, c0, c1, c2, alpha);
+    packed.flags = ColorFlags::IS_LEGACY_SRGB;
+    packed
+}
+
+fn convert_snapshot_style_color_space(
+    snapshot: &mut Snapshot,
+    src_cs: ColorSpace,
+    dst_cs: ColorSpace,
+) {
+    if src_cs == dst_cs {
+        return;
+    }
+    snapshot.transform(
+        SnapshotAlphaMode::Transparent {
+            premultiplied: false,
+        },
+        SnapshotPixelFormat::RGBA,
+    );
+    for px in snapshot.as_raw_bytes_mut().chunks_exact_mut(4) {
+        if px[3] == 0 {
+            continue;
+        }
+        let converted = AbsoluteColor::new(
+            src_cs,
+            px[0] as f32 / 255.0,
+            px[1] as f32 / 255.0,
+            px[2] as f32 / 255.0,
+            px[3] as f32 / 255.0,
+        )
+        .to_color_space(dst_cs);
+        px[0] = (converted.components.0.clamp(0.0, 1.0) * 255.0).round() as u8;
+        px[1] = (converted.components.1.clamp(0.0, 1.0) * 255.0).round() as u8;
+        px[2] = (converted.components.2.clamp(0.0, 1.0) * 255.0).round() as u8;
+    }
+}
+
+fn convert_snapshot_color_space(
+    snapshot: &mut Snapshot,
+    src: PredefinedColorSpace,
+    dst: PredefinedColorSpace,
+) {
+    convert_snapshot_style_color_space(
+        snapshot,
+        storage_color_space(src),
+        storage_color_space(dst),
+    );
+}
+
+fn snapshot_color_space_to_style(cs: SnapshotColorSpace) -> ColorSpace {
+    match cs {
+        SnapshotColorSpace::Srgb => ColorSpace::Srgb,
+        SnapshotColorSpace::DisplayP3 => ColorSpace::DisplayP3,
+        SnapshotColorSpace::A98Rgb => ColorSpace::A98Rgb,
+        SnapshotColorSpace::Rec2020 => ColorSpace::Rec2020,
+    }
+}
+
+fn convert_snapshot_to_canvas_space(snapshot: &mut Snapshot, dst: PredefinedColorSpace) {
+    let src_cs = snapshot_color_space_to_style(snapshot.color_space());
+    let dst_cs = storage_color_space(dst);
+    if src_cs == dst_cs {
+        return;
+    }
+    convert_snapshot_style_color_space(snapshot, src_cs, dst_cs);
+    let target_snapshot_cs = match dst_cs {
+        ColorSpace::DisplayP3 => SnapshotColorSpace::DisplayP3,
+        _ => SnapshotColorSpace::Srgb,
+    };
+    snapshot.set_color_space(target_snapshot_cs);
+}
+
+fn element_direction_is_rtl(canvas: &HTMLCanvasElement) -> bool {
+    let element = canvas.upcast::<Element>();
+    if element.has_css_layout_box() {
+        if let Some(style) = element.style() {
+            return style.get_inherited_box().direction == StyleDirection::Rtl;
+        }
+    }
+    for ancestor in canvas
+        .upcast::<Node>()
+        .inclusive_ancestors(ShadowIncluding::No)
+    {
+        if let Some(html_element) = ancestor.downcast::<HTMLElement>() {
+            if let Some(direction) = html_element.directionality() {
+                return direction == "rtl";
+            }
+        }
+    }
+    false
+}
+
+#[derive(Debug)]
+struct OffscreenFontMetricsProvider;
+
+impl FontMetricsProvider for OffscreenFontMetricsProvider {
+    fn query_font_metrics(
+        &self,
+        _vertical: bool,
+        _font: &Font,
+        base_size: CSSPixelLength,
+        _flags: QueryFontMetricsFlags,
+    ) -> StyleFontMetrics {
+        StyleFontMetrics {
+            x_height: Some(base_size * 0.5),
+            zero_advance_measure: Some(base_size * 0.5),
+            cap_height: Some(base_size),
+            ic_width: Some(base_size),
+            ascent: base_size,
+            ..Default::default()
+        }
+    }
+
+    fn base_size_for_generic(&self, _generic: GenericFontFamily) -> Length {
+        Length::new(16.0)
+    }
+}
+
+fn default_canvas_font() -> Font {
+    let mut font = Font::initial_values();
+    font.font_family = computed_font::FontFamily::generic(GenericFontFamily::SansSerif).clone();
+    font.font_size = FontSize {
+        computed_size: NonNegativeLength::new(10.0),
+        used_size: NonNegativeLength::new(10.0),
+        keyword_info: KeywordInfo::none(),
+    };
+    font.compute_font_hash();
+    font
+}
+
+fn resolve_offscreen_font(value: &str) -> Option<ServoArc<Font>> {
+    thread_local! {
+        static OFFSCREEN_FONT_DEVICE: Device = Device::new(
+            ComputedValues::initial_values_with_font_override(default_canvas_font()),
+            Box::new(OffscreenFontMetricsProvider),
+            MediaData {
+                media_type: MediaType::screen(),
+                quirks_mode: QuirksMode::NoQuirks,
+                viewport_size: euclid::Size2D::new(300.0, 150.0),
+                device_size: euclid::Size2D::new(300.0, 150.0),
+                device_pixel_ratio: Scale::new(1.0),
+                prefers_color_scheme: PrefersColorScheme::Light,
+                primary_pointer_capabilities: PointerCapabilities::default(),
+                all_pointer_capabilities: PointerCapabilities::default(),
+            },
+        );
+    }
+
+    let parser_context = parser_context_for_anonymous_content(
+        CssRuleType::Style,
+        ParsingMode::DEFAULT,
+        &ANONYMOUS_CONTENT_URL_DATA,
+    );
+    let mut parser = Parser::new(value);
+    let parsed = parser
+        .parse_entirely(|parser| css_font_shorthand::parse_value(&parser_context, parser))
+        .ok()?;
+    if matches!(parsed.font_family, specified_font::FontFamily::System(_)) ||
+        matches!(parsed.font_size, SpecifiedFontSize::System(_))
+    {
+        return None;
+    }
+
+    let mut font = default_canvas_font();
+    OFFSCREEN_FONT_DEVICE.with(|device| {
+        ComputedContext::for_media_query_evaluation(device, QuirksMode::NoQuirks, |ctx| {
+            font.font_style = parsed.font_style.to_computed_value(ctx);
+            font.font_weight = parsed.font_weight.to_computed_value(ctx);
+            font.font_width = parsed.font_width.to_computed_value(ctx);
+            font.font_variant_caps = parsed.font_variant_caps;
+            font.font_size = parsed.font_size.to_computed_value(ctx);
+            font.line_height = parsed.line_height.to_computed_value(ctx);
+            font.font_family = parsed.font_family.to_computed_value(ctx);
+            font.compute_font_hash();
+        });
+    });
+    Some(ServoArc::new(font))
 }
 
 impl Drop for CanvasState {

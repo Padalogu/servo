@@ -221,6 +221,9 @@ pub trait LayoutNode<'dom>: Copy + Debug + NodeInfo + Send + Sync {
     /// Return the [`SVGElementData`] for this node, if it is an SVG subtree.
     fn svg_data(&self) -> Option<SVGElementData<'dom>>;
 
+    /// Read and clear the one-shot flag skipping redundant layout SVG serialization requeueing.
+    fn take_svg_skip_layout_requeue(&self) -> bool;
+
     /// Return the [`HTMLMediaData`] for this node, if it is a media element.
     fn media_data(&self) -> Option<HTMLMediaData>;
 

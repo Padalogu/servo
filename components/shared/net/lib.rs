@@ -6,7 +6,8 @@
 
 use std::collections::hash_map::Entry;
 use std::fmt::{self, Debug, Display};
-use std::sync::{LazyLock, OnceLock};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, LazyLock, OnceLock};
 use std::thread::{self, JoinHandle};
 
 use bytes::Bytes;
@@ -17,6 +18,7 @@ use headers::{ContentType, HeaderMapExt, ReferrerPolicy as ReferrerPolicyHeader}
 use http::{HeaderMap, HeaderValue, StatusCode, header};
 use hyper_serde::Serde;
 use hyper_util::client::legacy::Error as HyperError;
+use ipc_channel::ipc::IpcSharedMemory;
 use malloc_size_of::malloc_size_of_is_0;
 use malloc_size_of_derive::MallocSizeOf;
 use mime::Mime;
@@ -29,7 +31,8 @@ use request::RequestId;
 use rustc_hash::FxHashMap;
 use rustls::{CipherSuite, NamedGroup, ProtocolVersion};
 use rustls_pki_types::CertificateDer;
-use serde::{Deserialize, Serialize};
+use serde::de::VariantAccess;
+use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use serde_with::{FromInto, serde_as};
 use servo_base::generic_channel::{
     self, CallbackSetter, GenericCallback, GenericOneshotSender, GenericSend, GenericSender,
@@ -45,11 +48,20 @@ use crate::response::RedirectTaint;
 #[derive(Clone, Copy, Debug, Deserialize, Eq, Hash, PartialEq, Serialize)]
 pub struct CookieOperationId(pub u64);
 
+/// Request/document context for cookie storage and retrieval (`SameSite` and `Partitioned`).
+#[derive(Clone, Debug, Default, Deserialize, Eq, MallocSizeOf, PartialEq, Serialize)]
+pub struct CookieContext {
+    pub is_cross_site: bool,
+    pub partition_key: Option<Site>,
+    pub enforce_partition: bool,
+}
+
 use crate::fetch::headers::determine_nosniff;
 use crate::filemanager_thread::FileManagerThreadMsg;
 use crate::http_status::HttpStatus;
 use crate::mime_classifier::{ApacheBugFlag, MimeClassifier};
 use crate::request::{Request, RequestBuilder};
+use crate::pub_domains::Site;
 use crate::response::{Response, ResponseInit};
 
 pub mod blob_url_store;
@@ -587,14 +599,184 @@ pub type CoreResourceThread = GenericSender<CoreResourceMsg>;
 // the "Arc" hack implicitly in future.
 // See discussion: http://logs.glob.uno/?c=mozilla%23servo&s=16+May+2016&e=16+May+2016#c430412
 // See also: https://github.com/servo/servo/blob/735480/components/script/script_thread.rs#L313
+fn use_ipc() -> bool {
+    servo_config::opts::get().multiprocess || servo_config::opts::get().force_ipc
+}
+
+/// Multiprocess-safe monotonic cookie jar version counter.
+///
+/// Backed by an 8-byte `MAP_SHARED` `IpcSharedMemory` region in multiprocess/IPC mode and an
+/// `Arc<AtomicU64>` in single-process mode, allowing content processes to validate cached
+/// `document.cookie` values with an atomic load and zero IPC round-trips.
+#[derive(Clone, Debug)]
+pub struct SharedCookieVersion(SharedCookieVersionInner);
+
+#[derive(Clone, Debug)]
+enum SharedCookieVersionInner {
+    Ipc(IpcSharedMemory),
+    InProcess(Arc<AtomicU64>),
+}
+
+impl SharedCookieVersion {
+    pub fn new() -> Self {
+        if use_ipc() {
+            Self(SharedCookieVersionInner::Ipc(
+                IpcSharedMemory::from_bytes(&1u64.to_ne_bytes()),
+            ))
+        } else {
+            Self(SharedCookieVersionInner::InProcess(Arc::new(
+                AtomicU64::new(1),
+            )))
+        }
+    }
+
+    #[inline]
+    fn as_atomic(&self) -> &AtomicU64 {
+        match &self.0 {
+            SharedCookieVersionInner::InProcess(counter) => counter,
+            SharedCookieVersionInner::Ipc(shmem) => {
+                let bytes: &[u8] = shmem;
+                assert!(
+                    bytes.len() >= std::mem::size_of::<u64>(),
+                    "SharedCookieVersion shared memory too small: {}",
+                    bytes.len()
+                );
+                let ptr = bytes.as_ptr();
+                assert_eq!(
+                    ptr.align_offset(std::mem::align_of::<AtomicU64>()),
+                    0,
+                    "SharedCookieVersion shared memory pointer is not 8-byte aligned"
+                );
+                // SAFETY: `shmem` is an 8-byte `IpcSharedMemory` region mapped
+                // `PROT_READ | PROT_WRITE, MAP_SHARED` with verified length >= 8 and 8-byte
+                // alignment, and every concurrent access goes through `AtomicU64`.
+                #[expect(unsafe_code)]
+                unsafe {
+                    &*(ptr as *const AtomicU64)
+                }
+            },
+        }
+    }
+
+    #[inline]
+    pub fn load(&self) -> u64 {
+        self.as_atomic().load(Ordering::Acquire)
+    }
+
+    #[inline]
+    pub fn bump(&self) -> u64 {
+        self.as_atomic()
+            .fetch_add(1, Ordering::AcqRel)
+            .wrapping_add(1)
+    }
+}
+
+impl Default for SharedCookieVersion {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl Serialize for SharedCookieVersion {
+    fn serialize<S: Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
+        match &self.0 {
+            SharedCookieVersionInner::Ipc(memory) => {
+                s.serialize_newtype_variant("SharedCookieVersion", 0, "Ipc", memory)
+            },
+            SharedCookieVersionInner::InProcess(arc) => {
+                if use_ipc() {
+                    return Err(serde::ser::Error::custom(
+                        "InProcess SharedCookieVersion found in multiprocess mode!",
+                    ));
+                }
+                let address = Arc::into_raw(arc.clone()) as usize;
+                s.serialize_newtype_variant("SharedCookieVersion", 1, "InProcess", &address)
+            },
+        }
+    }
+}
+
+struct SharedCookieVersionVisitor;
+
+impl<'de> serde::de::Visitor<'de> for SharedCookieVersionVisitor {
+    type Value = SharedCookieVersion;
+
+    fn expecting(&self, formatter: &mut fmt::Formatter) -> fmt::Result {
+        formatter.write_str("a SharedCookieVersion variant")
+    }
+
+    fn visit_enum<A>(self, data: A) -> Result<Self::Value, A::Error>
+    where
+        A: serde::de::EnumAccess<'de>,
+    {
+        #[derive(Deserialize)]
+        enum SharedCookieVersionVariantNames {
+            Ipc,
+            InProcess,
+        }
+
+        let (variant_name, variant_data): (SharedCookieVersionVariantNames, _) = data.variant()?;
+
+        match variant_name {
+            SharedCookieVersionVariantNames::Ipc => variant_data
+                .newtype_variant::<IpcSharedMemory>()
+                .map(|memory| SharedCookieVersion(SharedCookieVersionInner::Ipc(memory))),
+            SharedCookieVersionVariantNames::InProcess => {
+                if use_ipc() {
+                    return Err(serde::de::Error::custom(
+                        "InProcess SharedCookieVersion found in multiprocess mode!",
+                    ));
+                }
+                let addr = variant_data.newtype_variant::<usize>()?;
+                let ptr = addr as *const AtomicU64;
+                // SAFETY: `!use_ipc()` guarantees sender and receiver are in the same address
+                // space, and `addr` was produced by `Arc::into_raw(arc.clone())` in `serialize`.
+                #[expect(unsafe_code)]
+                let arc = unsafe { Arc::from_raw(ptr) };
+                Ok(SharedCookieVersion(SharedCookieVersionInner::InProcess(
+                    arc,
+                )))
+            },
+        }
+    }
+}
+
+impl<'de> Deserialize<'de> for SharedCookieVersion {
+    fn deserialize<D>(d: D) -> Result<SharedCookieVersion, D::Error>
+    where
+        D: Deserializer<'de>,
+    {
+        d.deserialize_enum(
+            "SharedCookieVersion",
+            &["Ipc", "InProcess"],
+            SharedCookieVersionVisitor,
+        )
+    }
+}
+
 #[derive(Clone, Debug, Deserialize, Serialize)]
 pub struct ResourceThreads {
     pub core_thread: CoreResourceThread,
+    cookie_version: SharedCookieVersion,
 }
 
 impl ResourceThreads {
     pub fn new(core_thread: CoreResourceThread) -> ResourceThreads {
-        ResourceThreads { core_thread }
+        Self::new_with_cookie_version(core_thread, SharedCookieVersion::new())
+    }
+
+    pub fn new_with_cookie_version(
+        core_thread: CoreResourceThread,
+        cookie_version: SharedCookieVersion,
+    ) -> ResourceThreads {
+        ResourceThreads {
+            core_thread,
+            cookie_version,
+        }
+    }
+
+    pub fn cookie_version(&self) -> &SharedCookieVersion {
+        &self.cookie_version
     }
 
     pub fn cache_entries(&self) -> Vec<CacheEntryDescriptor> {
@@ -626,6 +808,7 @@ impl ResourceThreads {
     }
 
     pub fn clear_cookies_for_sites(&self, sites: &[&str]) {
+        self.cookie_version.bump();
         let sites = sites.iter().map(|site| site.to_string()).collect();
         let (sender, receiver) = generic_channel::channel().unwrap();
         let _ = self
@@ -635,6 +818,7 @@ impl ResourceThreads {
     }
 
     pub fn clear_cookies(&self) {
+        self.cookie_version.bump();
         let (sender, receiver) = generic_channel::channel().unwrap();
         let _ = self
             .core_thread
@@ -656,6 +840,7 @@ impl ResourceThreads {
     }
 
     pub fn clear_session_cookies(&self) {
+        self.cookie_version.bump();
         let (sender, receiver) = generic_channel::channel().unwrap();
         let _ = self
             .core_thread
@@ -664,6 +849,7 @@ impl ResourceThreads {
     }
 
     pub fn set_cookie_for_url(&self, url: ServoUrl, cookie: Cookie<'static>, source: CookieSource) {
+        self.cookie_version.bump();
         let _ = self.core_thread.send(CoreResourceMsg::SetCookieForUrl(
             url,
             Serde(cookie),
@@ -678,6 +864,7 @@ impl ResourceThreads {
         cookie: Cookie<'static>,
         source: CookieSource,
     ) {
+        self.cookie_version.bump();
         let (sender, receiver) = generic_channel::channel().unwrap();
         let _ = self.core_thread.send(CoreResourceMsg::SetCookieForUrl(
             url,
@@ -706,6 +893,7 @@ impl ResourceThreads {
         cookie: Cookie<'static>,
         source: CookieSource,
     ) {
+        self.cookie_version.bump();
         let _ = self
             .core_thread
             .send(CoreResourceMsg::EmbedderSetCookieForUrl(
@@ -717,12 +905,14 @@ impl ResourceThreads {
     }
 
     pub fn clear_cookies_async(&self, id: CookieOperationId) {
+        self.cookie_version.bump();
         let _ = self
             .core_thread
             .send(CoreResourceMsg::EmbedderClearCookies(id));
     }
 
     pub fn clear_session_cookies_async(&self, id: CookieOperationId) {
+        self.cookie_version.bump();
         let _ = self
             .core_thread
             .send(CoreResourceMsg::EmbedderClearSessionCookies(id));
@@ -792,6 +982,11 @@ pub enum CoreResourceMsg {
         ResponseInit,
         GenericCallback<FetchResponseMsg>,
     ),
+    /// Pre-warm DNS / network readiness for an external origin discovered by `<link>`.
+    WarmupOrigin {
+        webview_id: Option<servo_base::id::WebViewId>,
+        url: ServoUrl,
+    },
     /// Store a cookie for a given originating URL.
     /// If a sender is provided, the caller will block until the cookie is stored.
     SetCookieForUrl(
@@ -802,6 +997,13 @@ pub enum CoreResourceMsg {
     ),
     /// Store a set of cookies for a given originating URL
     SetCookiesForUrl(ServoUrl, Vec<Serde<Cookie<'static>>>, CookieSource),
+    /// Store a set of cookies for a given originating URL with SameSite/partition context
+    SetCookiesForUrlWithContext(
+        ServoUrl,
+        Vec<Serde<Cookie<'static>>>,
+        CookieSource,
+        CookieContext,
+    ),
     SetCookieForUrlAsync(
         CookieStoreId,
         ServoUrl,
@@ -810,6 +1012,16 @@ pub enum CoreResourceMsg {
     ),
     /// Retrieve the stored cookies as a header string for a given URL.
     GetCookieStringForUrl(ServoUrl, GenericSender<Option<String>>, CookieSource),
+    /// Retrieve the stored cookies as a header string for a given URL along with
+    /// the cookie version at the time of the read.
+    GetVersionedCookieStringForUrl(ServoUrl, GenericSender<(u64, Option<String>)>, CookieSource),
+    /// Retrieve the stored cookies with SameSite/partition context along with cookie version.
+    GetVersionedCookieStringForUrlWithContext(
+        ServoUrl,
+        GenericSender<(u64, Option<String>)>,
+        CookieSource,
+        CookieContext,
+    ),
     /// Retrieve the stored cookies as a vector for the given URL.
     /// The response is sent via the provided sender.
     GetCookiesForUrl(
@@ -1450,3 +1662,49 @@ pub fn set_default_accept_language(headers: &mut HeaderMap) {
 }
 
 pub static PRIVILEGED_SECRET: LazyLock<u32> = LazyLock::new(|| rng().next_u32());
+
+#[cfg(test)]
+mod shared_cookie_version_tests {
+    use std::sync::Arc;
+    use std::sync::atomic::AtomicU64;
+
+    use ipc_channel::ipc::{self, IpcSharedMemory};
+
+    use super::{SharedCookieVersion, SharedCookieVersionInner};
+    use crate::generic_channel;
+
+    #[test]
+    fn test_shared_cookie_version_in_process() {
+        let v1 = SharedCookieVersion(SharedCookieVersionInner::InProcess(Arc::new(
+            AtomicU64::new(1),
+        )));
+        assert_eq!(v1.load(), 1);
+
+        let (tx, rx) = generic_channel::channel().unwrap();
+        tx.send(v1.clone()).unwrap();
+        let v2 = rx.recv().unwrap();
+
+        assert_eq!(v1.bump(), 2);
+        assert_eq!(v2.load(), 2);
+        assert_eq!(v2.bump(), 3);
+        assert_eq!(v1.load(), 3);
+    }
+
+    #[test]
+    fn test_shared_cookie_version_ipc_shared_memory() {
+        let v1 = SharedCookieVersion(SharedCookieVersionInner::Ipc(
+            IpcSharedMemory::from_bytes(&1u64.to_ne_bytes()),
+        ));
+        assert_eq!(v1.load(), 1);
+
+        let (tx, rx) = ipc::channel().unwrap();
+        tx.send(v1.clone()).unwrap();
+        let v2 = rx.recv().unwrap();
+
+        assert_eq!(v2.load(), 1);
+        assert_eq!(v1.bump(), 2);
+        assert_eq!(v2.load(), 2);
+        assert_eq!(v2.bump(), 3);
+        assert_eq!(v1.load(), 3);
+    }
+}
