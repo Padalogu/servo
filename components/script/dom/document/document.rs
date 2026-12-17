@@ -642,6 +642,9 @@ pub(crate) struct Document {
     /// Information on elements needing restyle to ship over to layout when the
     /// time comes.
     pending_restyles: DomRefCell<FxHashMap<Dom<Element>, NoTrace<PendingRestyle>>>,
+    /// Whether script-time `:has()` relative selector invalidation has marked
+    /// elements dirty directly in `ElementData` since the last reflow.
+    has_pending_relative_selector_invalidations: Cell<bool>,
     /// A collection of reasons that the [`Document`] needs to be restyled at the next
     /// opportunity for a reflow. If this is empty, then the [`Document`] does not need to
     /// be restyled.
@@ -1309,6 +1312,93 @@ impl Document {
         self.set_dirty_root(no_gc, Some(&*new_dirty_root));
     }
 
+    /// Marks `element` dirty and updates `dirty_root` to the flat-tree lowest common ancestor
+    /// of `element` and the previous `dirty_root` without relying on `HAS_DIRTY_DESCENDANTS`
+    /// as a visited marker. Safe after `TreeStyleInvalidator` has already set
+    /// `HAS_DIRTY_DESCENDANTS` on `element` or intermediate descendants.
+    pub(crate) fn note_dirty_element_force(&self, no_gc: &NoGC, element: &Element) {
+        let node = element.upcast::<Node>();
+        debug_assert!(*node.owner_doc() == *self);
+        if !node.is_connected() {
+            return;
+        }
+
+        let parent_element = match node.parent_in_flat_tree(no_gc) {
+            FlatTreeParent::Parent(parent) => UnrootedDom::downcast::<Element>(parent),
+            FlatTreeParent::NotInFlatTree | FlatTreeParent::RootNode => return,
+        };
+        if let Some(parent_element) = parent_element {
+            if !parent_element.is_styled() || parent_element.is_display_none() {
+                return;
+            }
+        }
+
+        let Some(old_dirty_root) = self.dirty_root.get() else {
+            node.set_flag(NodeFlags::HAS_DIRTY_DESCENDANTS, true);
+            self.set_dirty_root(no_gc, Some(element));
+            return;
+        };
+
+        if &*old_dirty_root == element {
+            node.set_flag(NodeFlags::HAS_DIRTY_DESCENDANTS, true);
+            return;
+        }
+
+        let el_ancestors: Vec<UnrootedDom<'_, Element>> = node
+            .inclusive_ancestors_in_flat_tree_unrooted(no_gc)
+            .filter_map(UnrootedDom::downcast::<Element>)
+            .collect();
+        let old_ancestors: Vec<UnrootedDom<'_, Element>> = old_dirty_root
+            .upcast::<Node>()
+            .inclusive_ancestors_in_flat_tree_unrooted(no_gc)
+            .filter_map(UnrootedDom::downcast::<Element>)
+            .collect();
+
+        let new_dirty_root = old_ancestors
+            .iter()
+            .find(|old_anc| el_ancestors.iter().any(|el_anc| **el_anc == ***old_anc))
+            .cloned()
+            .or_else(|| self.get_document_element_unrooted(no_gc));
+
+        let Some(new_dirty_root) = new_dirty_root else {
+            self.set_dirty_root(no_gc, None);
+            return;
+        };
+
+        for anc in &el_ancestors {
+            anc.upcast::<Node>()
+                .set_flag(NodeFlags::HAS_DIRTY_DESCENDANTS, true);
+            if **anc == *new_dirty_root {
+                break;
+            }
+        }
+        for anc in &old_ancestors {
+            anc.upcast::<Node>()
+                .set_flag(NodeFlags::HAS_DIRTY_DESCENDANTS, true);
+            if **anc == *new_dirty_root {
+                break;
+            }
+        }
+        new_dirty_root
+            .upcast::<Node>()
+            .set_flag(NodeFlags::HAS_DIRTY_DESCENDANTS, true);
+
+        for ancestor in new_dirty_root
+            .upcast::<Node>()
+            .inclusive_ancestors_in_flat_tree_unrooted(no_gc)
+            .skip(1)
+        {
+            ancestor.set_flag(NodeFlags::HAS_DIRTY_DESCENDANTS, false);
+        }
+
+        self.set_dirty_root(no_gc, Some(&**new_dirty_root));
+    }
+
+    pub(crate) fn note_relative_selector_invalidation(&self) {
+        self.has_pending_relative_selector_invalidations.set(true);
+        self.add_restyle_reason(RestyleReason::DOMChanged);
+    }
+
     fn set_dirty_root(&self, no_gc: &NoGC, new_dirty_root: Option<&Element>) {
         // Assertion: No nodes above the dirty root should be marked with the HAS_DIRTY_DESCENDANTS flag.
         debug_assert!(new_dirty_root.as_ref().is_none_or(|new_dirty_root| {
@@ -1631,12 +1721,14 @@ impl Document {
                 snapshot.other_attributes_changed ||
                 !snapshot.changed_attrs.is_empty() ||
                 snapshot.attrs.is_some() ||
+                snapshot.custom_states.is_some() ||
                 snapshot.state.is_some_and(|old_state| old_state != el.state())
         })
     }
 
     pub(crate) fn can_serve_cached_resolved_style_for_element(&self, el: &Element) -> bool {
         if self.has_global_restyle_reason() ||
+            self.has_pending_relative_selector_invalidations.get() ||
             !el.is_styled() ||
             self.animation_manager().running_animation_count() > 0 ||
             self.has_active_web_animations() ||
@@ -1655,6 +1747,8 @@ impl Document {
             ElementSelectorFlags::HAS_SLOW_SELECTOR_NTH |
             ElementSelectorFlags::HAS_SLOW_SELECTOR_NTH_OF |
             ElementSelectorFlags::HAS_EDGE_CHILD_SELECTOR |
+            ElementSelectorFlags::ANCHORS_RELATIVE_SELECTOR |
+            ElementSelectorFlags::ANCHORS_RELATIVE_SELECTOR_NON_SUBJECT |
             ElementSelectorFlags::RELATIVE_SELECTOR_SEARCH_DIRECTION_ANCESTOR_SIBLING;
 
         for ancestor in el.upcast::<Node>().inclusive_ancestors(ShadowIncluding::Yes) {
@@ -1683,8 +1777,8 @@ impl Document {
                     return false;
                 }
 
-                // A preceding sibling with a pending style/DOM change could match
-                // a sibling combinator (+, ~) or structural pseudo-class on this ancestor.
+                // A preceding sibling with a pending style/DOM change or `:has()` non-subject
+                // anchor could affect this ancestor via sibling combinators (+, ~).
                 let mut steps = 0usize;
                 let mut sib = ancestor.GetPreviousSibling();
                 while let Some(prev) = sib {
@@ -1693,6 +1787,12 @@ impl Document {
                         return false;
                     }
                     if let Some(prev_el) = prev.downcast::<Element>() {
+                        if prev_el.get_selector_flags().intersects(
+                            ElementSelectorFlags::ANCHORS_RELATIVE_SELECTOR_NON_SUBJECT |
+                                ElementSelectorFlags::RELATIVE_SELECTOR_SEARCH_DIRECTION_ANCESTOR_SIBLING,
+                        ) {
+                            return false;
+                        }
                         if let Some(entry) = pending_restyles.get(&Dom::from_ref(prev_el)) {
                             if Self::pending_restyle_invalidates_style(prev_el, &entry.0) {
                                 return false;
@@ -1726,7 +1826,9 @@ impl Document {
             condition.insert(RestyleReason::DOMChanged);
         }
 
-        if !self.pending_restyles.borrow().is_empty() {
+        if !self.pending_restyles.borrow().is_empty() ||
+            self.has_pending_relative_selector_invalidations.get()
+        {
             condition.insert(RestyleReason::PendingRestyles);
         }
 
@@ -4902,6 +5004,7 @@ impl Document {
             internal_ancestor_origin_objects_list: Default::default(),
             appropriate_template_contents_owner_document: Default::default(),
             pending_restyles: DomRefCell::new(FxHashMap::default()),
+            has_pending_relative_selector_invalidations: Cell::new(false),
             needs_restyle: Cell::new(RestyleReason::DOMChanged),
             origin: DomRefCell::new(origin),
             referrer,
@@ -5537,6 +5640,29 @@ impl Document {
         }
     }
 
+    pub(crate) fn element_custom_states_will_change(
+        &self,
+        el: &Element,
+        current_states: &indexmap::IndexSet<DOMString>,
+    ) {
+        if !el.upcast::<Node>().is_connected() {
+            return;
+        }
+        let mut entry = self.ensure_pending_restyle(el);
+        if entry.snapshot.is_none() {
+            entry.snapshot = Some(Snapshot::new());
+        }
+        let snapshot = entry.snapshot.as_mut().unwrap();
+        if snapshot.custom_states.is_none() {
+            snapshot.custom_states = Some(
+                current_states
+                    .iter()
+                    .map(|state| style::values::AtomIdent::from(&*state.str()))
+                    .collect(),
+            );
+        }
+    }
+
     pub(crate) fn set_referrer_policy(&self, policy: ReferrerPolicy) {
         StdArc::make_mut(&mut *self.policy_container.borrow_mut()).set_referrer_policy(policy);
     }
@@ -6002,6 +6128,7 @@ impl Document {
         &self,
         no_gc: &NoGC,
     ) -> Vec<(TrustedNodeAddress, PendingRestyle)> {
+        self.has_pending_relative_selector_invalidations.set(false);
         self.pending_restyles
             .borrow_mut()
             .drain()

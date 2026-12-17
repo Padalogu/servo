@@ -962,7 +962,7 @@ impl<'dom> ::selectors::Element for ServoDangerousStyleElement<'dom> {
         // Handle flags that apply to the element.
         let self_flags = flags.for_self();
         if !self_flags.is_empty() {
-            self.element.insert_selector_flags(flags);
+            self.element.insert_selector_flags(self_flags);
         }
 
         // Handle flags that apply to the parent.
@@ -970,7 +970,7 @@ impl<'dom> ::selectors::Element for ServoDangerousStyleElement<'dom> {
         if !parent_flags.is_empty() &&
             let Some(p) = self.as_node().parent_element()
         {
-            p.element.insert_selector_flags(flags);
+            p.element.insert_selector_flags(parent_flags);
         }
     }
 

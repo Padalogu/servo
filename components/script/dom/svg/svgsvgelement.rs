@@ -206,10 +206,34 @@ impl SVGSVGElement {
             /* attr_taint = */ Default::default(),
         );
         let root_style = owner_window.resolve_style_without_reflow(self_elem);
+        let has_root_viewbox = get_attr_value_ci(self_elem, &local_name!("viewBox"))
+            .and_then(|raw| parse_view_box(&raw))
+            .is_some_and(|(_, _, w, h)| w.is_finite() && h.is_finite() && w > 0.0 && h > 0.0);
+        let root_layout_box = if !has_root_viewbox {
+            owner_window
+                .box_area_query_without_reflow(self.upcast(), layout_api::BoxAreaType::Content, true)
+                .and_then(|rect| {
+                    let w = rect.size.width.to_f64_px();
+                    let h = rect.size.height.to_f64_px();
+                    (w.is_finite() && h.is_finite() && w > 0.0 && h > 0.0).then_some((w, h))
+                })
+        } else {
+            None
+        };
+        let base_root_viewport = root_layout_box.map_or_else(SvgViewport::default_root, |(w, h)| {
+            SvgViewport {
+                vb_x: 0.0,
+                vb_y: 0.0,
+                vb_w: w,
+                vb_h: h,
+                vw: w,
+                vh: h,
+            }
+        });
         let root_viewport = compute_svg_viewport(
             self.upcast(),
             root_style.as_deref(),
-            SvgViewport::default_root(),
+            base_root_viewport,
         );
 
         let mut pre_resolved_styles = FxHashMap::default();
@@ -235,6 +259,7 @@ impl SVGSVGElement {
             use_element_styles: &mut use_element_styles,
             next_clip_id: &mut next_clip_id,
             has_non_scaling_stroke: &mut has_non_scaling_stroke,
+            root_layout_box,
         };
         resolve_subtree_styles(
             cx,
@@ -480,6 +505,7 @@ impl SVGSVGElement {
             use_element_styles: &mut nested_use_styles,
             next_clip_id,
             has_non_scaling_stroke,
+            root_layout_box: None,
         };
         resolve_subtree_styles(
             cx,
@@ -1054,6 +1080,7 @@ struct SubtreeStyleContext<'a> {
     use_element_styles: &'a mut Vec<PendingUseElement>,
     next_clip_id: &'a mut usize,
     has_non_scaling_stroke: &'a mut bool,
+    root_layout_box: Option<(f64, f64)>,
 }
 
 fn node_address_key(node: &Node) -> usize {
@@ -1858,21 +1885,43 @@ fn resolve_subtree_styles(
                 let root_inherited_ok = is_root && !style_ctx.in_use_clone;
 
                 // Resolve root `<svg>` width/height when non-percentage relative CSS units
-                // (e.g. `em`, `rem`, `calc(...)`, `vw`) are present so `usvg` parses them cleanly.
+                // (e.g. `em`, `rem`, `calc(...)`, `vw`) are present, or when no `viewBox` is set
+                // and root dimensions are missing/percentage so `usvg` renders at the laid-out
+                // CSS pixel viewport instead of stretching a default 100x100 square.
                 if is_root {
                     let has_valid_viewbox = get_attr_value_ci(orig_elem, &local_name!("viewBox"))
                         .and_then(|raw| parse_view_box(&raw))
                         .is_some_and(|(_, _, w, h)| {
                             w.is_finite() && h.is_finite() && w > 0.0 && h > 0.0
                         });
-                    for (attr_name, size, basis) in [
-                        (local_name!("width"), &style.get_position().width, 300.0),
-                        (local_name!("height"), &style.get_position().height, 150.0),
+                    for (attr_name, size, basis, layout_dim) in [
+                        (
+                            local_name!("width"),
+                            &style.get_position().width,
+                            style_ctx.root_layout_box.map_or(300.0, |(w, _)| w),
+                            style_ctx.root_layout_box.map(|(w, _)| w),
+                        ),
+                        (
+                            local_name!("height"),
+                            &style.get_position().height,
+                            style_ctx.root_layout_box.map_or(150.0, |(_, h)| h),
+                            style_ctx.root_layout_box.map(|(_, h)| h),
+                        ),
                     ] {
                         if cloned_elem.has_attribute(&attr_name) {
                             let raw = cloned_elem.get_string_attribute(&attr_name);
                             if has_valid_viewbox && raw.str().trim().ends_with('%') {
                                 cloned_elem.remove_attribute(cx, &ns!(), &attr_name);
+                            } else if !has_valid_viewbox &&
+                                raw.str().trim().ends_with('%') &&
+                                let Some(px) = layout_dim
+                            {
+                                let attr_value = cloned_elem.parse_attribute(
+                                    &ns!(),
+                                    &attr_name,
+                                    DOMString::from(format_svg_f64(px)),
+                                );
+                                cloned_elem.set_attribute(cx, &attr_name, attr_value);
                             } else if needs_svg_root_length_resolution(&raw.str()) &&
                                 let Size::LengthPercentage(lp) = size
                             {
@@ -1886,6 +1935,13 @@ fn resolve_subtree_styles(
                                     cloned_elem.set_attribute(cx, &attr_name, attr_value);
                                 }
                             }
+                        } else if !has_valid_viewbox && let Some(px) = layout_dim {
+                            let attr_value = cloned_elem.parse_attribute(
+                                &ns!(),
+                                &attr_name,
+                                DOMString::from(format_svg_f64(px)),
+                            );
+                            cloned_elem.set_attribute(cx, &attr_name, attr_value);
                         }
                     }
                 }

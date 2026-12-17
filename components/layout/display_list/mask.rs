@@ -16,6 +16,9 @@ use style::values::computed::basic_shape::{BasicShape, ClipPath};
 use style::values::computed::image::Gradient;
 use style::values::computed::{Length, LengthPercentage, MaskComposite, MaskMode};
 use style::values::generics::basic_shape::{FillRule, ShapeBox, ShapeGeometryBox};
+use style::values::specified::background::{
+    BackgroundRepeat as RepeatXY, BackgroundRepeatKeyword as Repeat,
+};
 use webrender_api::units::{DeviceIntSize, LayoutPoint, LayoutRect, LayoutSize};
 use webrender_api::{self as wr, ClipChainId, ExtendMode, SpatialId};
 
@@ -29,6 +32,145 @@ use crate::style_ext::ComputedValuesExt;
 
 const MAX_AXIS_ALIGNED_MASK_DIM: f32 = 512.0;
 const MAX_DIAGONAL_MASK_DIM: f32 = 256.0;
+const MAX_COMPOSITED_MASK_DIM: f32 = 1024.0;
+
+struct CompositeLinearMaskLayer {
+    params: LinearGradientParams,
+    mask_rect: LayoutRect,
+    clip_rect: Option<LayoutRect>,
+    mode: MaskImageMode,
+    composite: MaskComposite,
+    repeat: RepeatXY,
+}
+
+fn hash_composited_linear_mask(
+    layers: &[CompositeLinearMaskLayer],
+    composite_rect: LayoutRect,
+    raster_size: DeviceIntSize,
+) -> u64 {
+    let mut hasher = DefaultHasher::new();
+    b"composited-linear-mask-v1".hash(&mut hasher);
+    hash_f32(composite_rect.min.x, &mut hasher);
+    hash_f32(composite_rect.min.y, &mut hasher);
+    hash_f32(composite_rect.width(), &mut hasher);
+    hash_f32(composite_rect.height(), &mut hasher);
+    raster_size.width.hash(&mut hasher);
+    raster_size.height.hash(&mut hasher);
+    layers.len().hash(&mut hasher);
+    for layer in layers {
+        hash_f32(layer.mask_rect.min.x, &mut hasher);
+        hash_f32(layer.mask_rect.min.y, &mut hasher);
+        hash_f32(layer.mask_rect.width(), &mut hasher);
+        hash_f32(layer.mask_rect.height(), &mut hasher);
+        if let Some(clip) = layer.clip_rect {
+            1u8.hash(&mut hasher);
+            hash_f32(clip.min.x, &mut hasher);
+            hash_f32(clip.min.y, &mut hasher);
+            hash_f32(clip.width(), &mut hasher);
+            hash_f32(clip.height(), &mut hasher);
+        } else {
+            0u8.hash(&mut hasher);
+        }
+        layer.mode.hash(&mut hasher);
+        layer.composite.hash(&mut hasher);
+        (layer.repeat.0 == Repeat::NoRepeat).hash(&mut hasher);
+        (layer.repeat.1 == Repeat::NoRepeat).hash(&mut hasher);
+        hash_f32(layer.params.start_point.x, &mut hasher);
+        hash_f32(layer.params.start_point.y, &mut hasher);
+        hash_f32(layer.params.end_point.x, &mut hasher);
+        hash_f32(layer.params.end_point.y, &mut hasher);
+        match layer.params.extend_mode {
+            ExtendMode::Clamp => 0u8.hash(&mut hasher),
+            ExtendMode::Repeat => 1u8.hash(&mut hasher),
+        }
+        layer.params.stops.len().hash(&mut hasher);
+        for stop in &layer.params.stops {
+            hash_f32(stop.offset, &mut hasher);
+            hash_f32(stop.color.r, &mut hasher);
+            hash_f32(stop.color.g, &mut hasher);
+            hash_f32(stop.color.b, &mut hasher);
+            hash_f32(stop.color.a, &mut hasher);
+        }
+    }
+    hasher.finish()
+}
+
+fn sample_composite_linear_layer(layer: &CompositeLinearMaskLayer, x: f32, y: f32) -> f32 {
+    if let Some(clip) = layer.clip_rect {
+        if x < clip.min.x || x >= clip.max.x || y < clip.min.y || y >= clip.max.y {
+            return 0.0;
+        }
+    }
+    let tw = layer.mask_rect.width();
+    let th = layer.mask_rect.height();
+    if tw <= 0.0 || th <= 0.0 {
+        return 0.0;
+    }
+    let mut lx = x - layer.mask_rect.min.x;
+    let mut ly = y - layer.mask_rect.min.y;
+    if layer.repeat.0 == Repeat::NoRepeat {
+        if lx < 0.0 || lx >= tw {
+            return 0.0;
+        }
+    } else {
+        lx = lx.rem_euclid(tw);
+    }
+    if layer.repeat.1 == Repeat::NoRepeat {
+        if ly < 0.0 || ly >= th {
+            return 0.0;
+        }
+    } else {
+        ly = ly.rem_euclid(th);
+    }
+
+    let dx = layer.params.end_point.x - layer.params.start_point.x;
+    let dy = layer.params.end_point.y - layer.params.start_point.y;
+    let len_sq = dx * dx + dy * dy;
+    let t = if len_sq <= 1e-12 {
+        0.0
+    } else {
+        ((lx - layer.params.start_point.x) * dx + (ly - layer.params.start_point.y) * dy) / len_sq
+    };
+    let premul = sample_linear_stops(&layer.params.stops, layer.params.extend_mode, t);
+    match layer.mode {
+        MaskImageMode::Alpha => premul[3].clamp(0.0, 1.0),
+        MaskImageMode::Luminance => {
+            (0.2126 * premul[0] + 0.7152 * premul[1] + 0.0722 * premul[2]).clamp(0.0, 1.0)
+        },
+    }
+}
+
+fn rasterize_composited_linear_mask_r8(
+    layers: &[CompositeLinearMaskLayer],
+    composite_rect: LayoutRect,
+    raster_size: DeviceIntSize,
+) -> Vec<u8> {
+    let width = raster_size.width.max(1) as usize;
+    let height = raster_size.height.max(1) as usize;
+    let mut bytes = Vec::with_capacity(width * height);
+    let rect_w = composite_rect.width();
+    let rect_h = composite_rect.height();
+
+    for py in 0..height {
+        let y = composite_rect.min.y + ((py as f32 + 0.5) / height as f32) * rect_h;
+        for px in 0..width {
+            let x = composite_rect.min.x + ((px as f32 + 0.5) / width as f32) * rect_w;
+            let mut dst = sample_composite_linear_layer(&layers[layers.len() - 1], x, y);
+            for layer in layers[..layers.len() - 1].iter().rev() {
+                let src = sample_composite_linear_layer(layer, x, y);
+                dst = match layer.composite {
+                    MaskComposite::Add => src + dst * (1.0 - src),
+                    MaskComposite::Subtract => src * (1.0 - dst),
+                    MaskComposite::Intersect => src * dst,
+                    MaskComposite::Exclude => src * (1.0 - dst) + dst * (1.0 - src),
+                };
+            }
+            bytes.push((dst.clamp(0.0, 1.0) * 255.0).round() as u8);
+        }
+    }
+
+    bytes
+}
 
 pub(super) fn resolve_mask_mode(mode: &MaskMode) -> MaskImageMode {
     match mode {
@@ -265,6 +407,122 @@ pub(super) fn build_mask_clip_chain(
         BuilderForBoxFragment::new(&fragment_with_style, stacking_context.containing_block_origin);
     let node = fragment.base.tag.map(|tag| tag.node);
     let scale = builder.device_pixel_ratio.get();
+
+    // Multi-layer CSS `mask-composite` (`add` / `subtract` / `exclude`) cannot be expressed as
+    // WebRender clip-chain intersections. When all resolved layers are linear gradients (the
+    // standard CSS gradient-border / cutout masking pattern), composite all layers back-to-front
+    // into a single R8 mask image covering `border_rect`.
+    let has_non_intersect_composite = svg.mask_image.0.len() > 1 &&
+        (0..svg.mask_image.0.len() - 1)
+            .any(|i| *get_cyclic(&svg.mask_composite.0, i) != MaskComposite::Intersect);
+    if has_non_intersect_composite {
+        let composite_rect = fragment_builder.border_rect;
+        if composite_rect.width() > 0.0 &&
+            composite_rect.height() > 0.0 &&
+            composite_rect.width().is_finite() &&
+            composite_rect.height().is_finite()
+        {
+            let mut linear_layers = Vec::with_capacity(svg.mask_image.0.len());
+            let mut all_supported = true;
+            for (index, image) in svg.mask_image.0.iter().enumerate() {
+                let Ok(resolved) = builder.image_resolver.resolve_image(node, image) else {
+                    continue;
+                };
+                let ResolvedImage::Gradient(Gradient::Linear {
+                    items,
+                    direction,
+                    color_interpolation_method,
+                    flags,
+                    compat_mode: _,
+                }) = resolved
+                else {
+                    all_supported = false;
+                    break;
+                };
+                let positioning_area = match get_cyclic(&svg.mask_origin.0, index) {
+                    Origin::ContentBox => *fragment_builder.content_rect(),
+                    Origin::PaddingBox => *fragment_builder.padding_rect(),
+                    Origin::BorderBox => fragment_builder.border_rect,
+                };
+                let clip_rect = match get_cyclic(&svg.mask_clip.0, index) {
+                    Clip::ContentBox => Some(*fragment_builder.content_rect()),
+                    Clip::PaddingBox => Some(*fragment_builder.padding_rect()),
+                    Clip::BorderBox => Some(fragment_builder.border_rect),
+                    Clip::BorderArea | Clip::Text => None,
+                };
+                let Some(mask_rect) = compute_mask_rect(
+                    positioning_area,
+                    get_cyclic(&svg.mask_size.0, index),
+                    get_cyclic(&svg.mask_position_x.0, index),
+                    get_cyclic(&svg.mask_position_y.0, index),
+                    NaturalSizes::empty(),
+                ) else {
+                    continue;
+                };
+                let params = gradient::resolve_linear_gradient(
+                    style,
+                    items,
+                    direction,
+                    color_interpolation_method,
+                    *flags,
+                    mask_rect.size(),
+                );
+                if params.stops.is_empty() {
+                    continue;
+                }
+                linear_layers.push(CompositeLinearMaskLayer {
+                    params,
+                    mask_rect,
+                    clip_rect,
+                    mode: resolve_mask_mode(get_cyclic(&svg.mask_mode.0, index)),
+                    composite: *get_cyclic(&svg.mask_composite.0, index),
+                    repeat: get_cyclic(&svg.mask_repeat.0, index).clone(),
+                });
+            }
+
+            if all_supported && !linear_layers.is_empty() {
+                let raster_size = DeviceIntSize::new(
+                    (composite_rect.width() * scale)
+                        .round()
+                        .clamp(1.0, MAX_COMPOSITED_MASK_DIM) as i32,
+                    (composite_rect.height() * scale)
+                        .round()
+                        .clamp(1.0, MAX_COMPOSITED_MASK_DIM) as i32,
+                );
+                let cache_key =
+                    hash_composited_linear_mask(&linear_layers, composite_rect, raster_size);
+                if let Some(mask_key) = builder
+                    .image_resolver
+                    .get_r8_mask_image_key(cache_key)
+                    .or_else(|| {
+                        let bytes = rasterize_composited_linear_mask_r8(
+                            &linear_layers,
+                            composite_rect,
+                            raster_size,
+                        );
+                        builder
+                            .image_resolver
+                            .get_or_create_r8_mask_image_key(cache_key, raster_size, &bytes)
+                    })
+                {
+                    let clip_id = builder.wr().define_clip_image_mask(
+                        spatial_id,
+                        wr::ImageMask {
+                            image: mask_key,
+                            rect: composite_rect,
+                        },
+                        &[],
+                        wr::FillRule::Nonzero,
+                    );
+                    return Some(
+                        builder
+                            .wr()
+                            .define_clip_chain(parent_clip_chain_id, vec![clip_id]),
+                    );
+                }
+            }
+        }
+    }
 
     let mut clip_ids = Vec::new();
     for (index, image) in svg.mask_image.0.iter().enumerate() {

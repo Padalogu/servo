@@ -589,6 +589,10 @@ impl Window {
         self.layout.borrow()
     }
 
+    pub(crate) fn try_layout(&self) -> Option<Ref<'_, Box<dyn Layout>>> {
+        self.layout.try_borrow().ok()
+    }
+
     pub(crate) fn layout_mut(&self) -> RefMut<'_, Box<dyn Layout>> {
         self.layout.borrow_mut()
     }

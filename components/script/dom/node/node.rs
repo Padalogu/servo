@@ -4,7 +4,7 @@
 
 //! The core DOM types. Defines the basic DOM hierarchy as well as all the HTML elements.
 
-use std::cell::{Cell, LazyCell};
+use std::cell::{Cell, LazyCell, RefCell};
 use std::cmp::Ordering;
 use std::default::Default;
 use std::f64::consts::PI;
@@ -43,12 +43,19 @@ use script_bindings::reflector::{
 };
 use script_bindings::trace::{RootedTraceableBox, TraceableSmallVec};
 use script_traits::{DocumentActivity, MouseButtons};
+use selectors::matching::ElementSelectorFlags;
 use servo_base::id::PipelineId;
 use smallvec::SmallVec;
 use style::Atom;
 use style::context::QuirksMode;
-use style::dom::OpaqueNode;
+use style::dom::{OpaqueNode, TElement};
 use style::dom_apis::{QueryAll, QueryFirst};
+use style::invalidation::element::invalidation_map::TSStateForInvalidation;
+use style::invalidation::element::invalidator::{InvalidationResult, SiblingTraversalMap};
+use style::invalidation::element::relative_selector::{
+    DomMutationOperation, RelativeSelectorInvalidator,
+};
+use style::invalidation::element::restyle_hints::RestyleHint;
 use style::selector_parser::PseudoElement;
 use style::values::computed::{Inert, Interactivity};
 use style_traits::CSSPixel;
@@ -390,6 +397,14 @@ impl Node {
                 MoveOrInsert::Insert => vtable_for(&node).bind_to_tree(cx, &context),
             }
         }
+
+        if parent_is_connected {
+            self.invalidate_relative_selectors_on_child_insert(
+                cx.no_gc(),
+                new_child,
+                before.is_none(),
+            );
+        }
     }
 
     /// Clean up flags and runs steps 11-14 of remove a node.
@@ -574,6 +589,15 @@ impl Node {
 
         let context = UnbindContext::new(self, next_sibling.as_deref());
 
+        if self.is_connected() {
+            self.invalidate_relative_selectors_on_child_remove(
+                cx.no_gc(),
+                child,
+                prev_sibling.as_deref(),
+                next_sibling.as_deref(),
+            );
+        }
+
         child.prev_sibling.set(None);
         child.next_sibling.set(None);
         child.parent_node.set(None);
@@ -590,6 +614,17 @@ impl Node {
         }
 
         self.add_pending_accessibility_damage(cx.no_gc(), AccessibilityDamage::Children);
+
+        if self.is_connected() {
+            let prev_sibling = child.GetPreviousSibling();
+            let next_sibling = child.GetNextSibling();
+            self.invalidate_relative_selectors_on_child_remove(
+                cx.no_gc(),
+                child,
+                prev_sibling.as_deref(),
+                next_sibling.as_deref(),
+            );
+        }
 
         child.prev_sibling.set(None);
         child.next_sibling.set(None);
@@ -4702,6 +4737,10 @@ impl VirtualMethods for Node {
             list.as_children_list().children_changed(mutation);
         }
 
+        if matches!(mutation, ChildrenMutation::ChangeText) {
+            self.invalidate_relative_selectors_on_text_change(cx.no_gc());
+        }
+
         self.owner_doc_unrooted(cx.no_gc())
             .content_and_heritage_changed(cx.no_gc(), self);
     }
@@ -4807,4 +4846,543 @@ impl<'a> FlatTreeParent<'a> {
 enum MoveOrInsert {
     Move,
     Insert,
+}
+
+thread_local! {
+    static RELATIVE_SELECTOR_INVALIDATED_ANCHORS: RefCell<Vec<(*const Element, bool, bool, bool)>> =
+        const { RefCell::new(Vec::new()) };
+}
+
+#[allow(unsafe_code)]
+fn to_dangerous_style_element<'dom>(dom: &'dom Dom<Element>) -> ServoDangerousStyleElement<'dom> {
+    let layout_el: LayoutDom<'dom, Element> = unsafe { dom.to_layout() };
+    ServoDangerousStyleElement::from(layout_el)
+}
+
+#[allow(unsafe_code)]
+fn record_relative_selector_invalidation(
+    anchor: ServoDangerousStyleElement<'_>,
+    result: &InvalidationResult,
+) {
+    let inv_self = result.has_invalidated_self();
+    let inv_desc = result.has_invalidated_descendants();
+    let inv_sib = result.has_invalidated_siblings();
+    if inv_self || inv_desc || inv_sib {
+        let ptr: *const Element = unsafe { anchor.element.as_ref() as *const Element };
+        RELATIVE_SELECTOR_INVALIDATED_ANCHORS.with(|anchors| {
+            anchors.borrow_mut().push((ptr, inv_self, inv_desc, inv_sib));
+        });
+    }
+}
+
+#[allow(unsafe_code)]
+fn drain_relative_selector_invalidations(doc: &Document, no_gc: &NoGC) {
+    let entries: Vec<(*const Element, bool, bool, bool)> = RELATIVE_SELECTOR_INVALIDATED_ANCHORS
+        .with(|anchors| anchors.borrow_mut().drain(..).collect());
+    for (anchor_ptr, inv_self, inv_desc, inv_sib) in entries {
+        let anchor = unsafe { &*anchor_ptr };
+        if !anchor.upcast::<Node>().is_connected() {
+            continue;
+        }
+        doc.note_relative_selector_invalidation();
+        if inv_self {
+            doc.ensure_pending_restyle(anchor)
+                .hint
+                .insert(RestyleHint::RESTYLE_SELF);
+        }
+        if inv_self || inv_desc {
+            doc.note_dirty_element_force(no_gc, anchor);
+        }
+        if inv_sib {
+            if let Some(parent_node) = anchor.upcast::<Node>().parent_node.get() {
+                if let Some(parent_el) = parent_node.downcast::<Element>() {
+                    doc.note_dirty_element_force(no_gc, parent_el);
+                } else if let Some(shadow_root) = parent_node.downcast::<ShadowRoot>() {
+                    doc.note_dirty_element_force(no_gc, &shadow_root.Host());
+                } else {
+                    doc.note_dirty_element_force(no_gc, anchor);
+                }
+            } else {
+                doc.note_dirty_element_force(no_gc, anchor);
+            }
+        }
+    }
+}
+
+fn nearest_prev_element(start: Option<&Node>) -> Option<DomRoot<Element>> {
+    let mut current = start.map(DomRoot::from_ref);
+    while let Some(node) = current {
+        if let Some(el) = node.downcast::<Element>() {
+            return Some(DomRoot::from_ref(el));
+        }
+        current = node.GetPreviousSibling();
+    }
+    None
+}
+
+fn nearest_next_element(start: Option<&Node>) -> Option<DomRoot<Element>> {
+    let mut current = start.map(DomRoot::from_ref);
+    while let Some(node) = current {
+        if let Some(el) = node.downcast::<Element>() {
+            return Some(DomRoot::from_ref(el));
+        }
+        current = node.GetNextSibling();
+    }
+    None
+}
+
+fn inherited_relative_selector_search_path(
+    parent: &Node,
+    prev_el: Option<&Element>,
+) -> ElementSelectorFlags {
+    let mut path = ElementSelectorFlags::empty();
+    if let Some(parent_el) = parent.downcast::<Element>() {
+        if parent_el
+            .get_selector_flags()
+            .intersects(ElementSelectorFlags::RELATIVE_SELECTOR_SEARCH_DIRECTION_ANCESTOR)
+        {
+            path.insert(ElementSelectorFlags::RELATIVE_SELECTOR_SEARCH_DIRECTION_ANCESTOR);
+        }
+    } else if let Some(shadow_root) = parent.downcast::<ShadowRoot>() &&
+        shadow_root
+            .Host()
+            .get_selector_flags()
+            .intersects(ElementSelectorFlags::RELATIVE_SELECTOR_SEARCH_DIRECTION_ANCESTOR)
+    {
+        path.insert(ElementSelectorFlags::RELATIVE_SELECTOR_SEARCH_DIRECTION_ANCESTOR);
+    }
+    if let Some(prev_el) = prev_el &&
+        prev_el
+            .get_selector_flags()
+            .intersects(ElementSelectorFlags::RELATIVE_SELECTOR_SEARCH_DIRECTION_SIBLING)
+    {
+        // Sibling-subtree `:has(~ .b .c)` marks only `SIBLING` on the anchor when it had no
+        // following siblings yet; newly inserted following siblings and their descendants need
+        // both `SIBLING` and `ANCESTOR` so upward invalidation can traverse through the subtree.
+        path.insert(ElementSelectorFlags::RELATIVE_SELECTOR_SEARCH_DIRECTION_ANCESTOR_SIBLING);
+    }
+    path
+}
+
+fn invalidate_ts_state_for_element(
+    el: &Dom<Element>,
+    stylist: &style::stylist::Stylist,
+    quirks_mode: QuirksMode,
+    states: TSStateForInvalidation,
+) {
+    let style_el = to_dangerous_style_element(el);
+    if style_el.relative_selector_search_direction().is_empty() {
+        return;
+    }
+    let invalidator = RelativeSelectorInvalidator {
+        element: style_el,
+        quirks_mode,
+        snapshots: None,
+        invalidated: record_relative_selector_invalidation,
+        sibling_traversal_map: SiblingTraversalMap::default(),
+    };
+    invalidator.invalidate_relative_selectors_for_ts_state(stylist, states);
+}
+
+#[cfg_attr(crown, allow(crown::unrooted_must_root))]
+fn collect_parent_structural_ts_targets(
+    parent: &Node,
+    prev_el: Option<&Element>,
+    next_el: Option<&Element>,
+) -> Vec<(Dom<Element>, TSStateForInvalidation)> {
+    let mut targets = Vec::new();
+    let Some(parent_el) = parent.downcast::<Element>() else {
+        return targets;
+    };
+    let flags = parent_el.get_selector_flags();
+    if flags
+        .intersection(ElementSelectorFlags::RELATIVE_SELECTOR_SEARCH_DIRECTION_ANCESTOR_SIBLING)
+        .is_empty()
+    {
+        return targets;
+    }
+    if flags.intersects(ElementSelectorFlags::HAS_SLOW_SELECTOR) {
+        let states = TSStateForInvalidation::NTH |
+            TSStateForInvalidation::NTH_EDGE_FIRST |
+            TSStateForInvalidation::NTH_EDGE_LAST;
+        let mut child = parent.GetFirstChild();
+        while let Some(node) = child {
+            if let Some(el) = node.downcast::<Element>() {
+                targets.push((Dom::from_ref(el), states));
+            }
+            child = node.GetNextSibling();
+        }
+    } else {
+        if flags.intersects(ElementSelectorFlags::HAS_SLOW_SELECTOR_LATER_SIBLINGS) {
+            let states = TSStateForInvalidation::NTH |
+                TSStateForInvalidation::NTH_EDGE_FIRST |
+                TSStateForInvalidation::NTH_EDGE_LAST;
+            let mut cur = next_el.map(|el| DomRoot::from_ref(el.upcast::<Node>()));
+            while let Some(node) = cur {
+                if let Some(el) = node.downcast::<Element>() {
+                    targets.push((Dom::from_ref(el), states));
+                }
+                cur = node.GetNextSibling();
+            }
+        }
+        if flags.intersects(ElementSelectorFlags::HAS_EDGE_CHILD_SELECTOR) {
+            if prev_el.is_none() && let Some(next) = next_el {
+                targets.push((Dom::from_ref(next), TSStateForInvalidation::NTH_EDGE_FIRST));
+            }
+            if next_el.is_none() && let Some(prev) = prev_el {
+                targets.push((Dom::from_ref(prev), TSStateForInvalidation::NTH_EDGE_LAST));
+            }
+        }
+    }
+    targets
+}
+
+impl Node {
+    #[cfg_attr(crown, allow(crown::unrooted_must_root))]
+    fn invalidate_relative_selectors_on_child_insert(
+        &self,
+        no_gc: &NoGC,
+        new_child: &Node,
+        is_append: bool,
+    ) {
+        let doc = self.owner_doc_unrooted(no_gc);
+        if !doc.has_browsing_context() {
+            return;
+        }
+
+        let prev_el = nearest_prev_element(new_child.GetPreviousSibling().as_deref());
+        let next_el = nearest_next_element(new_child.GetNextSibling().as_deref());
+        let inherited_path = inherited_relative_selector_search_path(self, prev_el.as_deref());
+        let parent_has_search = self.downcast::<Element>().is_some_and(|el| {
+            !el.get_selector_flags()
+                .intersection(
+                    ElementSelectorFlags::RELATIVE_SELECTOR_SEARCH_DIRECTION_ANCESTOR_SIBLING,
+                )
+                .is_empty()
+        });
+        let next_has_search = next_el.as_ref().is_some_and(|el| {
+            !el.get_selector_flags()
+                .intersection(
+                    ElementSelectorFlags::RELATIVE_SELECTOR_SEARCH_DIRECTION_ANCESTOR_SIBLING,
+                )
+                .is_empty()
+        });
+        if inherited_path.is_empty() && !parent_has_search && !next_has_search {
+            return;
+        }
+
+        // Convert all DOM references before entering `with_layout_state`, which clears `is_script()`.
+        let child_dom = new_child.downcast::<Element>().map(Dom::from_ref);
+        let is_text = new_child.is::<Text>();
+        let prev_dom = prev_el.as_deref().map(Dom::from_ref);
+        let next_dom = next_el.as_deref().map(Dom::from_ref);
+        let next_next_el = if !is_append {
+            next_el
+                .as_deref()
+                .and_then(|next| nearest_next_element(next.upcast::<Node>().GetNextSibling().as_deref()))
+        } else {
+            None
+        };
+        let next_next_dom = next_next_el.as_deref().map(Dom::from_ref);
+        let parent_dom = self.downcast::<Element>().map(Dom::from_ref);
+        let ts_targets = if child_dom.is_some() {
+            collect_parent_structural_ts_targets(self, prev_el.as_deref(), next_el.as_deref())
+        } else {
+            Vec::new()
+        };
+
+        {
+            let Some(layout) = doc.window().try_layout() else {
+                return;
+            };
+            let stylist = layout.stylist();
+            if !stylist.has_relative_selectors() && !self.is_in_a_shadow_tree() {
+                return;
+            }
+            let quirks_mode = stylist.quirks_mode();
+
+            with_layout_state(|| {
+                if let Some(ref child_el) = child_dom {
+                    let op = if is_append {
+                        DomMutationOperation::Append
+                    } else {
+                        DomMutationOperation::Insert
+                    };
+                    if !inherited_path.is_empty() {
+                        let child_style = to_dangerous_style_element(child_el);
+                        let invalidator = RelativeSelectorInvalidator {
+                            element: child_style,
+                            quirks_mode,
+                            snapshots: None,
+                            invalidated: record_relative_selector_invalidation,
+                            sibling_traversal_map: SiblingTraversalMap::default(),
+                        };
+                        invalidator.invalidate_relative_selectors_for_dom_mutation(
+                            true,
+                            stylist,
+                            inherited_path,
+                            op,
+                        );
+                    }
+                    if !is_append {
+                        if let Some(ref prev) = prev_dom {
+                            let prev_style = to_dangerous_style_element(prev);
+                            if !prev_style.relative_selector_search_direction().is_empty() {
+                                let invalidator = RelativeSelectorInvalidator {
+                                    element: prev_style,
+                                    quirks_mode,
+                                    snapshots: None,
+                                    invalidated: record_relative_selector_invalidation,
+                                    sibling_traversal_map: SiblingTraversalMap::default(),
+                                };
+                                invalidator.invalidate_relative_selectors_for_dom_mutation(
+                                    false,
+                                    stylist,
+                                    ElementSelectorFlags::empty(),
+                                    DomMutationOperation::SideEffectPrevSibling,
+                                );
+                            }
+                        }
+                        if let Some(ref next) = next_dom {
+                            let next_style = to_dangerous_style_element(next);
+                            if !next_style.relative_selector_search_direction().is_empty() ||
+                                !inherited_path.is_empty()
+                            {
+                                let invalidator = RelativeSelectorInvalidator {
+                                    element: next_style,
+                                    quirks_mode,
+                                    snapshots: None,
+                                    invalidated: record_relative_selector_invalidation,
+                                    sibling_traversal_map: SiblingTraversalMap::new(
+                                        next_style,
+                                        prev_dom.as_ref().map(to_dangerous_style_element),
+                                        next_next_dom.as_ref().map(to_dangerous_style_element),
+                                    ),
+                                };
+                                invalidator.invalidate_relative_selectors_for_dom_mutation(
+                                    false,
+                                    stylist,
+                                    inherited_path,
+                                    DomMutationOperation::SideEffectNextSibling,
+                                );
+                            }
+                        }
+                    }
+                    if let Some(ref parent_el) = parent_dom {
+                        invalidate_ts_state_for_element(
+                            parent_el,
+                            stylist,
+                            quirks_mode,
+                            TSStateForInvalidation::EMPTY,
+                        );
+                    }
+                    for (target_el, states) in &ts_targets {
+                        invalidate_ts_state_for_element(target_el, stylist, quirks_mode, *states);
+                    }
+                } else if is_text && let Some(ref parent_el) = parent_dom {
+                    invalidate_ts_state_for_element(
+                        parent_el,
+                        stylist,
+                        quirks_mode,
+                        TSStateForInvalidation::EMPTY,
+                    );
+                }
+            });
+        }
+
+        drain_relative_selector_invalidations(&**doc, no_gc);
+    }
+
+    #[cfg_attr(crown, allow(crown::unrooted_must_root))]
+    fn invalidate_relative_selectors_on_child_remove(
+        &self,
+        no_gc: &NoGC,
+        child: &Node,
+        prev_sibling: Option<&Node>,
+        next_sibling: Option<&Node>,
+    ) {
+        let doc = self.owner_doc_unrooted(no_gc);
+        if !doc.has_browsing_context() {
+            return;
+        }
+
+        let old_prev_el = nearest_prev_element(prev_sibling);
+        let old_next_el = nearest_next_element(next_sibling);
+        let inherited_path = inherited_relative_selector_search_path(self, old_prev_el.as_deref());
+        let child_has_search = child.downcast::<Element>().is_some_and(|el| {
+            !el.get_selector_flags()
+                .intersection(
+                    ElementSelectorFlags::RELATIVE_SELECTOR_SEARCH_DIRECTION_ANCESTOR_SIBLING,
+                )
+                .is_empty()
+        });
+        let parent_has_search = self.downcast::<Element>().is_some_and(|el| {
+            !el.get_selector_flags()
+                .intersection(
+                    ElementSelectorFlags::RELATIVE_SELECTOR_SEARCH_DIRECTION_ANCESTOR_SIBLING,
+                )
+                .is_empty()
+        });
+        let next_has_search = old_next_el.as_ref().is_some_and(|el| {
+            !el.get_selector_flags()
+                .intersection(
+                    ElementSelectorFlags::RELATIVE_SELECTOR_SEARCH_DIRECTION_ANCESTOR_SIBLING,
+                )
+                .is_empty()
+        });
+        if inherited_path.is_empty() && !child_has_search && !parent_has_search && !next_has_search
+        {
+            return;
+        }
+
+        let child_dom = child.downcast::<Element>().map(Dom::from_ref);
+        let is_text = child.is::<Text>();
+        let old_prev_dom = old_prev_el.as_deref().map(Dom::from_ref);
+        let old_next_dom = old_next_el.as_deref().map(Dom::from_ref);
+        let parent_dom = self.downcast::<Element>().map(Dom::from_ref);
+        let ts_targets = if child_dom.is_some() {
+            collect_parent_structural_ts_targets(
+                self,
+                old_prev_el.as_deref(),
+                old_next_el.as_deref(),
+            )
+        } else {
+            Vec::new()
+        };
+
+        {
+            let Some(layout) = doc.window().try_layout() else {
+                return;
+            };
+            let stylist = layout.stylist();
+            if !stylist.has_relative_selectors() && !self.is_in_a_shadow_tree() {
+                return;
+            }
+            let quirks_mode = stylist.quirks_mode();
+
+            with_layout_state(|| {
+                if let Some(ref child_el) = child_dom {
+                    let child_style = to_dangerous_style_element(child_el);
+                    let invalidator = RelativeSelectorInvalidator {
+                        element: child_style,
+                        quirks_mode,
+                        snapshots: None,
+                        invalidated: record_relative_selector_invalidation,
+                        sibling_traversal_map: SiblingTraversalMap::new(
+                            child_style,
+                            old_prev_dom.as_ref().map(to_dangerous_style_element),
+                            old_next_dom.as_ref().map(to_dangerous_style_element),
+                        ),
+                    };
+                    invalidator.invalidate_relative_selectors_for_dom_mutation(
+                        true,
+                        stylist,
+                        inherited_path,
+                        DomMutationOperation::Remove,
+                    );
+
+                    if let Some(ref prev) = old_prev_dom {
+                        let prev_style = to_dangerous_style_element(prev);
+                        if !prev_style.relative_selector_search_direction().is_empty() {
+                            let invalidator = RelativeSelectorInvalidator {
+                                element: prev_style,
+                                quirks_mode,
+                                snapshots: None,
+                                invalidated: record_relative_selector_invalidation,
+                                sibling_traversal_map: SiblingTraversalMap::default(),
+                            };
+                            invalidator.invalidate_relative_selectors_for_dom_mutation(
+                                false,
+                                stylist,
+                                ElementSelectorFlags::empty(),
+                                DomMutationOperation::SideEffectPrevSibling,
+                            );
+                        }
+                    }
+
+                    if let Some(ref next) = old_next_dom {
+                        let next_style = to_dangerous_style_element(next);
+                        let invalidator = RelativeSelectorInvalidator {
+                            element: next_style,
+                            quirks_mode,
+                            snapshots: None,
+                            invalidated: record_relative_selector_invalidation,
+                            sibling_traversal_map: SiblingTraversalMap::default(),
+                        };
+                        invalidator.invalidate_relative_selectors_for_dom_mutation(
+                            false,
+                            stylist,
+                            inherited_path,
+                            DomMutationOperation::SideEffectNextSibling,
+                        );
+                    }
+
+                    if let Some(ref parent_el) = parent_dom {
+                        invalidate_ts_state_for_element(
+                            parent_el,
+                            stylist,
+                            quirks_mode,
+                            TSStateForInvalidation::EMPTY,
+                        );
+                    }
+                    for (target_el, states) in &ts_targets {
+                        invalidate_ts_state_for_element(target_el, stylist, quirks_mode, *states);
+                    }
+                } else if is_text && let Some(ref parent_el) = parent_dom {
+                    invalidate_ts_state_for_element(
+                        parent_el,
+                        stylist,
+                        quirks_mode,
+                        TSStateForInvalidation::EMPTY,
+                    );
+                }
+            });
+        }
+
+        drain_relative_selector_invalidations(&**doc, no_gc);
+    }
+
+    #[cfg_attr(crown, allow(crown::unrooted_must_root))]
+    fn invalidate_relative_selectors_on_text_change(&self, no_gc: &NoGC) {
+        if !self.is_connected() {
+            return;
+        }
+        let Some(parent_el) = self.downcast::<Element>() else {
+            return;
+        };
+        if parent_el
+            .get_selector_flags()
+            .intersection(ElementSelectorFlags::RELATIVE_SELECTOR_SEARCH_DIRECTION_ANCESTOR_SIBLING)
+            .is_empty()
+        {
+            return;
+        }
+        let doc = self.owner_doc_unrooted(no_gc);
+        if !doc.has_browsing_context() {
+            return;
+        }
+
+        let parent_dom = Dom::from_ref(parent_el);
+        {
+            let Some(layout) = doc.window().try_layout() else {
+                return;
+            };
+            let stylist = layout.stylist();
+            if !stylist.has_relative_selectors() && !self.is_in_a_shadow_tree() {
+                return;
+            }
+            let quirks_mode = stylist.quirks_mode();
+
+            with_layout_state(|| {
+                invalidate_ts_state_for_element(
+                    &parent_dom,
+                    stylist,
+                    quirks_mode,
+                    TSStateForInvalidation::EMPTY,
+                );
+            });
+        }
+
+        drain_relative_selector_invalidations(&**doc, no_gc);
+    }
 }

@@ -154,6 +154,9 @@ pub(crate) struct DisplayListBuilder<'a> {
     /// and is the focused frame in the frame tree.
     frame_focused: bool,
 
+    /// Whether this document is rendered inside an `<iframe>` rather than as a top-level document.
+    is_iframe: bool,
+
     /// Glyphs of the text fragment being built, reused across fragments to avoid
     /// an allocation per fragment.
     glyph_buffer: Vec<GlyphInstance>,
@@ -209,6 +212,7 @@ impl DisplayListBuilder<'_> {
         paint_timing_handler: &mut PaintTimingHandler,
         reflow_statistics: &mut ReflowStatistics,
         frame_focused: bool,
+        is_iframe: bool,
     ) -> BuiltDisplayList {
         // Build the rest of the display list which inclues all of the WebRender primitives.
         let paint_info = &mut stacking_context_tree.paint_info;
@@ -254,6 +258,7 @@ impl DisplayListBuilder<'_> {
             container_timing_enabled: pref!(container_timing_enabled),
             shell_background_color,
             frame_focused,
+            is_iframe,
             glyph_buffer: Vec::new(),
         };
 
@@ -1101,12 +1106,6 @@ impl PaintTraversalHandler for DisplayListBuilder<'_> {
             }
         };
 
-        // This can happen if the root fragment does not have a `<body>` child (either because it is
-        // `display: none` or `display: contents`) or if the `<body>`'s background is transparent.
-        if source_style.background_is_transparent() {
-            return;
-        }
-
         // The painting area is theoretically the infinite 2D plane,
         // but we need a rectangle with finite coordinates.
         //
@@ -1119,8 +1118,29 @@ impl PaintTraversalHandler for DisplayListBuilder<'_> {
             .union(&self.fragment_tree.scrollable_overflow())
             .to_webrender();
 
-        let background_color =
-            source_style.resolve_color(&source_style.get_background().background_color);
+        let is_transparent = source_style.background_is_transparent();
+        let background_color = if is_transparent {
+            AbsoluteColor::TRANSPARENT_BLACK
+        } else {
+            source_style.resolve_color(&source_style.get_background().background_color)
+        };
+
+        // Per CSS Backgrounds & Borders Level 3 §2.11.2, a top-level document canvas defaults to
+        // opaque white when the root/body background is transparent or semi-transparent, so the
+        // embedder's pre-paint `shell_background_color_rgba` does not bleed behind light-mode text.
+        // Iframes stay transparent so their parent document remains visible. Do not call
+        // `mark_is_paintable()` here so Paint Timing semantics remain spec-compliant.
+        if !self.is_iframe && background_color.alpha < 1.0 {
+            let common = self.common_properties(state, painting_area, &source_style);
+            self.wr().push_rect(&common, painting_area, wr::ColorF::WHITE);
+        }
+
+        // This can happen if the root fragment does not have a `<body>` child (either because it is
+        // `display: none` or `display: contents`) or if the `<body>`'s background is transparent.
+        if is_transparent {
+            return;
+        }
+
         if background_color.alpha > 0.0 {
             let common = self.common_properties(state, painting_area, &source_style);
             let color = rgba(background_color);

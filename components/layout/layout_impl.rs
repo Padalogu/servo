@@ -67,6 +67,9 @@ use style::device::servo::{FontMetricsProvider, MediaData};
 use style::dom::{OpaqueNode, ShowSubtreeDataAndPrimaryValues, TDocument, TElement, TNode};
 use style::font_metrics::FontMetrics;
 use style::global_style_data::GLOBAL_STYLE_DATA;
+use style::invalidation::element::element_wrapper::Snapshots;
+use style::invalidation::element::invalidator::{InvalidationResult, SiblingTraversalMap};
+use style::invalidation::element::relative_selector::RelativeSelectorInvalidator;
 use style::invalidation::element::restyle_hints::RestyleHint;
 use style::invalidation::stylesheets::StylesheetInvalidationSet;
 use style::media_queries::{MediaList, MediaType};
@@ -1008,6 +1011,10 @@ impl Layout for LayoutThread {
         self.need_new_display_list.set(true);
     }
 
+    fn stylist(&self) -> &Stylist {
+        &self.stylist
+    }
+
     /// <https://drafts.css-houdini.org/css-properties-values-api-1/#the-registerproperty-function>
     fn stylist_mut(&mut self) -> &mut Stylist {
         &mut self.stylist
@@ -1594,6 +1601,30 @@ impl LayoutThread {
         } else {
             WebFontSetDifference::default()
         };
+
+        if let Some(snapshot_setter) = snapshot_setter.as_ref() &&
+            !snapshot_setter.elements_with_snapshot.is_empty()
+        {
+            let snapshots = Snapshots::new(&snapshot_map);
+            let quirks_mode = self.stylist.quirks_mode();
+            for &snapshot_el in &snapshot_setter.elements_with_snapshot {
+                let style_el = unsafe { snapshot_el.dangerous_style_element() };
+                if style_el.relative_selector_search_direction().is_empty() {
+                    continue;
+                }
+                let invalidator = RelativeSelectorInvalidator {
+                    element: style_el,
+                    quirks_mode,
+                    snapshots: Some(&snapshots),
+                    invalidated: on_relative_selector_invalidated_in_layout,
+                    sibling_traversal_map: SiblingTraversalMap::default(),
+                };
+                invalidator.invalidate_relative_selectors_for_snapshot(&self.stylist);
+                if snapshot_el.style_data().is_none() {
+                    snapshot_el.unset_snapshot_flags();
+                }
+            }
+        }
 
         if self.previously_highlighted_dom_node.get() != reflow_request.highlighted_dom_node {
             // Need to manually force layout to build a new display list regardless of whether the box tree
@@ -2216,6 +2247,7 @@ impl LayoutThread {
             paint_timing_handler,
             reflow_statistics,
             reflow_request.frame_focused,
+            self.is_iframe,
         );
 
         stacking_context_tree.paint_info.paint_timing_info = reflow_request.paint_timing_info;
@@ -2598,6 +2630,36 @@ impl Debug for LayoutFontMetricsProvider {
     }
 }
 
+fn mark_dirty_descendants_up_to_root(start: ServoLayoutNode<'_>) {
+    let mut current = Some(start);
+    while let Some(node) = current {
+        if let Some(el) = node.as_element() {
+            let style_el = unsafe { el.dangerous_style_element() };
+            if !style_el.has_dirty_descendants() {
+                unsafe { style_el.set_dirty_descendants() };
+            }
+        }
+        current = unsafe { node.dangerous_flat_tree_parent() };
+    }
+}
+
+fn on_relative_selector_invalidated_in_layout(
+    anchor: ServoDangerousStyleElement<'_>,
+    result: &InvalidationResult,
+) {
+    if result.has_invalidated_self() ||
+        result.has_invalidated_descendants() ||
+        result.has_invalidated_siblings()
+    {
+        mark_dirty_descendants_up_to_root(anchor.as_node().layout_node());
+        if result.has_invalidated_siblings() &&
+            let Some(parent) = anchor.as_node().parent_element_or_host()
+        {
+            mark_dirty_descendants_up_to_root(parent.as_node().layout_node());
+        }
+    }
+}
+
 fn propagate_dirty_descendants_to_root(
     node: ServoLayoutNode<'_>,
     root_node: ServoLayoutNode<'_>,
@@ -2843,11 +2905,20 @@ impl SnapshotSetter<'_> {
             let element = unsafe { ServoLayoutNode::new(&element).as_element().unwrap() };
 
             // If we haven't styled this node yet, we don't need to track a
-            // restyle.
+            // restyle, unless an ancestor/earlier-sibling `:has()` searched across it
+            // (e.g. inside a `display: none` subtree).
             let Some(mut style_data) = element
                 .style_data()
                 .map(|data| data.element_data.borrow_mut())
             else {
+                if let Some(s) = restyle.snapshot {
+                    let style_el = unsafe { element.dangerous_style_element() };
+                    if !style_el.relative_selector_search_direction().is_empty() {
+                        element.set_has_snapshot();
+                        snapshot_map.insert(element.as_node().opaque(), s);
+                        continue;
+                    }
+                }
                 element.unset_snapshot_flags();
                 continue;
             };

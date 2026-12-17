@@ -13,8 +13,9 @@ use script_bindings::root::{Dom, DomRoot};
 use script_bindings::str::DOMString;
 
 use crate::dom::bindings::inheritance::Castable;
+use crate::dom::element::Element;
 use crate::dom::html::htmlelement::HTMLElement;
-use crate::dom::node::{Node, NodeDamage};
+use crate::dom::node::{Node, NodeDamage, NodeTraits};
 use crate::dom::window::Window;
 
 /// <https://html.spec.whatwg.org/multipage/#customstateset>
@@ -43,6 +44,15 @@ impl CustomStateSet {
         self.internal.borrow()
     }
 
+    fn snapshot_states_before_change(&self, no_gc: &NoGC) {
+        let el = self.owner_element.upcast::<Element>();
+        if !el.upcast::<Node>().is_connected() {
+            return;
+        }
+        let doc = el.owner_document_unrooted(no_gc);
+        doc.element_custom_states_will_change(el, &self.internal.borrow());
+    }
+
     fn states_did_change(&self, no_gc: &NoGC) {
         self.owner_element
             .upcast::<Node>()
@@ -65,6 +75,7 @@ impl Setlike for CustomStateSet {
 
     #[inline(always)]
     fn add(&self, cx: &mut JSContext, key: Self::Key) {
+        self.snapshot_states_before_change(cx.no_gc());
         self.internal.add(cx, key);
         self.states_did_change(cx.no_gc());
     }
@@ -77,6 +88,9 @@ impl Setlike for CustomStateSet {
     #[inline(always)]
     fn clear(&self, cx: &mut JSContext) {
         let old_size = self.internal.size(cx);
+        if old_size != 0 {
+            self.snapshot_states_before_change(cx.no_gc());
+        }
         self.internal.clear(cx);
         if old_size != 0 {
             self.states_did_change(cx.no_gc());
@@ -85,6 +99,9 @@ impl Setlike for CustomStateSet {
 
     #[inline(always)]
     fn delete(&self, cx: &mut JSContext, key: Self::Key) -> bool {
+        if self.internal.has(cx, key.clone()) {
+            self.snapshot_states_before_change(cx.no_gc());
+        }
         if self.internal.delete(cx, key) {
             self.states_did_change(cx.no_gc());
             true
