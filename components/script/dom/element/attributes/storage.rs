@@ -423,7 +423,7 @@ impl AttributeStorage {
 
         // Extract the raw data, dropping the mutable borrow before allocating.
         let data = {
-            let mut entries = self.0.borrow_mut();
+            let mut entries = self.0.safe_borrow_mut(cx.no_gc());
             let placeholder = AttributeEntry::Raw(ContentAttributeData {
                 identifier: AttrName::Unqualified(html5ever::local_name!("")),
                 value: AttrValue::String(String::new()),
@@ -448,7 +448,7 @@ impl AttributeStorage {
             Some(element),
         );
 
-        self.0.borrow_mut()[index] = AttributeEntry::Dom(Dom::from_ref(&*attr));
+        self.0.safe_borrow_mut(cx.no_gc())[index] = AttributeEntry::Dom(Dom::from_ref(&*attr));
         attr
     }
 }

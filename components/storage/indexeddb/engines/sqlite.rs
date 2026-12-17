@@ -7,8 +7,10 @@ use std::sync::Arc;
 use log::{info, warn};
 use malloc_size_of::{MallocSizeOf, MallocSizeOfOps};
 use rusqlite::{Connection, Error, OptionalExtension, params};
-use sea_query::{Condition, Expr, ExprTrait, IntoCondition, SqliteQueryBuilder};
-use sea_query_rusqlite::RusqliteBinder;
+use sea_query::{
+    Condition, DeleteStatement, Expr, ExprTrait, IntoCondition, OptionEnum, QueryBuilder,
+    SelectStatement, SqliteQueryBuilder, Value,
+};
 use servo_base::threadpool::ThreadPool;
 use storage_traits::indexeddb::{
     AsyncOperation, AsyncReadOnlyOperation, AsyncReadWriteOperation, AsyncSchemaOperation,
@@ -20,6 +22,73 @@ use storage_traits::indexeddb::{
 use crate::indexeddb::IndexedDBDescription;
 use crate::indexeddb::engines::{KvsEngine, KvsTransaction};
 use crate::shared::{DB_INIT_PRAGMAS, DB_PRAGMAS};
+
+struct RusqliteValue(Value);
+struct RusqliteValues(Vec<RusqliteValue>);
+
+impl RusqliteValues {
+    fn as_params(&self) -> Vec<&dyn rusqlite::ToSql> {
+        self.0
+            .iter()
+            .map(|value| value as &dyn rusqlite::ToSql)
+            .collect()
+    }
+}
+
+impl rusqlite::ToSql for RusqliteValue {
+    fn to_sql(&self) -> rusqlite::Result<rusqlite::types::ToSqlOutput<'_>> {
+        match &self.0 {
+            Value::Bool(v) => v.to_sql(),
+            Value::TinyInt(v) => v.to_sql(),
+            Value::SmallInt(v) => v.to_sql(),
+            Value::Int(v) => v.to_sql(),
+            Value::BigInt(v) => v.to_sql(),
+            Value::TinyUnsigned(v) => v.to_sql(),
+            Value::SmallUnsigned(v) => v.to_sql(),
+            Value::Unsigned(v) => v.to_sql(),
+            Value::BigUnsigned(v) => v.to_sql(),
+            Value::Float(v) => v.to_sql(),
+            Value::Double(v) => v.to_sql(),
+            Value::String(v) => match v {
+                Some(v) => v.as_str().to_sql(),
+                None => rusqlite::types::Null.to_sql(),
+            },
+            Value::Enum(v) => match v {
+                OptionEnum::Some(v) => v.value.as_ref().to_sql(),
+                OptionEnum::None(_) => rusqlite::types::Null.to_sql(),
+            },
+            Value::Char(v) => match v {
+                Some(v) => Ok(rusqlite::types::ToSqlOutput::from(v.to_string())),
+                None => rusqlite::types::Null.to_sql(),
+            },
+            Value::Bytes(v) => match v {
+                Some(v) => v.as_slice().to_sql(),
+                None => rusqlite::types::Null.to_sql(),
+            },
+        }
+    }
+}
+
+trait RusqliteBinder {
+    fn build_rusqlite<T: QueryBuilder>(&self, query_builder: T) -> (String, RusqliteValues);
+}
+
+macro_rules! impl_rusqlite_binder {
+    ($stmt:ty) => {
+        impl RusqliteBinder for $stmt {
+            fn build_rusqlite<T: QueryBuilder>(&self, query_builder: T) -> (String, RusqliteValues) {
+                let (query, values) = self.build(query_builder);
+                (
+                    query,
+                    RusqliteValues(values.into_iter().map(RusqliteValue).collect()),
+                )
+            }
+        }
+    };
+}
+
+impl_rusqlite_binder!(SelectStatement);
+impl_rusqlite_binder!(DeleteStatement);
 
 mod create;
 mod database_model;

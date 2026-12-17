@@ -294,11 +294,16 @@ impl TrackAppendPipeline {
                             return Ok(gstreamer::FlowSuccess::Ok);
                         };
                         let buf_copy = buffer.copy();
-                        let caps = sample.caps().map(|c| c.to_owned());
-                        let sample_kind = caps.as_ref().and_then(|c| infer_kind_from_caps(c.as_ref()));
+                        let raw_caps = sample
+                            .caps()
+                            .map(|c| c.to_owned())
+                            .or_else(|| sink.static_pad("sink").and_then(|p| p.current_caps()));
+                        let sample_kind = raw_caps
+                            .as_ref()
+                            .and_then(|c| infer_kind_from_caps(c.as_ref()));
 
                         let push_info = {
-                            let mut inner = shared_sample.inner.lock().unwrap();
+                            let inner = shared_sample.inner.lock().unwrap();
                             if shared_sample.stopping.load(Ordering::Acquire) {
                                 None
                             } else {
@@ -312,16 +317,20 @@ impl TrackAppendPipeline {
                                 idx.map(|i| {
                                     let target_start = inner.target_start;
                                     let rate = inner.rate;
-                                    let slot = &mut inner.slots[i];
-                                    let caps_changed = caps.is_some() && slot.last_caps != caps;
-                                    if caps_changed {
-                                        slot.last_caps = caps.clone();
-                                    }
+                                    let slot = &inner.slots[i];
+                                    let effective_caps = raw_caps
+                                        .clone()
+                                        .or_else(|| slot.last_caps.clone())
+                                        .filter(|c| !c.is_empty() && !c.is_any() && c.is_fixed());
+                                    let caps_changed = effective_caps
+                                        .as_ref()
+                                        .is_some_and(|c| slot.last_caps.as_ref() != Some(c));
                                     let need_sample = slot.need_segment || caps_changed;
                                     let was_first_segment = slot.need_segment;
-                                    slot.need_segment = false;
                                     (
+                                        i,
                                         slot.out_appsrc.clone(),
+                                        effective_caps,
                                         need_sample.then_some((target_start, rate)),
                                         was_first_segment,
                                     )
@@ -329,22 +338,28 @@ impl TrackAppendPipeline {
                             }
                         };
 
-                        let Some((out_appsrc, seg_params, was_first_segment)) = push_info else {
+                        let Some((slot_idx, out_appsrc, effective_caps, seg_params, was_first_segment)) =
+                            push_info
+                        else {
                             return Err(gstreamer::FlowError::Flushing);
                         };
 
+                        let Some(caps) = effective_caps else {
+                            // Never push a buffer without fixed caps onto an unnegotiated AppSrc.
+                            return Ok(gstreamer::FlowSuccess::Ok);
+                        };
+
                         let push_res = if let Some((start, rate)) = seg_params {
-                            let mut builder = gstreamer::Sample::builder().buffer(&buf_copy);
-                            if let Some(ref c) = caps {
-                                builder = builder.caps(c);
-                            }
                             let mut seg = gstreamer::FormattedSegment::<gstreamer::ClockTime>::new();
                             seg.set_rate(rate);
                             seg.set_start(start);
                             seg.set_time(start);
                             seg.set_position(start);
-                            builder = builder.segment(&seg);
-                            let out_sample = builder.build();
+                            let out_sample = gstreamer::Sample::builder()
+                                .buffer(&buf_copy)
+                                .caps(&caps)
+                                .segment(&seg)
+                                .build();
                             out_appsrc.push_sample(&out_sample)
                         } else {
                             out_appsrc.push_buffer(buf_copy)
@@ -352,6 +367,13 @@ impl TrackAppendPipeline {
 
                         match push_res {
                             Ok(_) => {
+                                {
+                                    let mut inner = shared_sample.inner.lock().unwrap();
+                                    if let Some(slot) = inner.slots.get_mut(slot_idx) {
+                                        slot.last_caps = Some(caps);
+                                        slot.need_segment = false;
+                                    }
+                                }
                                 if was_first_segment
                                     && let Some(target_secs) =
                                         shared_sample.pre_exposure_seek_notify.lock().unwrap().take()
@@ -570,10 +592,21 @@ mod imp {
 
     pub struct ServoMediaSourceSrc {
         cat: gstreamer::DebugCategory,
+        pipeline_op_lock: Mutex<()>,
         state: Mutex<SourceState>,
         observer: Arc<Mutex<Option<Arc<Mutex<GenericCallback<PlayerEvent>>>>>>,
         pre_exposure_seek_notify: Arc<Mutex<Option<f64>>>,
         stopping: Arc<AtomicBool>,
+    }
+
+    fn reset_unnegotiated_appsrc_caps(appsrc: &gstreamer_app::AppSrc) {
+        let pad_has_caps = appsrc
+            .static_pad("src")
+            .and_then(|pad| pad.current_caps())
+            .is_some();
+        if !pad_has_caps {
+            appsrc.set_caps(None::<&gstreamer::Caps>);
+        }
     }
 
     impl ServoMediaSourceSrc {
@@ -714,45 +747,49 @@ mod imp {
 
         pub fn notify_seek(&self, target_secs: f64) {
             let target_ct = secs_to_clocktime(target_secs).unwrap_or(gstreamer::ClockTime::ZERO);
-            let (appsrcs_to_flush, old_pipes): (
-                Vec<gstreamer_app::AppSrc>,
-                Vec<Arc<TrackAppendPipeline>>,
-            ) = {
-                let mut state = self.state.lock().unwrap();
-                state.pending_seek = Some(target_secs);
-                state.seek_epoch = state.seek_epoch.wrapping_add(1);
-                state.seek_target = target_ct;
-                let mut flush_appsrcs = Vec::new();
-                let mut pipes = Vec::new();
-                let seek_epoch = state.seek_epoch;
-                for track in state.tracks.values_mut() {
-                    track.pending_buffers.clear();
-                    track.pending_encrypted.clear();
-                    track.waiting_for_key = false;
-                    track.pending_eos = false;
-                    track.ended = false;
-                    track.dirty_since_flush = false;
-                    for out in &mut track.outputs {
-                        out.flushed_epoch = seek_epoch;
-                        if out.is_exposed() {
-                            flush_appsrcs.push(out.appsrc.clone());
+            {
+                let _op_guard = self.pipeline_op_lock.lock().unwrap();
+                let (appsrcs_to_flush, old_pipes): (
+                    Vec<gstreamer_app::AppSrc>,
+                    Vec<Arc<TrackAppendPipeline>>,
+                ) = {
+                    let mut state = self.state.lock().unwrap();
+                    state.pending_seek = Some(target_secs);
+                    state.seek_epoch = state.seek_epoch.wrapping_add(1);
+                    state.seek_target = target_ct;
+                    let mut flush_appsrcs = Vec::new();
+                    let mut pipes = Vec::new();
+                    let seek_epoch = state.seek_epoch;
+                    for track in state.tracks.values_mut() {
+                        track.pending_buffers.clear();
+                        track.pending_encrypted.clear();
+                        track.waiting_for_key = false;
+                        track.pending_eos = false;
+                        track.ended = false;
+                        track.dirty_since_flush = false;
+                        for out in &mut track.outputs {
+                            out.flushed_epoch = seek_epoch;
+                            if out.is_exposed() {
+                                flush_appsrcs.push(out.appsrc.clone());
+                            }
+                        }
+                        if let Some(ap) = track.append_pipeline.take() {
+                            pipes.push(ap);
                         }
                     }
-                    if let Some(ap) = track.append_pipeline.take() {
-                        pipes.push(ap);
-                    }
+                    (flush_appsrcs, pipes)
+                };
+                *self.pre_exposure_seek_notify.lock().unwrap() = Some(target_secs);
+                for appsrc in &appsrcs_to_flush {
+                    appsrc.send_event(gstreamer::event::FlushStart::new());
                 }
-                (flush_appsrcs, pipes)
-            };
-            *self.pre_exposure_seek_notify.lock().unwrap() = Some(target_secs);
-            for appsrc in &appsrcs_to_flush {
-                appsrc.send_event(gstreamer::event::FlushStart::new());
-            }
-            for ap in old_pipes {
-                ap.stop();
-            }
-            for appsrc in &appsrcs_to_flush {
-                appsrc.send_event(gstreamer::event::FlushStop::builder(true).build());
+                for ap in old_pipes {
+                    ap.stop();
+                }
+                for appsrc in &appsrcs_to_flush {
+                    appsrc.send_event(gstreamer::event::FlushStop::builder(true).build());
+                    reset_unnegotiated_appsrc_caps(appsrc);
+                }
             }
             send_player_event(&self.observer, PlayerEvent::MseSeek(target_secs));
         }
@@ -945,87 +982,92 @@ mod imp {
                 return Ok(());
             }
 
-            let mut ready_to_push: Vec<(Arc<TrackAppendPipeline>, Vec<u8>)> = Vec::new();
-            let mut need_expose = false;
-            let mut eos_pipelines: Vec<Arc<TrackAppendPipeline>> = Vec::new();
-            let mut decode_error: Option<String> = None;
-            let mut emit_waiting_for_key = false;
+            let (need_expose, mut eos_pipelines, decode_error, emit_waiting_for_key) = {
+                let _op_guard = self.pipeline_op_lock.lock().unwrap();
+                let mut ready_to_push: Vec<(Arc<TrackAppendPipeline>, Vec<u8>)> = Vec::new();
+                let mut need_expose = false;
+                let mut eos_pipelines: Vec<Arc<TrackAppendPipeline>> = Vec::new();
+                let mut decode_error: Option<String> = None;
+                let mut emit_waiting_for_key = false;
 
-            {
-                let mut state = self.state.lock().unwrap();
-                let store = state.clearkey_store.clone();
-                let seek_epoch = state.seek_epoch;
-                let seek_target = state.seek_target;
-                let seek_rate = state.seek_rate;
-                for track in state.tracks.values_mut() {
-                    while let Some(enc_seg) = track.pending_encrypted.front() {
-                        let Some(ref store_ref) = store else {
-                            if !track.waiting_for_key {
-                                track.waiting_for_key = true;
-                                emit_waiting_for_key = true;
-                            }
-                            break;
-                        };
-                        match cenc::decrypt_media_segment(
-                            enc_seg,
-                            &track.encryption_info,
-                            store_ref,
-                        ) {
-                            Ok(clear_bytes) => {
-                                track.pending_encrypted.pop_front();
-                                track.waiting_for_key = false;
-                                track.has_data = true;
-                                track.dirty_since_flush = true;
-                                track.ended = false;
-                                if track.outputs.iter().all(|o| !o.is_exposed()) {
-                                    track.pending_buffers.push_back(clear_bytes);
-                                    need_expose = true;
-                                } else {
-                                    let ap = if let Some(ref existing) = track.append_pipeline {
-                                        existing.clone()
-                                    } else {
-                                        self.build_track_append_pipeline(
-                                            track,
-                                            seek_epoch,
-                                            seek_target,
-                                            seek_rate,
-                                        )?
-                                    };
-                                    ready_to_push.push((ap, clear_bytes));
-                                }
-                            },
-                            Err(CencDecryptError::MissingKey(_)) => {
+                {
+                    let mut state = self.state.lock().unwrap();
+                    let store = state.clearkey_store.clone();
+                    let seek_epoch = state.seek_epoch;
+                    let seek_target = state.seek_target;
+                    let seek_rate = state.seek_rate;
+                    for track in state.tracks.values_mut() {
+                        while let Some(enc_seg) = track.pending_encrypted.front() {
+                            let Some(ref store_ref) = store else {
                                 if !track.waiting_for_key {
                                     track.waiting_for_key = true;
                                     emit_waiting_for_key = true;
                                 }
                                 break;
-                            },
-                            Err(CencDecryptError::InvalidData(msg)) => {
-                                track.pending_encrypted.pop_front();
-                                decode_error = Some(msg);
-                                break;
-                            },
+                            };
+                            match cenc::decrypt_media_segment(
+                                enc_seg,
+                                &track.encryption_info,
+                                store_ref,
+                            ) {
+                                Ok(clear_bytes) => {
+                                    track.pending_encrypted.pop_front();
+                                    track.waiting_for_key = false;
+                                    track.has_data = true;
+                                    track.dirty_since_flush = true;
+                                    track.ended = false;
+                                    if track.outputs.iter().all(|o| !o.is_exposed()) {
+                                        track.pending_buffers.push_back(clear_bytes);
+                                        need_expose = true;
+                                    } else {
+                                        let ap = if let Some(ref existing) = track.append_pipeline {
+                                            existing.clone()
+                                        } else {
+                                            self.build_track_append_pipeline(
+                                                track,
+                                                seek_epoch,
+                                                seek_target,
+                                                seek_rate,
+                                            )?
+                                        };
+                                        ready_to_push.push((ap, clear_bytes));
+                                    }
+                                },
+                                Err(CencDecryptError::MissingKey(_)) => {
+                                    if !track.waiting_for_key {
+                                        track.waiting_for_key = true;
+                                        emit_waiting_for_key = true;
+                                    }
+                                    break;
+                                },
+                                Err(CencDecryptError::InvalidData(msg)) => {
+                                    track.pending_encrypted.pop_front();
+                                    decode_error = Some(msg);
+                                    break;
+                                },
+                            }
                         }
-                    }
 
-                    if track.pending_encrypted.is_empty() &&
-                        track.pending_eos &&
-                        track.outputs.iter().any(|o| o.is_exposed()) &&
-                        !track.ended
-                    {
-                        track.pending_eos = false;
-                        track.ended = true;
-                        if let Some(ref ap) = track.append_pipeline {
-                            eos_pipelines.push(ap.clone());
+                        if track.pending_encrypted.is_empty() &&
+                            track.pending_eos &&
+                            track.outputs.iter().any(|o| o.is_exposed()) &&
+                            !track.ended
+                        {
+                            track.pending_eos = false;
+                            track.ended = true;
+                            if let Some(ref ap) = track.append_pipeline {
+                                eos_pipelines.push(ap.clone());
+                            }
                         }
                     }
                 }
-            }
 
-            for (ap, bytes) in ready_to_push {
-                ap.push_bytes(bytes)?;
-            }
+                for (ap, bytes) in ready_to_push {
+                    ap.push_bytes(bytes)?;
+                }
+
+                (need_expose, eos_pipelines, decode_error, emit_waiting_for_key)
+            };
 
             if need_expose {
                 self.maybe_expose_pads_and_finalize(false);
@@ -1091,113 +1133,130 @@ mod imp {
                 InvalidData(String),
             }
 
-            let action = {
-                let mut state = self.state.lock().unwrap();
-                let store = state.clearkey_store.clone();
-                let seek_epoch = state.seek_epoch;
-                let seek_target = state.seek_target;
-                let seek_rate = state.seek_rate;
-                let Some(track) = state.tracks.get_mut(&source_buffer_id) else {
-                    return Err(PlayerError::BufferPushFailed);
+            let post_action = {
+                let _op_guard = self.pipeline_op_lock.lock().unwrap();
+                let action = {
+                    let mut state = self.state.lock().unwrap();
+                    let store = state.clearkey_store.clone();
+                    let seek_epoch = state.seek_epoch;
+                    let seek_target = state.seek_target;
+                    let seek_rate = state.seek_rate;
+                    let Some(track) = state.tracks.get_mut(&source_buffer_id) else {
+                        return Err(PlayerError::BufferPushFailed);
+                    };
+
+                    if let Some((clear_init, enc_map)) = rewritten_init {
+                        track.encryption_info = enc_map;
+                        data = clear_init;
+                    } else if has_moov {
+                        track.encryption_info.clear();
+                    }
+
+                    let exposed = track.outputs.iter().all(|o| o.is_exposed());
+
+                    if !track.encryption_info.is_empty() && has_moof {
+                        if !track.pending_encrypted.is_empty() {
+                            track.pending_encrypted.push_back(data);
+                            track.has_data = true;
+                            PushAction::DrainEncrypted {
+                                emit_waiting: false,
+                            }
+                        } else if let Some(ref store_ref) = store {
+                            match cenc::decrypt_media_segment(
+                                &data,
+                                &track.encryption_info,
+                                store_ref,
+                            ) {
+                                Ok(clear_bytes) => {
+                                    track.waiting_for_key = false;
+                                    track.has_data = true;
+                                    track.dirty_since_flush = true;
+                                    track.ended = false;
+                                    if !exposed {
+                                        track.pending_buffers.push_back(clear_bytes);
+                                        PushAction::Push(None)
+                                    } else {
+                                        let ap = if let Some(ref existing) = track.append_pipeline {
+                                            existing.clone()
+                                        } else {
+                                            self.build_track_append_pipeline(
+                                                track,
+                                                seek_epoch,
+                                                seek_target,
+                                                seek_rate,
+                                            )?
+                                        };
+                                        PushAction::Push(Some((ap, clear_bytes)))
+                                    }
+                                },
+                                Err(CencDecryptError::MissingKey(_)) => {
+                                    let emit_waiting = !track.waiting_for_key;
+                                    track.waiting_for_key = true;
+                                    track.pending_encrypted.push_back(data);
+                                    PushAction::DrainEncrypted { emit_waiting }
+                                },
+                                Err(CencDecryptError::InvalidData(msg)) => {
+                                    PushAction::InvalidData(msg)
+                                },
+                            }
+                        } else {
+                            let emit_waiting = !track.waiting_for_key;
+                            track.waiting_for_key = true;
+                            track.pending_encrypted.push_back(data);
+                            PushAction::DrainEncrypted { emit_waiting }
+                        }
+                    } else {
+                        track.has_data = true;
+                        track.dirty_since_flush = true;
+                        track.ended = false;
+                        if !exposed {
+                            track.pending_buffers.push_back(data);
+                            PushAction::Push(None)
+                        } else {
+                            let ap = if let Some(ref existing) = track.append_pipeline {
+                                existing.clone()
+                            } else {
+                                self.build_track_append_pipeline(
+                                    track,
+                                    seek_epoch,
+                                    seek_target,
+                                    seek_rate,
+                                )?
+                            };
+                            PushAction::Push(Some((ap, data)))
+                        }
+                    }
                 };
 
-                if let Some((clear_init, enc_map)) = rewritten_init {
-                    track.encryption_info = enc_map;
-                    data = clear_init;
-                } else if has_moov {
-                    track.encryption_info.clear();
-                }
-
-                let exposed = track.outputs.iter().all(|o| o.is_exposed());
-
-                if !track.encryption_info.is_empty() && has_moof {
-                    if !track.pending_encrypted.is_empty() {
-                        track.pending_encrypted.push_back(data);
-                        track.has_data = true;
-                        PushAction::DrainEncrypted {
-                            emit_waiting: false,
-                        }
-                    } else if let Some(ref store_ref) = store {
-                        match cenc::decrypt_media_segment(&data, &track.encryption_info, store_ref) {
-                            Ok(clear_bytes) => {
-                                track.waiting_for_key = false;
-                                track.has_data = true;
-                                track.dirty_since_flush = true;
-                                track.ended = false;
-                                if !exposed {
-                                    track.pending_buffers.push_back(clear_bytes);
-                                    PushAction::Push(None)
-                                } else {
-                                    let ap = if let Some(ref existing) = track.append_pipeline {
-                                        existing.clone()
-                                    } else {
-                                        self.build_track_append_pipeline(
-                                            track,
-                                            seek_epoch,
-                                            seek_target,
-                                            seek_rate,
-                                        )?
-                                    };
-                                    PushAction::Push(Some((ap, clear_bytes)))
-                                }
-                            },
-                            Err(CencDecryptError::MissingKey(_)) => {
-                                let emit_waiting = !track.waiting_for_key;
-                                track.waiting_for_key = true;
-                                track.pending_encrypted.push_back(data);
-                                PushAction::DrainEncrypted { emit_waiting }
-                            },
-                            Err(CencDecryptError::InvalidData(msg)) => PushAction::InvalidData(msg),
-                        }
-                    } else {
-                        let emit_waiting = !track.waiting_for_key;
-                        track.waiting_for_key = true;
-                        track.pending_encrypted.push_back(data);
-                        PushAction::DrainEncrypted { emit_waiting }
-                    }
-                } else {
-                    track.has_data = true;
-                    track.dirty_since_flush = true;
-                    track.ended = false;
-                    if !exposed {
-                        track.pending_buffers.push_back(data);
-                        PushAction::Push(None)
-                    } else {
-                        let ap = if let Some(ref existing) = track.append_pipeline {
-                            existing.clone()
-                        } else {
-                            self.build_track_append_pipeline(
-                                track,
-                                seek_epoch,
-                                seek_target,
-                                seek_rate,
-                            )?
-                        };
-                        PushAction::Push(Some((ap, data)))
-                    }
+                match action {
+                    PushAction::Push(Some((ap, bytes))) => {
+                        ap.push_bytes(bytes)?;
+                        None
+                    },
+                    other => Some(other),
                 }
             };
 
-            match action {
-                PushAction::Push(Some((ap, bytes))) => {
-                    ap.push_bytes(bytes)?;
-                },
-                PushAction::Push(None) => {
-                    self.maybe_expose_pads_and_finalize(false);
-                },
-                PushAction::DrainEncrypted { emit_waiting } => {
-                    if emit_waiting {
-                        send_player_event(&self.observer, PlayerEvent::WaitingForKey);
-                    }
-                    self.drain_encrypted_tracks()?;
-                },
-                PushAction::InvalidData(msg) => {
-                    send_player_event(
-                        &self.observer,
-                        PlayerEvent::Error(format!("CENC decryption error: {msg}")),
-                    );
-                    return Err(PlayerError::BufferPushFailed);
-                },
+            if let Some(action) = post_action {
+                match action {
+                    PushAction::Push(None) => {
+                        self.maybe_expose_pads_and_finalize(false);
+                    },
+                    PushAction::DrainEncrypted { emit_waiting } => {
+                        if emit_waiting {
+                            send_player_event(&self.observer, PlayerEvent::WaitingForKey);
+                        }
+                        self.drain_encrypted_tracks()?;
+                    },
+                    PushAction::InvalidData(msg) => {
+                        send_player_event(
+                            &self.observer,
+                            PlayerEvent::Error(format!("CENC decryption error: {msg}")),
+                        );
+                        return Err(PlayerError::BufferPushFailed);
+                    },
+                    PushAction::Push(Some(_)) => unreachable!(),
+                }
             }
 
             Ok(())
@@ -1207,11 +1266,13 @@ mod imp {
             if self.stopping.load(Ordering::Acquire) {
                 return Ok(());
             }
-            let (appsrcs_to_flush, old_ap, new_ap) = {
+            let _op_guard = self.pipeline_op_lock.lock().unwrap();
+            let (appsrcs_to_flush, old_ap, flush_meta) = {
                 let mut state = self.state.lock().unwrap();
                 let seek_epoch = state.seek_epoch;
                 let seek_target = state.seek_target;
                 let seek_rate = state.seek_rate;
+                let seek_seqnum = state.last_seek_seqnum;
                 let Some(track) = state.tracks.get_mut(&source_buffer_id) else {
                     return Err(PlayerError::Backend(format!(
                         "Unknown MSE SourceBuffer {}",
@@ -1239,27 +1300,61 @@ mod imp {
                         .filter(|o| o.is_exposed())
                         .map(|o| o.appsrc.clone())
                         .collect();
-                    let new_ap = self.build_track_append_pipeline(
-                        track,
-                        seek_epoch,
-                        seek_target,
-                        seek_rate,
-                    )?;
-                    (appsrcs, old_ap, Some(new_ap))
+                    (
+                        appsrcs,
+                        old_ap,
+                        Some((seek_epoch, seek_target, seek_rate, seek_seqnum)),
+                    )
                 } else {
                     (Vec::new(), None, None)
                 }
             };
 
+            let Some((seek_epoch, seek_target, seek_rate, seek_seqnum)) = flush_meta else {
+                return Ok(());
+            };
+
             for appsrc in &appsrcs_to_flush {
-                appsrc.send_event(gstreamer::event::FlushStart::new());
+                let ev = match seek_seqnum {
+                    Some(seqnum) => gstreamer::event::FlushStart::builder().seqnum(seqnum).build(),
+                    None => gstreamer::event::FlushStart::new(),
+                };
+                appsrc.send_event(ev);
             }
             if let Some(old) = old_ap {
                 old.stop();
             }
             for appsrc in &appsrcs_to_flush {
-                appsrc.send_event(gstreamer::event::FlushStop::builder(true).build());
+                let ev = match seek_seqnum {
+                    Some(seqnum) => {
+                        gstreamer::event::FlushStop::builder(true).seqnum(seqnum).build()
+                    },
+                    None => gstreamer::event::FlushStop::builder(true).build(),
+                };
+                appsrc.send_event(ev);
+                reset_unnegotiated_appsrc_caps(appsrc);
             }
+
+            if self.stopping.load(Ordering::Acquire) {
+                return Ok(());
+            }
+
+            let new_ap = {
+                let mut state = self.state.lock().unwrap();
+                if state.seek_epoch == seek_epoch
+                    && let Some(track) = state.tracks.get_mut(&source_buffer_id)
+                    && track.outputs.iter().any(|o| o.is_exposed())
+                {
+                    Some(self.build_track_append_pipeline(
+                        track,
+                        seek_epoch,
+                        seek_target,
+                        seek_rate,
+                    )?)
+                } else {
+                    None
+                }
+            };
             if let Some(new_ap) = new_ap {
                 new_ap.start();
             }
@@ -1276,45 +1371,48 @@ mod imp {
             }
             self.maybe_expose_pads_and_finalize(true);
 
-            let (pipelines_to_end, direct_appsrcs_to_end): (
-                Vec<Arc<TrackAppendPipeline>>,
-                Vec<gstreamer_app::AppSrc>,
-            ) = {
-                let mut state = self.state.lock().unwrap();
-                let mut pipe_list = Vec::new();
-                let mut direct_list = Vec::new();
-                for track in state.tracks.values_mut() {
-                    if !track.pending_encrypted.is_empty() {
-                        track.pending_eos = true;
-                    } else if track.outputs.iter().any(|o| o.is_exposed()) && !track.ended {
-                        track.ended = true;
-                        if let Some(ref ap) = track.append_pipeline {
-                            pipe_list.push(ap.clone());
-                        } else {
-                            for out in &track.outputs {
-                                if out.is_exposed() {
-                                    direct_list.push(out.appsrc.clone());
+            {
+                let _op_guard = self.pipeline_op_lock.lock().unwrap();
+                let (pipelines_to_end, direct_appsrcs_to_end): (
+                    Vec<Arc<TrackAppendPipeline>>,
+                    Vec<gstreamer_app::AppSrc>,
+                ) = {
+                    let mut state = self.state.lock().unwrap();
+                    let mut pipe_list = Vec::new();
+                    let mut direct_list = Vec::new();
+                    for track in state.tracks.values_mut() {
+                        if !track.pending_encrypted.is_empty() {
+                            track.pending_eos = true;
+                        } else if track.outputs.iter().any(|o| o.is_exposed()) && !track.ended {
+                            track.ended = true;
+                            if let Some(ref ap) = track.append_pipeline {
+                                pipe_list.push(ap.clone());
+                            } else {
+                                for out in &track.outputs {
+                                    if out.is_exposed() {
+                                        direct_list.push(out.appsrc.clone());
+                                    }
                                 }
                             }
                         }
                     }
+                    (pipe_list, direct_list)
+                };
+
+                let mut immediate_appsrcs = direct_appsrcs_to_end;
+                for ap in pipelines_to_end {
+                    immediate_appsrcs.extend(ap.end_input());
                 }
-                (pipe_list, direct_list)
-            };
 
-            let mut immediate_appsrcs = direct_appsrcs_to_end;
-            for ap in pipelines_to_end {
-                immediate_appsrcs.extend(ap.end_input());
-            }
-
-            for appsrc in immediate_appsrcs {
-                if let Err(err) = appsrc.end_of_stream() &&
-                    !matches!(
-                        err,
-                        gstreamer::FlowError::Eos | gstreamer::FlowError::Flushing
-                    )
-                {
-                    return Err(PlayerError::EOSFailed);
+                for appsrc in immediate_appsrcs {
+                    if let Err(err) = appsrc.end_of_stream() &&
+                        !matches!(
+                            err,
+                            gstreamer::FlowError::Eos | gstreamer::FlowError::Flushing
+                        )
+                    {
+                        return Err(PlayerError::EOSFailed);
+                    }
                 }
             }
 
@@ -1535,8 +1633,15 @@ mod imp {
                 bin.no_more_pads();
             }
 
-            // Now that urisourcebin/decodebin3 have linked the GhostPads, sync each AppSrc
-            // state with the parent bin and feed pre-exposure chunks through each TrackAppendPipeline.
+            // Now that urisourcebin/decodebin3 have linked the GhostPads, serialize under
+            // pipeline_op_lock while syncing AppSrc states with the parent bin, marking
+            // outputs exposed, and draining pre-exposure chunks (init segments first) so
+            // concurrent push_data/seek calls cannot race ahead of init segments or state sync.
+            let _op_guard = self.pipeline_op_lock.lock().unwrap();
+            for (_, _, _, appsrc) in &added_pads {
+                let _ = appsrc.sync_state_with_parent();
+            }
+
             let mut drained_chunks: Vec<(Arc<TrackAppendPipeline>, VecDeque<Vec<u8>>)> =
                 Vec::with_capacity(added_pads.len());
             {
@@ -1569,10 +1674,6 @@ mod imp {
                         }
                     }
                 }
-            }
-
-            for (_, _, _, appsrc) in &added_pads {
-                let _ = appsrc.sync_state_with_parent();
             }
 
             for (ap, chunks) in drained_chunks {
@@ -1645,76 +1746,107 @@ mod imp {
                     };
                     let seqnum = event.seqnum();
 
-                    let (emit_seek, appsrcs_to_flush, old_pipes, new_pipes) = {
-                        let mut state = self.state.lock().unwrap();
-                        let emit = state.last_seek_seqnum != Some(seqnum);
-                        let mut flush_appsrcs = Vec::new();
-                        let mut stopped_pipes = Vec::new();
-                        let mut started_pipes = Vec::new();
+                    let emit_seek = {
+                        let _op_guard = self.pipeline_op_lock.lock().unwrap();
+                        let (emit_seek, current_epoch, appsrcs_to_flush, old_pipes, exposed_track_ids) = {
+                            let mut state = self.state.lock().unwrap();
+                            let emit = state.last_seek_seqnum != Some(seqnum);
+                            let mut flush_appsrcs = Vec::new();
+                            let mut stopped_pipes = Vec::new();
+                            let mut exposed_ids = Vec::new();
+                            let mut epoch = state.seek_epoch;
 
-                        if emit {
-                            state.last_seek_seqnum = Some(seqnum);
-                            state.seek_epoch = state.seek_epoch.wrapping_add(1);
-                            state.seek_target = start_time;
-                            state.seek_rate = seek_rate;
-                            state.pending_seek = Some(target_secs);
-                            let current_epoch = state.seek_epoch;
+                            if emit {
+                                state.last_seek_seqnum = Some(seqnum);
+                                state.seek_epoch = state.seek_epoch.wrapping_add(1);
+                                state.seek_target = start_time;
+                                state.seek_rate = seek_rate;
+                                state.pending_seek = Some(target_secs);
+                                epoch = state.seek_epoch;
 
-                            // Playbin3/decodebin3 often delivers GST_EVENT_SEEK to a single
-                            // upstream GhostPad; flush all exposed MSE tracks together on each
-                            // new seek seqnum so audio and video remain synchronized.
-                            let ids: Vec<u32> = state.tracks.keys().copied().collect();
-                            for id in ids {
-                                if let Some(track) = state.tracks.get_mut(&id) {
-                                    track.ended = false;
-                                    track.pending_buffers.clear();
-                                    track.pending_encrypted.clear();
-                                    track.waiting_for_key = false;
-                                    track.pending_eos = false;
-                                    track.dirty_since_flush = false;
-                                    if let Some(old_ap) = track.append_pipeline.take() {
-                                        stopped_pipes.push(old_ap);
-                                    }
-                                    let mut track_exposed = false;
-                                    for out in &mut track.outputs {
-                                        out.flushed_epoch = current_epoch;
-                                        if out.is_exposed() {
-                                            track_exposed = true;
-                                            flush_appsrcs.push(out.appsrc.clone());
+                                // Playbin3/decodebin3 often delivers GST_EVENT_SEEK to a single
+                                // upstream GhostPad; flush all exposed MSE tracks together on each
+                                // new seek seqnum so audio and video remain synchronized.
+                                let ids: Vec<u32> = state.tracks.keys().copied().collect();
+                                for id in ids {
+                                    if let Some(track) = state.tracks.get_mut(&id) {
+                                        track.ended = false;
+                                        track.pending_buffers.clear();
+                                        track.pending_encrypted.clear();
+                                        track.waiting_for_key = false;
+                                        track.pending_eos = false;
+                                        track.dirty_since_flush = false;
+                                        if let Some(old_ap) = track.append_pipeline.take() {
+                                            stopped_pipes.push(old_ap);
+                                        }
+                                        let mut track_exposed = false;
+                                        for out in &mut track.outputs {
+                                            out.flushed_epoch = epoch;
+                                            if out.is_exposed() {
+                                                track_exposed = true;
+                                                flush_appsrcs.push(out.appsrc.clone());
+                                            }
+                                        }
+                                        if track_exposed {
+                                            exposed_ids.push(id);
                                         }
                                     }
-                                    if track_exposed
-                                        && let Ok(new_ap) = self.build_track_append_pipeline(
-                                            track,
-                                            current_epoch,
-                                            start_time,
-                                            seek_rate,
-                                        )
-                                    {
-                                        started_pipes.push(new_ap);
+                                }
+                            }
+
+                            (emit, epoch, flush_appsrcs, stopped_pipes, exposed_ids)
+                        };
+
+                        if emit_seek {
+                            *self.pre_exposure_seek_notify.lock().unwrap() = None;
+                            for appsrc in &appsrcs_to_flush {
+                                appsrc.send_event(
+                                    gstreamer::event::FlushStart::builder()
+                                        .seqnum(seqnum)
+                                        .build(),
+                                );
+                            }
+                            for old_ap in old_pipes {
+                                old_ap.stop();
+                            }
+                            for appsrc in &appsrcs_to_flush {
+                                appsrc.send_event(
+                                    gstreamer::event::FlushStop::builder(true)
+                                        .seqnum(seqnum)
+                                        .build(),
+                                );
+                                reset_unnegotiated_appsrc_caps(appsrc);
+                            }
+
+                            if !self.stopping.load(Ordering::Acquire) {
+                                let new_pipes: Vec<Arc<TrackAppendPipeline>> = {
+                                    let mut state = self.state.lock().unwrap();
+                                    let mut pipes = Vec::with_capacity(exposed_track_ids.len());
+                                    if state.seek_epoch == current_epoch {
+                                        for id in exposed_track_ids {
+                                            if let Some(track) = state.tracks.get_mut(&id)
+                                                && track.outputs.iter().any(|o| o.is_exposed())
+                                                && let Ok(new_ap) = self.build_track_append_pipeline(
+                                                    track,
+                                                    current_epoch,
+                                                    start_time,
+                                                    seek_rate,
+                                                )
+                                            {
+                                                pipes.push(new_ap);
+                                            }
+                                        }
                                     }
+                                    pipes
+                                };
+                                for new_ap in new_pipes {
+                                    new_ap.start();
                                 }
                             }
                         }
 
-                        (emit, flush_appsrcs, stopped_pipes, started_pipes)
+                        emit_seek
                     };
-
-                    if emit_seek {
-                        *self.pre_exposure_seek_notify.lock().unwrap() = None;
-                    }
-                    for appsrc in &appsrcs_to_flush {
-                        appsrc.send_event(gstreamer::event::FlushStart::builder().seqnum(seqnum).build());
-                    }
-                    for old_ap in old_pipes {
-                        old_ap.stop();
-                    }
-                    for appsrc in &appsrcs_to_flush {
-                        appsrc.send_event(gstreamer::event::FlushStop::builder(true).seqnum(seqnum).build());
-                    }
-                    for new_ap in new_pipes {
-                        new_ap.start();
-                    }
 
                     if emit_seek {
                         send_player_event(&self.observer, PlayerEvent::MseSeek(target_secs));
@@ -1741,6 +1873,7 @@ mod imp {
                     gstreamer::DebugColorFlags::empty(),
                     Some("Servo MediaSource source"),
                 ),
+                pipeline_op_lock: Mutex::new(()),
                 state: Mutex::new(SourceState::default()),
                 observer: Arc::new(Mutex::new(None)),
                 pre_exposure_seek_notify: Arc::new(Mutex::new(None)),

@@ -10,9 +10,9 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use log::error;
 use malloc_size_of_derive::MallocSizeOf;
 use sea_query::{
-    ColumnDef, Expr, ExprTrait, Iden, OnConflict, Order, Query, SqliteQueryBuilder, Table,
+    ColumnDef, DeleteStatement, Expr, ExprTrait, Iden, InsertStatement, OnConflict, OptionEnum,
+    Order, Query, QueryBuilder, SelectStatement, SqliteQueryBuilder, Table, Value,
 };
-use sea_query_rusqlite::RusqliteBinder;
 use servo_config::pref;
 use servo_url::ServoUrl;
 use tokio::sync::{Mutex as TokioMutex, RwLock as TokioRwLock};
@@ -20,6 +20,74 @@ use tokio::sync::{Mutex as TokioMutex, RwLock as TokioRwLock};
 use crate::http_cache::{
     CacheEntry, CacheKey, CachedResource, HttpCacheAssignment, MemoryCacheLifecycle,
 };
+
+struct RusqliteValue(Value);
+struct RusqliteValues(Vec<RusqliteValue>);
+
+impl RusqliteValues {
+    fn as_params(&self) -> Vec<&dyn rusqlite::ToSql> {
+        self.0
+            .iter()
+            .map(|value| value as &dyn rusqlite::ToSql)
+            .collect()
+    }
+}
+
+impl rusqlite::ToSql for RusqliteValue {
+    fn to_sql(&self) -> rusqlite::Result<rusqlite::types::ToSqlOutput<'_>> {
+        match &self.0 {
+            Value::Bool(v) => v.to_sql(),
+            Value::TinyInt(v) => v.to_sql(),
+            Value::SmallInt(v) => v.to_sql(),
+            Value::Int(v) => v.to_sql(),
+            Value::BigInt(v) => v.to_sql(),
+            Value::TinyUnsigned(v) => v.to_sql(),
+            Value::SmallUnsigned(v) => v.to_sql(),
+            Value::Unsigned(v) => v.to_sql(),
+            Value::BigUnsigned(v) => v.to_sql(),
+            Value::Float(v) => v.to_sql(),
+            Value::Double(v) => v.to_sql(),
+            Value::String(v) => match v {
+                Some(v) => v.as_str().to_sql(),
+                None => rusqlite::types::Null.to_sql(),
+            },
+            Value::Enum(v) => match v {
+                OptionEnum::Some(v) => v.value.as_ref().to_sql(),
+                OptionEnum::None(_) => rusqlite::types::Null.to_sql(),
+            },
+            Value::Char(v) => match v {
+                Some(v) => Ok(rusqlite::types::ToSqlOutput::from(v.to_string())),
+                None => rusqlite::types::Null.to_sql(),
+            },
+            Value::Bytes(v) => match v {
+                Some(v) => v.as_slice().to_sql(),
+                None => rusqlite::types::Null.to_sql(),
+            },
+        }
+    }
+}
+
+trait RusqliteBinder {
+    fn build_rusqlite<T: QueryBuilder>(&self, query_builder: T) -> (String, RusqliteValues);
+}
+
+macro_rules! impl_rusqlite_binder {
+    ($stmt:ty) => {
+        impl RusqliteBinder for $stmt {
+            fn build_rusqlite<T: QueryBuilder>(&self, query_builder: T) -> (String, RusqliteValues) {
+                let (query, values) = self.build(query_builder);
+                (
+                    query,
+                    RusqliteValues(values.into_iter().map(RusqliteValue).collect()),
+                )
+            }
+        }
+    };
+}
+
+impl_rusqlite_binder!(SelectStatement);
+impl_rusqlite_binder!(InsertStatement);
+impl_rusqlite_binder!(DeleteStatement);
 
 /// This data structure will be per [`HttpCacheAssignment`]. Currently, we only store HttpCacheAssignment::Public and otherwise return zero.
 /// As this data structure stores the state of the cache, if other instances share the same sqlite database, special care has to be taken
