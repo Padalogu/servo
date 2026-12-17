@@ -876,6 +876,8 @@ pub(crate) struct Document {
     media_elements: MediaElementTracker,
     /// Monotonic sequence counter for media element LRU ordering.
     media_activity_seq: Cell<u64>,
+    /// Whether this document's audio output is muted at the WebView level by the embedder.
+    muted: Cell<bool>,
 
     /// <https://html.spec.whatwg.org/multipage/#details-name-group>
     details_name_groups: DomRefCell<Option<DetailsNameGroups>>,
@@ -1170,6 +1172,12 @@ impl Document {
     }
 
     fn clean_up_media_elements(&self, no_gc: &NoGC) {
+        if self.muted.get() {
+            let pipeline_id = self.window().pipeline_id();
+            let client_context_id =
+                ClientContextId::build(pipeline_id.namespace_id.0, pipeline_id.index.0.get());
+            ServoMedia::get().mute(&client_context_id, false);
+        }
         let media_elements: Vec<DomRoot<HTMLMediaElement>> = self
             .active_media_elements
             .borrow()
@@ -1582,6 +1590,14 @@ impl Document {
         let client_context_id =
             ClientContextId::build(pipeline_id.namespace_id.0, pipeline_id.index.0.get());
         ServoMedia::get().suspend(&client_context_id);
+    }
+
+    pub(crate) fn set_muted(&self, muted: bool) {
+        self.muted.set(muted);
+        let pipeline_id = self.window().pipeline_id();
+        let client_context_id =
+            ClientContextId::build(pipeline_id.namespace_id.0, pipeline_id.index.0.get());
+        ServoMedia::get().mute(&client_context_id, muted);
     }
 
     pub(crate) fn origin(&self) -> Ref<'_, MutableOrigin> {
@@ -5095,6 +5111,7 @@ impl Document {
             active_media_elements: Default::default(),
             media_elements: Default::default(),
             media_activity_seq: Cell::new(0),
+            muted: Cell::new(false),
             details_name_groups: Default::default(),
             protocol_handler_automation_mode: Default::default(),
             layout_animations_test_enabled: pref!(layout_animations_test_enabled),

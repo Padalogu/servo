@@ -308,4 +308,14 @@ impl Pipeline {
             throttled,
         ));
     }
+
+    /// Notify this pipeline's script thread whether its audio output should be muted.
+    pub(crate) fn send_muted_message(&self, muted: bool) {
+        if let Err(error) = self
+            .event_loop
+            .send(ScriptThreadMessage::SetDocumentMuted(self.id, muted))
+        {
+            warn!("Sending SetDocumentMuted to script failed ({error}).");
+        }
+    }
 }

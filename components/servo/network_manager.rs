@@ -4,8 +4,10 @@
 
 use std::collections::HashSet;
 
-use net_traits::ResourceThreads;
+use net_traits::{CoreResourceMsg, ResourceThreads};
+use servo_base::id::WebViewId;
 use servo_constellation_traits::EmbedderToConstellationMessage;
+use servo_url::ServoUrl;
 
 use crate::proxies::ConstellationProxy;
 
@@ -92,5 +94,15 @@ impl NetworkManager {
             .send(EmbedderToConstellationMessage::SetNetworkOnlineState(
                 online,
             ));
+    }
+
+    /// Pre-warms DNS resolution for an external HTTP(S) origin via the public resource thread.
+    ///
+    /// Filtered by the active `FastWebResourceFilter` in `resource_thread` before DNS lookup.
+    pub fn warmup_origin(&self, webview_id: Option<WebViewId>, url: ServoUrl) {
+        let _ = self
+            .public_resource_threads
+            .core_thread
+            .send(CoreResourceMsg::WarmupOrigin { webview_id, url });
     }
 }

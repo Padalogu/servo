@@ -133,6 +133,7 @@ pub(crate) struct WebViewInner {
     page_title: Option<String>,
     favicon: Option<Image>,
     focused: bool,
+    muted: bool,
     animating: bool,
     cursor: Cursor,
 
@@ -185,6 +186,7 @@ impl WebView {
             page_title: None,
             favicon: None,
             focused: true,
+            muted: false,
             animating: false,
             cursor: Cursor::Pointer,
             back_forward_list: Default::default(),
@@ -430,6 +432,21 @@ impl WebView {
         if old_focused != focused {
             self.servo().constellation_proxy().send(
                 EmbedderToConstellationMessage::SetWebViewHasSystemFocus(self.id(), focused),
+            );
+        }
+    }
+
+    /// Whether this [`WebView`]'s audio output is currently muted by the embedder.
+    pub fn muted(&self) -> bool {
+        self.inner().muted
+    }
+
+    /// Mute or unmute all audio output (HTMLMediaElement and WebAudio) for this [`WebView`].
+    pub fn set_muted(&self, muted: bool) {
+        let old_muted = std::mem::replace(&mut self.inner_mut().muted, muted);
+        if old_muted != muted {
+            self.servo().constellation_proxy().send(
+                EmbedderToConstellationMessage::SetWebViewMuted(self.id(), muted),
             );
         }
     }

@@ -17,7 +17,7 @@ mod render;
 mod source;
 pub mod webrtc;
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::mpsc::{self, Sender};
@@ -59,6 +59,7 @@ pub type WeakMediaInstanceHashMap = HashMap<ClientContextId, Vec<(usize, WeakMed
 pub struct GStreamerBackend {
     capture_mocking: AtomicBool,
     instances: Arc<Mutex<WeakMediaInstanceHashMap>>,
+    muted_contexts: Arc<Mutex<HashSet<ClientContextId>>>,
     next_instance_id: AtomicUsize,
     /// Channel to communicate media instances with its owner Backend.
     backend_chan: Arc<Mutex<Sender<BackendMsg>>>,
@@ -186,6 +187,7 @@ impl GStreamerBackend {
         Ok(Box::new(GStreamerBackend {
             capture_mocking: AtomicBool::new(false),
             instances,
+            muted_contexts: Arc::new(Mutex::new(HashSet::new())),
             next_instance_id: AtomicUsize::new(0),
             backend_chan: Arc::new(Mutex::new(backend_chan)),
         }))
@@ -194,6 +196,7 @@ impl GStreamerBackend {
     fn media_instance_action(
         &self,
         id: &ClientContextId,
+        warn_if_missing: bool,
         cb: &dyn Fn(&dyn MediaInstance) -> Result<(), MediaInstanceError>,
     ) {
         let active_instances: Vec<Arc<Mutex<dyn MediaInstance>>> = {
@@ -211,7 +214,9 @@ impl GStreamerBackend {
                     active
                 },
                 None => {
-                    warn!("Trying to exec media action on an unknown client context");
+                    if warn_if_missing {
+                        warn!("Trying to exec media action on an unknown client context");
+                    }
                     return;
                 },
             }
@@ -247,9 +252,16 @@ impl Backend for GStreamerBackend {
             audio_renderer,
             gl_context,
         )));
-        let mut instances = self.instances.lock().unwrap();
-        let entry = instances.entry(*context_id).or_default();
-        entry.push((id, Arc::downgrade(&player).clone()));
+        let is_muted = {
+            let mut instances = self.instances.lock().unwrap();
+            let entry = instances.entry(*context_id).or_default();
+            entry.push((id, Arc::downgrade(&player).clone()));
+            drop(instances);
+            self.muted_contexts.lock().unwrap().contains(context_id)
+        };
+        if is_muted {
+            player.lock().unwrap().set_context_muted(true);
+        }
         player
     }
 
@@ -264,10 +276,19 @@ impl Backend for GStreamerBackend {
             AudioContext::new::<Self>(id, client_context_id, self.backend_chan.clone(), options)?;
 
         let audio_context = Arc::new(Mutex::new(audio_context));
-
-        let mut instances = self.instances.lock().unwrap();
-        let entry = instances.entry(*client_context_id).or_default();
-        entry.push((id, Arc::downgrade(&audio_context).clone()));
+        let is_muted = {
+            let mut instances = self.instances.lock().unwrap();
+            let entry = instances.entry(*client_context_id).or_default();
+            entry.push((id, Arc::downgrade(&audio_context).clone()));
+            drop(instances);
+            self.muted_contexts
+                .lock()
+                .unwrap()
+                .contains(client_context_id)
+        };
+        if is_muted {
+            let _ = audio_context.lock().unwrap().mute(true);
+        }
 
         Ok(audio_context)
     }
@@ -338,18 +359,27 @@ impl Backend for GStreamerBackend {
     }
 
     fn mute(&self, id: &ClientContextId, val: bool) {
+        {
+            let mut muted = self.muted_contexts.lock().unwrap();
+            if val {
+                muted.insert(*id);
+            } else {
+                muted.remove(id);
+            }
+        }
         self.media_instance_action(
             id,
+            false,
             &(move |instance: &dyn MediaInstance| instance.mute(val)),
         );
     }
 
     fn suspend(&self, id: &ClientContextId) {
-        self.media_instance_action(id, &|instance: &dyn MediaInstance| instance.suspend());
+        self.media_instance_action(id, true, &|instance: &dyn MediaInstance| instance.suspend());
     }
 
     fn resume(&self, id: &ClientContextId) {
-        self.media_instance_action(id, &|instance: &dyn MediaInstance| instance.resume());
+        self.media_instance_action(id, true, &|instance: &dyn MediaInstance| instance.resume());
     }
 
     fn get_device_monitor(&self) -> Box<dyn MediaDeviceMonitor> {

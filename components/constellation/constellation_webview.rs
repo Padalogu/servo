@@ -93,6 +93,9 @@ pub(crate) struct ConstellationWebView {
     /// are hidden will be throttled.
     hidden: bool,
 
+    /// Whether or not this entire [`ConstellationWebView`] has its audio output muted.
+    muted: bool,
+
     /// Whether or not this [`ConstellationWebView`] has system focus. This is
     /// a distinct piece of state from [`Self::focused_browsing_context_id`] which
     /// tracks the frame with focus regardless of system focus state.
@@ -142,6 +145,7 @@ impl ConstellationWebView {
             pending_viewport_details: Default::default(),
             theme: Theme::Light,
             hidden: false,
+            muted: false,
             has_system_focus: true,
             accessibility_active: false,
             screenshot_readiness_requests: Default::default(),
@@ -180,6 +184,11 @@ impl ConstellationWebView {
         self.hidden
     }
 
+    /// Whether or not the [`ConstellationWebView`] is muted.
+    pub(crate) fn muted(&self) -> bool {
+        self.muted
+    }
+
     /// Create a [`WebViewState`] for this [`ConstellationWebView`] to pass during pipeline
     /// creation.
     pub(crate) fn state(&self) -> WebViewState {
@@ -195,6 +204,13 @@ impl ConstellationWebView {
     pub(crate) fn set_hidden(&mut self, hidden: bool) -> bool {
         let old_hidden = std::mem::replace(&mut self.hidden, hidden);
         old_hidden != self.hidden
+    }
+
+    /// Set whether or not this [`ConstellationWebView`] is muted, returning true if the
+    /// value changed.
+    pub(crate) fn set_muted(&mut self, muted: bool) -> bool {
+        let old_muted = std::mem::replace(&mut self.muted, muted);
+        old_muted != self.muted
     }
 
     /// Set whether or not this [`ConstellationWebView`] has system focus, returning true

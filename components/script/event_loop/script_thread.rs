@@ -2000,6 +2000,9 @@ impl ScriptThread {
             ScriptThreadMessage::SetThrottled(pipeline_id, throttled) => {
                 self.handle_set_throttled_msg(pipeline_id, throttled)
             },
+            ScriptThreadMessage::SetDocumentMuted(pipeline_id, muted) => {
+                self.handle_set_document_muted_msg(pipeline_id, muted)
+            },
             ScriptThreadMessage::PostMessage {
                 target: target_pipeline_id,
                 source_webview,
@@ -3122,6 +3125,31 @@ impl ScriptThread {
         warn!("SetThrottled sent to nonexistent pipeline");
     }
 
+    fn handle_set_document_muted_msg(&self, pipeline_id: PipelineId, muted: bool) {
+        let document = self.documents.borrow().find_document(pipeline_id);
+        match document {
+            Some(document) => {
+                document.set_muted(muted);
+                return;
+            },
+            None => {
+                let mut loads = self.incomplete_loads.borrow_mut();
+                if let Some(ref mut load) = loads
+                    .iter_mut()
+                    .find(|load| load.pipeline_id == pipeline_id)
+                {
+                    load.muted = muted;
+                    return;
+                }
+            },
+        }
+        let client_context_id = servo_media::ClientContextId::build(
+            pipeline_id.namespace_id.0,
+            pipeline_id.index.0.get(),
+        );
+        servo_media::ServoMedia::get().mute(&client_context_id, muted);
+    }
+
     /// Handles activity change message
     fn handle_set_document_activity_msg(
         &self,
@@ -4144,6 +4172,10 @@ impl ScriptThread {
 
         if incomplete.throttled {
             window.set_throttled(true);
+        }
+
+        if incomplete.muted {
+            document.set_muted(true);
         }
 
         document

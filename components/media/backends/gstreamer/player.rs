@@ -434,6 +434,8 @@ pub struct GStreamerPlayer {
     download_buffering_enabled: AtomicBool,
     /// Whether `stop()` has already torn down this player.
     stopped: AtomicBool,
+    /// Whether the owning WebView/ClientContext is muted by the embedder.
+    context_muted: AtomicBool,
     /// Optional EME ClearKey store applied to MSE media sources.
     clearkey_store: Arc<Mutex<Option<ClearKeyStore>>>,
 }
@@ -476,8 +478,13 @@ impl GStreamerPlayer {
             render: Arc::new(Mutex::new(GStreamerRender::new(gl_context))),
             download_buffering_enabled: AtomicBool::new(false),
             stopped: AtomicBool::new(false),
+            context_muted: AtomicBool::new(false),
             clearkey_store: Arc::new(Mutex::new(None)),
         }
+    }
+
+    pub(crate) fn set_context_muted(&self, muted: bool) {
+        self.context_muted.store(muted, Ordering::Release);
     }
 
     fn setup(&self) -> Result<(), PlayerError> {
@@ -646,7 +653,8 @@ impl GStreamerPlayer {
         player.set_property("uri", &uri);
         // Explicitly assert default mute/volume on GstPlay so PipeWire/WirePlumber
         // stream-restore never leaves a fresh unmuted player muted or attenuated.
-        player.set_mute(DEFAULT_MUTED);
+        let initial_muted = DEFAULT_MUTED || self.context_muted.load(Ordering::Acquire);
+        player.set_mute(initial_muted);
         player.set_volume(DEFAULT_VOLUME);
 
         // No video_renderers no video
@@ -1362,13 +1370,14 @@ impl Player for GStreamerPlayer {
 
     fn set_mute(&self, muted: bool) -> Result<(), PlayerError> {
         self.setup()?;
+        let effective_muted = muted || self.context_muted.load(Ordering::Acquire);
         let gst_player = {
             let inner = self.inner.borrow();
             let inner = inner.as_ref().unwrap().lock().unwrap();
             inner.muted.set(muted);
             inner.gst_player()?.clone()
         };
-        gst_player.set_mute(muted);
+        gst_player.set_mute(effective_muted);
         Ok(())
     }
 
@@ -1599,7 +1608,22 @@ impl MediaInstance for GStreamerPlayer {
     }
 
     fn mute(&self, val: bool) -> Result<(), MediaInstanceError> {
-        self.set_mute(val).map_err(|_| MediaInstanceError)
+        self.context_muted.store(val, Ordering::Release);
+        let gst_player_and_effective = {
+            let inner = self.inner.borrow();
+            match inner.as_ref() {
+                Some(inner_arc) => {
+                    let guard = inner_arc.lock().unwrap();
+                    let effective = val || guard.muted.get();
+                    guard.gst_player().ok().cloned().map(|p| (p, effective))
+                },
+                None => None,
+            }
+        };
+        if let Some((gst_player, effective)) = gst_player_and_effective {
+            gst_player.set_mute(effective);
+        }
+        Ok(())
     }
 
     fn suspend(&self) -> Result<(), MediaInstanceError> {

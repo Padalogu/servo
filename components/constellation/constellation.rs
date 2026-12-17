@@ -1027,12 +1027,12 @@ where
         }
 
         debug!("Creating new pipeline ({new_pipeline_id:?}) in {browsing_context_id}");
-        let (webview_hidden, webview_state) = {
+        let (webview_hidden, webview_muted, webview_state) = {
             let Some(webview) = self.webviews.get(&webview_id) else {
                 warn!("Tried to create Pipeline for unknown WebViewId: {webview_id:?}");
                 return;
             };
-            (webview.hidden(), webview.state())
+            (webview.hidden(), webview.muted(), webview.state())
         };
 
         let event_loop = match self.get_or_create_event_loop_for_new_pipeline(
@@ -1066,6 +1066,9 @@ where
             Ok(pipeline) => pipeline,
             Err(error) => return self.handle_send_error(new_pipeline_id, error),
         };
+        if webview_muted {
+            pipeline.send_muted_message(true);
+        }
 
         assert!(!self.pipelines.contains_key(&new_pipeline_id));
         self.pipelines.insert(new_pipeline_id, pipeline);
@@ -1485,6 +1488,9 @@ where
             },
             EmbedderToConstellationMessage::SetWebViewHidden(webview_id, hidden) => {
                 self.set_webview_hidden(webview_id, hidden);
+            },
+            EmbedderToConstellationMessage::SetWebViewMuted(webview_id, muted) => {
+                self.set_webview_muted(webview_id, muted);
             },
             EmbedderToConstellationMessage::SetScrollStates(pipeline_id, scroll_states) => {
                 self.handle_set_scroll_states(pipeline_id, scroll_states)
@@ -3860,10 +3866,10 @@ where
                 },
             };
 
-        let webview_hidden = self
+        let (webview_hidden, webview_muted) = self
             .webviews
             .get(&webview_id)
-            .is_none_or(|webview| webview.hidden());
+            .map_or((true, false), |webview| (webview.hidden(), webview.muted()));
         let is_private = is_private || is_parent_private;
         let (effective_origin, is_sandboxed_opaque) = Pipeline::resolve_effective_origin(
             &load_info.load_data,
@@ -3882,6 +3888,9 @@ where
             effective_origin,
             is_sandboxed_opaque,
         );
+        if webview_muted {
+            pipeline.send_muted_message(true);
+        }
 
         assert!(!self.pipelines.contains_key(&new_pipeline_id));
         self.pipelines.insert(new_pipeline_id, pipeline);
@@ -5846,6 +5855,23 @@ where
         for pipeline in self.pipelines.values() {
             if pipeline.webview_id == webview_id {
                 pipeline.send_throttle_messages(hidden);
+            }
+        }
+    }
+
+    #[servo_tracing::instrument(skip_all)]
+    fn set_webview_muted(&mut self, webview_id: WebViewId, muted: bool) {
+        if self
+            .webviews
+            .get_mut(&webview_id)
+            .is_none_or(|webview| !webview.set_muted(muted))
+        {
+            return;
+        }
+
+        for pipeline in self.pipelines.values() {
+            if pipeline.webview_id == webview_id {
+                pipeline.send_muted_message(muted);
             }
         }
     }
