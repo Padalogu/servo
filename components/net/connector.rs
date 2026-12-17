@@ -9,7 +9,8 @@ use std::error::Error;
 use std::net::{IpAddr, SocketAddr};
 use std::pin::Pin;
 use std::str::FromStr;
-use std::sync::{Arc, LazyLock};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, LazyLock, RwLock};
 use std::time::{Duration, Instant};
 use std::{fmt, io};
 
@@ -50,8 +51,249 @@ pub const ALPN_H2: &str = "h2";
 const DNS_CACHE_TTL: Duration = Duration::from_secs(60);
 const DNS_CACHE_MAX_ENTRIES: usize = 512;
 
-static DNS_CACHE: LazyLock<Mutex<FxHashMap<String, (Vec<SocketAddr>, Instant)>>> =
+/// Marker embedded in `io::Error` messages when CNAME uncloaking blocks a host,
+/// allowing `http_loader` to classify the failure as `NetworkError::BlockedByFilter`.
+pub(crate) const CNAME_BLOCKED_ERROR_MARKER: &str = "blocked-by-netfilter-cname";
+
+/// Callback invoked when a DNS lookup resolves to a canonical host (CNAME) distinct from
+/// the requested host. Returning `true` cancels the connection before TCP/TLS handshake.
+pub type CnameBlockFilter = Arc<dyn Fn(&str, &str) -> bool + Send + Sync>;
+
+#[derive(Clone)]
+enum DnsCacheEntry {
+    Resolved(Vec<SocketAddr>),
+    CnameBlocked,
+}
+
+static DNS_CACHE: LazyLock<Mutex<FxHashMap<String, (DnsCacheEntry, Instant)>>> =
     LazyLock::new(|| Mutex::new(FxHashMap::default()));
+
+static CNAME_BLOCK_FILTER_ENABLED: AtomicBool = AtomicBool::new(false);
+static CNAME_BLOCK_FILTER: RwLock<Option<CnameBlockFilter>> = RwLock::new(None);
+static CNAME_TEST_OVERRIDES: LazyLock<RwLock<FxHashMap<String, String>>> = LazyLock::new(|| {
+    let mut map = FxHashMap::default();
+    if let Ok(raw) = std::env::var("ROVELO_CNAME_TEST_MAP") {
+        for pair in raw.split(',') {
+            if let Some((orig, canon)) = pair.split_once('=') {
+                let orig = orig.trim().trim_end_matches('.').to_ascii_lowercase();
+                let canon = canon.trim().trim_end_matches('.').to_ascii_lowercase();
+                if !orig.is_empty() && !canon.is_empty() {
+                    map.insert(orig, canon);
+                }
+            }
+        }
+    }
+    RwLock::new(map)
+});
+
+/// Registers or clears the CNAME uncloaking filter callback and invalidates the DNS cache.
+pub fn set_cname_block_filter(filter: Option<CnameBlockFilter>) {
+    let mut guard = CNAME_BLOCK_FILTER
+        .write()
+        .unwrap_or_else(|e| e.into_inner());
+    CNAME_BLOCK_FILTER_ENABLED.store(filter.is_some(), Ordering::Release);
+    *guard = filter;
+    drop(guard);
+    clear_dns_cache();
+}
+
+/// Registers deterministic offline `(original_host, canonical_host)` overrides for testing
+/// CNAME uncloaking without external DNS, and invalidates the DNS cache.
+pub fn set_cname_test_overrides(overrides: Vec<(String, String)>) {
+    let mut guard = CNAME_TEST_OVERRIDES
+        .write()
+        .unwrap_or_else(|e| e.into_inner());
+    guard.clear();
+    for (orig, canon) in overrides {
+        let orig = orig.trim().trim_end_matches('.').to_ascii_lowercase();
+        let canon = canon.trim().trim_end_matches('.').to_ascii_lowercase();
+        if !orig.is_empty() && !canon.is_empty() {
+            guard.insert(orig, canon);
+        }
+    }
+    drop(guard);
+    clear_dns_cache();
+}
+
+/// Clears all positive and negative (CNAME-blocked) entries from the DNS cache.
+pub fn clear_dns_cache() {
+    DNS_CACHE.lock().clear();
+}
+
+fn cname_blocked_io_error(original_host: &str, canonical_host: &str) -> io::Error {
+    io::Error::new(
+        io::ErrorKind::PermissionDenied,
+        format!("{CNAME_BLOCKED_ERROR_MARKER}: {original_host} -> {canonical_host}"),
+    )
+}
+
+fn should_block_cname(original_host: &str, canonical_host: &str) -> bool {
+    if canonical_host.is_empty() || canonical_host.eq_ignore_ascii_case(original_host) {
+        return false;
+    }
+    if !CNAME_BLOCK_FILTER_ENABLED.load(Ordering::Acquire) {
+        return false;
+    }
+    let filter = CNAME_BLOCK_FILTER
+        .read()
+        .unwrap_or_else(|e| e.into_inner())
+        .clone();
+    filter.is_some_and(|f| f(original_host, canonical_host))
+}
+
+fn lookup_cname_test_override(host_lower: &str) -> Option<String> {
+    CNAME_TEST_OVERRIDES
+        .read()
+        .unwrap_or_else(|e| e.into_inner())
+        .get(host_lower)
+        .cloned()
+}
+
+fn insert_dns_cache_entry(host: String, entry: DnsCacheEntry) {
+    let inserted_at = Instant::now();
+    let mut cache = DNS_CACHE.lock();
+    cache.retain(|_, (_, ts)| inserted_at.duration_since(*ts) < DNS_CACHE_TTL);
+    if cache.len() >= DNS_CACHE_MAX_ENTRIES && !cache.contains_key(&host) {
+        if let Some(oldest_key) = cache
+            .iter()
+            .min_by_key(|(_, (_, ts))| *ts)
+            .map(|(k, _)| k.clone())
+        {
+            cache.remove(&oldest_key);
+        }
+    }
+    cache.insert(host, (entry, inserted_at));
+}
+
+#[cfg(unix)]
+#[expect(unsafe_code)]
+fn resolve_with_canonname_blocking(host: &str) -> io::Result<(Vec<SocketAddr>, Option<String>)> {
+    use std::ffi::{CStr, CString};
+    use std::net::{Ipv4Addr, Ipv6Addr, SocketAddrV4, SocketAddrV6};
+    use std::ptr;
+
+    let c_host = CString::new(host)
+        .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "host contains interior NUL"))?;
+    let mut hints: libc::addrinfo = unsafe { std::mem::zeroed() };
+    hints.ai_family = libc::AF_UNSPEC;
+    hints.ai_socktype = libc::SOCK_STREAM;
+    hints.ai_flags = libc::AI_CANONNAME;
+
+    let mut res: *mut libc::addrinfo = ptr::null_mut();
+    let rc = unsafe { libc::getaddrinfo(c_host.as_ptr(), ptr::null(), &hints, &mut res) };
+    if rc != 0 {
+        let msg = unsafe {
+            let err_ptr = libc::gai_strerror(rc);
+            if err_ptr.is_null() {
+                format!("getaddrinfo failed with code {rc}")
+            } else {
+                CStr::from_ptr(err_ptr).to_string_lossy().into_owned()
+            }
+        };
+        return Err(io::Error::other(msg));
+    }
+
+    struct AddrInfoGuard(*mut libc::addrinfo);
+    impl Drop for AddrInfoGuard {
+        fn drop(&mut self) {
+            if !self.0.is_null() {
+                unsafe { libc::freeaddrinfo(self.0) };
+            }
+        }
+    }
+    let _guard = AddrInfoGuard(res);
+
+    let mut canonical: Option<String> = None;
+    let mut addrs: Vec<SocketAddr> = Vec::new();
+    let mut cur = res;
+    while !cur.is_null() {
+        let ai = unsafe { &*cur };
+        if canonical.is_none() && !ai.ai_canonname.is_null() {
+            let raw = unsafe { CStr::from_ptr(ai.ai_canonname) }.to_string_lossy();
+            let trimmed = raw.trim().trim_end_matches('.');
+            if !trimmed.is_empty() {
+                canonical = Some(trimmed.to_ascii_lowercase());
+            }
+        }
+        if !ai.ai_addr.is_null() {
+            match ai.ai_family {
+                libc::AF_INET
+                    if ai.ai_addrlen as usize >= std::mem::size_of::<libc::sockaddr_in>() =>
+                {
+                    let sin = unsafe { &*(ai.ai_addr as *const libc::sockaddr_in) };
+                    let ip = Ipv4Addr::from(sin.sin_addr.s_addr.to_ne_bytes());
+                    let port = u16::from_be(sin.sin_port);
+                    addrs.push(SocketAddr::V4(SocketAddrV4::new(ip, port)));
+                },
+                libc::AF_INET6
+                    if ai.ai_addrlen as usize >= std::mem::size_of::<libc::sockaddr_in6>() =>
+                {
+                    let sin6 = unsafe { &*(ai.ai_addr as *const libc::sockaddr_in6) };
+                    let ip = Ipv6Addr::from(sin6.sin6_addr.s6_addr);
+                    let port = u16::from_be(sin6.sin6_port);
+                    addrs.push(SocketAddr::V6(SocketAddrV6::new(
+                        ip,
+                        port,
+                        sin6.sin6_flowinfo,
+                        sin6.sin6_scope_id,
+                    )));
+                },
+                _ => {},
+            }
+        }
+        cur = ai.ai_next;
+    }
+
+    Ok((addrs, canonical))
+}
+
+async fn resolve_host_with_cname_check(
+    host_key: String,
+    name: Name,
+) -> io::Result<Vec<SocketAddr>> {
+    let trimmed = host_key.trim_start_matches('[').trim_end_matches(']');
+    let is_ip_literal = trimmed.parse::<IpAddr>().is_ok();
+    let cname_enabled = !is_ip_literal && CNAME_BLOCK_FILTER_ENABLED.load(Ordering::Acquire);
+
+    if cname_enabled {
+        let host_lower = trimmed.trim_end_matches('.').to_ascii_lowercase();
+        if let Some(override_cname) = lookup_cname_test_override(&host_lower) &&
+            should_block_cname(&host_lower, &override_cname)
+        {
+            insert_dns_cache_entry(host_key, DnsCacheEntry::CnameBlocked);
+            return Err(cname_blocked_io_error(&host_lower, &override_cname));
+        }
+
+        #[cfg(unix)]
+        {
+            let query_host = host_lower.clone();
+            let (addrs, canonical) = tokio::task::spawn_blocking(move || {
+                resolve_with_canonname_blocking(&query_host)
+            })
+            .await
+            .map_err(|err| io::Error::other(format!("DNS resolver task failed: {err}")))??;
+
+            if let Some(ref cname) = canonical &&
+                should_block_cname(&host_lower, cname)
+            {
+                insert_dns_cache_entry(host_key, DnsCacheEntry::CnameBlocked);
+                return Err(cname_blocked_io_error(&host_lower, cname));
+            }
+            if !addrs.is_empty() {
+                insert_dns_cache_entry(host_key, DnsCacheEntry::Resolved(addrs.clone()));
+            }
+            return Ok(addrs);
+        }
+    }
+
+    let mut gai = GaiResolver::new();
+    let resolved = gai.call(name).await?;
+    let addrs: Vec<SocketAddr> = resolved.collect();
+    if !addrs.is_empty() {
+        insert_dns_cache_entry(host_key, DnsCacheEntry::Resolved(addrs.clone()));
+    }
+    Ok(addrs)
+}
 
 #[derive(Clone, Default)]
 struct CachingDnsResolver;
@@ -71,36 +313,49 @@ impl Service<Name> for CachingDnsResolver {
         let now = Instant::now();
         {
             let mut cache = DNS_CACHE.lock();
-            if let Some((addrs, inserted_at)) = cache.get(&host) {
+            if let Some((entry, inserted_at)) = cache.get(&host) {
                 if now.duration_since(*inserted_at) < DNS_CACHE_TTL {
-                    return Box::pin(std::future::ready(Ok(addrs.clone().into_iter())));
+                    return match entry {
+                        DnsCacheEntry::Resolved(addrs) => {
+                            Box::pin(std::future::ready(Ok(addrs.clone().into_iter())))
+                        },
+                        DnsCacheEntry::CnameBlocked => {
+                            Box::pin(std::future::ready(Err(cname_blocked_io_error(
+                                &host,
+                                "cached-cname",
+                            ))))
+                        },
+                    };
                 }
                 cache.remove(&host);
             }
         }
 
         Box::pin(async move {
-            let mut gai = GaiResolver::new();
-            let resolved = gai.call(name).await?;
-            let addrs: Vec<SocketAddr> = resolved.collect();
-            if !addrs.is_empty() {
-                let inserted_at = Instant::now();
-                let mut cache = DNS_CACHE.lock();
-                cache.retain(|_, (_, ts)| inserted_at.duration_since(*ts) < DNS_CACHE_TTL);
-                if cache.len() >= DNS_CACHE_MAX_ENTRIES && !cache.contains_key(&host) {
-                    if let Some(oldest_key) = cache
-                        .iter()
-                        .min_by_key(|(_, (_, ts))| *ts)
-                        .map(|(k, _)| k.clone())
-                    {
-                        cache.remove(&oldest_key);
-                    }
-                }
-                cache.insert(host, (addrs.clone(), inserted_at));
-            }
+            let addrs = resolve_host_with_cname_check(host, name).await?;
             Ok(addrs.into_iter())
         })
     }
+}
+
+/// Resolves `host` and `port` through `CachingDnsResolver` (including CNAME uncloaking),
+/// returning socket addresses ready for direct `TcpStream::connect` (e.g. WebSocket).
+pub(crate) async fn resolve_host_for_connect(
+    host: &str,
+    port: u16,
+) -> io::Result<Vec<SocketAddr>> {
+    let trimmed = host.trim_start_matches('[').trim_end_matches(']');
+    if let Ok(ip) = trimmed.parse::<IpAddr>() {
+        return Ok(vec![SocketAddr::new(ip, port)]);
+    }
+    let name = Name::from_str(trimmed)
+        .map_err(|err| io::Error::new(io::ErrorKind::InvalidInput, err.to_string()))?;
+    let mut resolver = CachingDnsResolver;
+    let mut addrs: Vec<SocketAddr> = resolver.call(name).await?.collect();
+    for addr in &mut addrs {
+        addr.set_port(port);
+    }
+    Ok(addrs)
 }
 
 /// Pre-resolves and caches DNS addresses for `host` when not an IP literal or already fresh.

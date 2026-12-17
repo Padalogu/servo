@@ -32,6 +32,9 @@ use layout::LayoutFactoryImpl;
 use layout_api::ScriptThreadFactory;
 use log::{Log, Metadata, Record, debug, warn};
 use media::{GlApi, NativeDisplay, WindowGLContext};
+use net::connector::{
+    CnameBlockFilter, clear_dns_cache, set_cname_block_filter, set_cname_test_overrides,
+};
 use net::embedder::NetToEmbedderMsg;
 use net::request_interceptor::{
     FastWebResourceFilter, HttpTraceObserver, set_fast_web_resource_filter,
@@ -1233,6 +1236,21 @@ impl Servo {
     /// Registers or clears the global zero-IPC fast-path filter invoked directly by `net::RequestInterceptor`.
     pub fn set_fast_web_resource_filter(&self, filter: Option<FastWebResourceFilter>) {
         set_fast_web_resource_filter(filter);
+    }
+
+    /// Registers or clears the global CNAME uncloaking filter invoked during DNS resolution.
+    pub fn set_cname_block_filter(&self, filter: Option<CnameBlockFilter>) {
+        set_cname_block_filter(filter);
+    }
+
+    /// Registers deterministic offline `(original_host, canonical_host)` CNAME overrides for testing.
+    pub fn set_cname_test_overrides(&self, overrides: Vec<(String, String)>) {
+        set_cname_test_overrides(overrides);
+    }
+
+    /// Clears cached DNS resolutions and negative CNAME verdicts.
+    pub fn clear_dns_cache(&self) {
+        clear_dns_cache();
     }
 
     /// Registers or clears the global HTTP trace observer invoked by `net::http_loader`.

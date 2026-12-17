@@ -69,7 +69,9 @@ use crate::hsts::{self, HstsList};
 use crate::http_cache::{HttpCache, HttpCacheAssignment};
 use crate::http_loader::{HttpState, http_redirect_fetch};
 use crate::protocols::ProtocolRegistry;
-use crate::request_interceptor::RequestInterceptor;
+use crate::request_interceptor::{
+    FastWebResourceDecision, RequestInterceptor, evaluate_fast_warmup_url,
+};
 use crate::websocket_loader::create_handshake_request;
 
 /// Load a file with CA certificate and produce a RootCertStore with the results.
@@ -589,6 +591,30 @@ impl ResourceChannelManager {
                 if !scheme.eq_ignore_ascii_case("http") && !scheme.eq_ignore_ascii_case("https") {
                     return true;
                 }
+                match evaluate_fast_warmup_url(webview_id, &url) {
+                    Some(FastWebResourceDecision::Cancel) |
+                    Some(FastWebResourceDecision::RedirectSynthetic { .. }) => {
+                        return true;
+                    },
+                    Some(FastWebResourceDecision::Allow) => {
+                        spawn_task(async move {
+                            crate::connector::warmup_dns(&host).await;
+                        });
+                        return true;
+                    },
+                    Some(FastWebResourceDecision::RewriteUrl(rewritten)) => {
+                        let warmup_host = rewritten
+                            .host_str()
+                            .filter(|h| !h.is_empty())
+                            .map(str::to_owned)
+                            .unwrap_or(host);
+                        spawn_task(async move {
+                            crate::connector::warmup_dns(&warmup_host).await;
+                        });
+                        return true;
+                    },
+                    Some(FastWebResourceDecision::DelegateToEmbedder) | None => {},
+                }
                 let interceptor = self.resource_manager.request_interceptor.clone();
                 spawn_task(async move {
                     let mut req = RequestBuilder::new(
@@ -603,7 +629,7 @@ impl ResourceChannelManager {
                         ResourceTimingType::Resource,
                     ));
                     interceptor
-                        .intercept_request(&mut req, &mut override_response, &timing)
+                        .intercept_request_delegated(&mut req, &mut override_response, &timing)
                         .await;
                     if let Some(resp) = override_response &&
                         resp.is_network_error()

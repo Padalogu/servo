@@ -55,7 +55,7 @@ use crate::fetch::fetch_params::{
 use crate::filemanager_thread::FileManager;
 use crate::http_loader::{HttpState, determine_requests_referrer, http_fetch, set_default_accept};
 use crate::protocols::{ProtocolRegistry, is_url_potentially_trustworthy};
-use crate::request_interceptor::RequestInterceptor;
+use crate::request_interceptor::{RequestInterceptor, evaluate_fast_web_resource_filter};
 use crate::subresource_integrity::is_response_integrity_valid;
 
 pub type Target<'a> = &'a mut (dyn FetchTaskTarget + Send);
@@ -545,16 +545,21 @@ pub async fn main_fetch(
     // Step 11. If recursive is false, then run the remaining steps in parallel.
     // Not applicable: see fetch_async.
 
+    // Intercept the request and maybe override the response.
+    // Evaluate the zero-clone fast filter before acquiring `context.request_interceptor`.
+    if response.is_none() &&
+        !evaluate_fast_web_resource_filter(request, &mut response, &fetch_params.timing_info)
+    {
+        context
+            .request_interceptor
+            .lock()
+            .await
+            .intercept_request_delegated(request, &mut response, &fetch_params.timing_info)
+            .await;
+    }
+
     let current_url = request.current_url();
     let current_scheme = current_url.scheme();
-
-    // Intercept the request and maybe override the response.
-    context
-        .request_interceptor
-        .lock()
-        .await
-        .intercept_request(request, &mut response, &fetch_params.timing_info)
-        .await;
 
     let mut response = match response {
         Some(response) => response,

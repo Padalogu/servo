@@ -166,6 +166,8 @@ pub enum ImageResponse {
     MetadataLoaded(ImageMetadata),
     /// The requested image failed to load or decode.
     FailedToLoadOrDecode,
+    /// The requested image was explicitly blocked by the embedder's content filter.
+    BlockedByFilter,
 }
 
 /// The unique id for an image that has previously been requested.
@@ -199,6 +201,7 @@ pub enum ImageCacheResponseMessage {
 pub enum ImageCacheResult {
     Available(ImageOrMetadataAvailable),
     FailedToLoadOrDecode,
+    BlockedByFilter,
     Pending(PendingImageId),
     ReadyForRequest(PendingImageId),
 }
@@ -345,4 +348,8 @@ pub trait ImageCache: Sync + Send {
 
     /// Clear the image cache.
     fn clear(&self);
+
+    /// Purge expendable decoded/mask/unreferenced image memory when a tab becomes hidden/throttled
+    /// without breaking images still held by live DOM elements.
+    fn purge_inactive_decoded_memory(&self) {}
 }

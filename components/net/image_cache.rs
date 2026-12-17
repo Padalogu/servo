@@ -677,6 +677,7 @@ enum LoadResult {
     LoadedRasterImage(RasterImage),
     LoadedVectorImage(VectorImageData),
     FailedToLoadOrDecode,
+    BlockedByFilter,
 }
 
 /// Represents an image that is either being loaded
@@ -1242,6 +1243,7 @@ impl ImageCacheStore {
                 ImageResponse::Loaded(Image::Vector(vector_image), url.unwrap())
             },
             LoadResult::FailedToLoadOrDecode => ImageResponse::FailedToLoadOrDecode,
+            LoadResult::BlockedByFilter => ImageResponse::BlockedByFilter,
         };
 
         let decoded_bytes = completed_load_decoded_bytes(&image_response);
@@ -1397,13 +1399,14 @@ impl ImageCacheStore {
         url: ServoUrl,
         origin: ImmutableOrigin,
         cors_setting: Option<CorsSettings>,
-    ) -> Option<Result<(Image, ServoUrl), ()>> {
+    ) -> Option<Result<(Image, ServoUrl), bool>> {
         let completed_load = self.completed_loads.get_mut(&(url, origin, cors_setting))?;
         self.lru_seq_counter = self.lru_seq_counter.wrapping_add(1);
         completed_load.last_used_seq = self.lru_seq_counter;
         Some(match &completed_load.image_response {
             ImageResponse::Loaded(image, url) => Ok((image.clone(), url.clone())),
-            ImageResponse::FailedToLoadOrDecode | ImageResponse::MetadataLoaded(_) => Err(()),
+            ImageResponse::BlockedByFilter => Err(true),
+            ImageResponse::FailedToLoadOrDecode | ImageResponse::MetadataLoaded(_) => Err(false),
         })
     }
 
@@ -1738,7 +1741,11 @@ impl ImageCache for ImageCacheImpl {
                         url: image_url,
                     });
                 },
-                Err(()) => {
+                Err(true) => {
+                    debug!("{} was blocked by content filter", url);
+                    return ImageCacheResult::BlockedByFilter;
+                },
+                Err(false) => {
                     debug!("{} is not available", url);
                     return ImageCacheResult::FailedToLoadOrDecode;
                 },
@@ -2272,7 +2279,12 @@ impl ImageCache for ImageCacheImpl {
                     Err(error) => {
                         debug!("Processing error for {key:?}: {error:?}");
                         let mut store = self.store.lock();
-                        store.complete_load(id, LoadResult::FailedToLoadOrDecode)
+                        let load_result = if error == NetworkError::BlockedByFilter {
+                            LoadResult::BlockedByFilter
+                        } else {
+                            LoadResult::FailedToLoadOrDecode
+                        };
+                        store.complete_load(id, load_result)
                     },
                 }
             },
@@ -2302,6 +2314,10 @@ impl ImageCache for ImageCacheImpl {
 
     fn clear(&self) {
         self.store.lock().clear();
+    }
+
+    fn purge_inactive_decoded_memory(&self) {
+        self.store.lock().purge_inactive_decoded_memory();
     }
 
     fn get_broken_image_icon(&self) -> Option<Arc<RasterImage>> {
@@ -2513,6 +2529,47 @@ impl ImageCacheStore {
         self.total_decoded_bytes = 0;
 
         let _ = self.broken_image_icon_image.take();
+    }
+
+    /// Releases expendable decoded/mask image caches for hidden/throttled tabs while preserving
+    /// any `RasterImage` still held by a live DOM element (`Arc::strong_count > 1`).
+    fn purge_inactive_decoded_memory(&mut self) {
+        let mut deletions = smallvec::SmallVec::new();
+
+        for key in self.mask_image_keys.values().copied() {
+            deletions.push(ImageUpdate::DeleteImage(key));
+        }
+        self.mask_image_keys.clear();
+
+        for entry in self.r8_mask_image_keys.values() {
+            deletions.push(ImageUpdate::DeleteImage(entry.image_key));
+        }
+        self.r8_mask_image_keys.clear();
+
+        let mut reclaimed_bytes = 0usize;
+        self.completed_loads.retain(|_, load| {
+            let unreferenced_raster = match &load.image_response {
+                ImageResponse::Loaded(Image::Raster(image), _) => Arc::strong_count(image) == 1,
+                _ => false,
+            };
+            if unreferenced_raster {
+                if let ImageResponse::Loaded(Image::Raster(image), _) = &load.image_response &&
+                    let Some(id) = image.id
+                {
+                    deletions.push(ImageUpdate::DeleteImage(id));
+                }
+                reclaimed_bytes = reclaimed_bytes.saturating_add(load.decoded_bytes);
+                false
+            } else {
+                true
+            }
+        });
+        self.total_decoded_bytes = self.total_decoded_bytes.saturating_sub(reclaimed_bytes);
+
+        if !deletions.is_empty() {
+            self.paint_api
+                .update_images(self.webview_id.into(), deletions);
+        }
     }
 }
 

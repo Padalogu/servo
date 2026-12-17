@@ -64,7 +64,7 @@ mod webview_delegate;
 // These are Servo's public exports. Everything (apart from a couple exceptions below)
 // should be exported at the root. See <https://github.com/servo/servo/issues/18475>.
 pub use accesskit;
-pub use embedder_traits::user_contents::UserScript;
+pub use embedder_traits::user_contents::{UserScript, UserStyleSheet};
 pub use embedder_traits::{submit_resource_reader, *};
 pub use image::RgbaImage;
 pub use keyboard_types::{
@@ -73,9 +73,11 @@ pub use keyboard_types::{
 pub use media::{
     GlApi as MediaGlApi, GlContext as MediaGlContext, NativeDisplay as MediaNativeDisplay,
 };
+pub use net::connector::CnameBlockFilter;
 pub use net::image_cache::should_panic_hook_suppress_termination;
 pub use net::request_interceptor::{
-    FastWebResourceDecision, FastWebResourceFilter, HttpTraceEvent, HttpTraceObserver,
+    FastWebResourceDecision, FastWebResourceFilter, FastWebResourceRequestView, HttpTraceEvent,
+    HttpTraceObserver,
 };
 pub use net_traits::CookieSource;
 // This API should probably not be exposed in this way. Instead there should be a fully

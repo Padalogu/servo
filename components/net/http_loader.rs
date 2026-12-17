@@ -938,6 +938,9 @@ pub fn classify_hyper_client_error(
         return (base_network_error, format!("{error:?}"));
     }
     let (chain, is_timed_out) = summarize_hyper_error_chain(error);
+    if chain.contains(crate::connector::CNAME_BLOCKED_ERROR_MARKER) {
+        return (NetworkError::BlockedByFilter, format!("{error:?}"));
+    }
     if is_timed_out {
         let reason = if chain.is_empty() {
             format!("HTTP request timed out after {}s", request_timeout.as_secs())

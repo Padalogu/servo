@@ -51,7 +51,7 @@ use tungstenite::protocol::{CloseFrame, Role};
 use tungstenite::{ClientRequestBuilder, Message};
 
 use crate::async_runtime::spawn_task;
-use crate::connector::{TlsConfig, TokioExecutor};
+use crate::connector::{TlsConfig, TokioExecutor, resolve_host_for_connect};
 use crate::cookie::ServoCookie;
 use crate::hosts::replace_host;
 use crate::http_loader::HttpState;
@@ -600,7 +600,10 @@ pub(crate) async fn start_websocket(
         .ok_or_else(|| Error::Url(UrlError::UnableToConnect("Unknown port".into())))?;
 
     let connect_host = domain.to_string();
-    let socket = TcpStream::connect((&*connect_host, port))
+    let addrs = resolve_host_for_connect(&connect_host, port)
+        .await
+        .map_err(Error::Io)?;
+    let socket = TcpStream::connect(addrs.as_slice())
         .await
         .map_err(Error::Io)?;
 
@@ -653,7 +656,7 @@ pub(crate) async fn start_websocket(
                 );
                 let mut fallback_tls_config = tls_config;
                 fallback_tls_config.alpn_protocols = vec![b"http/1.1".to_vec()];
-                let fallback_socket = TcpStream::connect((&*connect_host, port))
+                let fallback_socket = TcpStream::connect(addrs.as_slice())
                     .await
                     .map_err(Error::Io)?;
                 let fallback_connector = TlsConnector::from(Arc::new(fallback_tls_config));
