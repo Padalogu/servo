@@ -825,7 +825,9 @@ impl Window {
         };
         if matches!(
             response.response,
-            ImageResponse::Loaded(_, _) | ImageResponse::FailedToLoadOrDecode
+            ImageResponse::Loaded(_, _) |
+                ImageResponse::FailedToLoadOrDecode |
+                ImageResponse::BlockedByFilter
         ) {
             for ancillary_data in nodes.get() {
                 match ancillary_data.destination {
@@ -841,7 +843,9 @@ impl Window {
 
         match response.response {
             ImageResponse::MetadataLoaded(_) => {},
-            ImageResponse::Loaded(_, _) | ImageResponse::FailedToLoadOrDecode => {
+            ImageResponse::Loaded(_, _) |
+            ImageResponse::FailedToLoadOrDecode |
+            ImageResponse::BlockedByFilter => {
                 nodes.remove();
             },
         }
@@ -894,7 +898,9 @@ impl Window {
 
         match response.response {
             ImageResponse::MetadataLoaded(_) => {},
-            ImageResponse::Loaded(_, _) | ImageResponse::FailedToLoadOrDecode => {
+            ImageResponse::Loaded(_, _) |
+            ImageResponse::FailedToLoadOrDecode |
+            ImageResponse::BlockedByFilter => {
                 callbacks.remove();
             },
         }
@@ -3707,7 +3713,16 @@ impl Window {
     /// Handle a potential change to the [`ViewportDetails`] of this [`Window`],
     /// triggering a reflow if any change occurred.
     pub(crate) fn set_viewport_details(&self, viewport_details: ViewportDetails) {
+        let was_effectively_throttled = self.throttled();
         self.viewport_details.set(viewport_details);
+        let is_effectively_throttled = self.throttled();
+        if !self.throttled.get() && was_effectively_throttled != is_effectively_throttled {
+            if is_effectively_throttled {
+                self.as_global_scope().slow_down_timers();
+            } else {
+                self.as_global_scope().speed_up_timers();
+            }
+        }
         if !self.layout_mut().set_viewport_details(viewport_details) {
             return;
         }
@@ -3974,11 +3989,14 @@ impl Window {
         self.throttled.set(throttled);
         if throttled {
             self.as_global_scope().slow_down_timers();
+            self.image_cache().purge_inactive_decoded_memory();
             if let Some(document) = self.document.get() {
                 document.pause_throttled_media_elements();
             }
         } else {
-            self.as_global_scope().speed_up_timers();
+            if !self.is_non_visible_cross_origin_iframe() {
+                self.as_global_scope().speed_up_timers();
+            }
             if let Some(document) = self.document.get() {
                 document.resume_throttled_media_elements();
                 document.add_rendering_update_reason(
@@ -3989,8 +4007,26 @@ impl Window {
         }
     }
 
+    /// Returns `true` for hidden / `<= 1x1` cross-origin `<iframe>` windows so their rAF,
+    /// animations, and timers are throttled even while the parent tab is visible.
+    fn is_non_visible_cross_origin_iframe(&self) -> bool {
+        let size = self.viewport_details.get().size;
+        if size.width > 1.0 && size.height > 1.0 {
+            return false;
+        }
+        let Some(wp) = self.window_proxy.get() else {
+            return false;
+        };
+        let Some(parent) = wp.parent() else {
+            return false;
+        };
+        parent
+            .document()
+            .is_none_or(|parent_doc| !parent_doc.origin().same_origin(&self.origin()))
+    }
+
     pub(crate) fn throttled(&self) -> bool {
-        self.throttled.get()
+        self.throttled.get() || self.is_non_visible_cross_origin_iframe()
     }
 
     pub(crate) fn unminified_css_dir(&self) -> Option<String> {

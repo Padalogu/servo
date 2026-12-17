@@ -226,20 +226,71 @@ impl Drop for ScriptUserInteractingGuard {
     }
 }
 
+fn host_matches_pattern(host: &str, pattern: &str) -> bool {
+    let host = host.trim_end_matches('.');
+    let pat = pattern.trim().trim_start_matches('.').trim_end_matches('.');
+    if pat.is_empty() {
+        return false;
+    }
+    if host.eq_ignore_ascii_case(pat) {
+        return true;
+    }
+    host.len() > pat.len() &&
+        host.as_bytes()[host.len() - pat.len() - 1] == b'.' &&
+        host[host.len() - pat.len()..].eq_ignore_ascii_case(pat)
+}
+
+fn user_content_matches_host(
+    host: Option<&str>,
+    include_hosts: &[String],
+    exclude_hosts: &[String],
+) -> bool {
+    if include_hosts.is_empty() && exclude_hosts.is_empty() {
+        return true;
+    }
+    let Some(host) = host.filter(|h| !h.is_empty()) else {
+        return include_hosts.is_empty();
+    };
+    if exclude_hosts.iter().any(|p| host_matches_pattern(host, p)) {
+        return false;
+    }
+    if include_hosts.is_empty() {
+        return true;
+    }
+    include_hosts.iter().any(|p| host_matches_pattern(host, p))
+}
+
+struct ScopedUserStyleSheet {
+    sheet: DocumentStyleSheet,
+    include_hosts: Vec<String>,
+    exclude_hosts: Vec<String>,
+}
+
 /// This is the `ScriptThread`'s version of [`UserContents`] with the difference that user
 /// stylesheets are represented as parsed `DocumentStyleSheet`s instead of simple source strings.
 struct ScriptThreadUserContents {
     user_scripts: Rc<Vec<UserScript>>,
-    user_stylesheets: Rc<Vec<DocumentStyleSheet>>,
+    has_scoped_scripts: bool,
+    user_stylesheets: Vec<ScopedUserStyleSheet>,
+    unscoped_stylesheets: Option<Rc<Vec<DocumentStyleSheet>>>,
 }
 
 impl ScriptThreadUserContents {
     fn new(user_contents: UserContents, shared_locks: &SharedRwLocks) -> Self {
-        let user_stylesheets = user_contents
+        let has_scoped_scripts = user_contents
+            .scripts
+            .iter()
+            .any(|s| !s.include_hosts().is_empty() || !s.exclude_hosts().is_empty());
+        let has_scoped_stylesheets = user_contents
+            .stylesheets
+            .iter()
+            .any(|s| !s.include_hosts().is_empty() || !s.exclude_hosts().is_empty());
+
+        let user_stylesheets: Vec<ScopedUserStyleSheet> = user_contents
             .stylesheets
             .iter()
             .map(|user_stylesheet| {
-                DocumentStyleSheet(ServoArc::new(Stylesheet::from_str(
+                let sheet = DocumentStyleSheet(ServoArc::new(Stylesheet::from_str(
                     user_stylesheet.source(),
                     user_stylesheet.url().into(),
                     Origin::User,
@@ -249,13 +300,63 @@ impl ScriptThreadUserContents {
                     Some(&RustLogReporter),
                     QuirksMode::NoQuirks,
                     AllowImportRules::Yes,
-                )))
+                )));
+                ScopedUserStyleSheet {
+                    sheet,
+                    include_hosts: user_stylesheet.include_hosts().to_vec(),
+                    exclude_hosts: user_stylesheet.exclude_hosts().to_vec(),
+                }
             })
             .collect();
+
+        let unscoped_stylesheets = if !has_scoped_stylesheets {
+            Some(Rc::new(
+                user_stylesheets.iter().map(|s| s.sheet.clone()).collect(),
+            ))
+        } else {
+            None
+        };
+
         Self {
             user_scripts: Rc::new(user_contents.scripts),
-            user_stylesheets: Rc::new(user_stylesheets),
+            has_scoped_scripts,
+            user_stylesheets,
+            unscoped_stylesheets,
         }
+    }
+
+    fn user_contents_for_url(
+        &self,
+        url: &ServoUrl,
+    ) -> (Rc<Vec<UserScript>>, Rc<Vec<DocumentStyleSheet>>) {
+        let host = url.host_str();
+        let scripts = if !self.has_scoped_scripts {
+            self.user_scripts.clone()
+        } else {
+            Rc::new(
+                self.user_scripts
+                    .iter()
+                    .filter(|s| {
+                        user_content_matches_host(host, s.include_hosts(), s.exclude_hosts())
+                    })
+                    .cloned()
+                    .collect(),
+            )
+        };
+        let stylesheets = if let Some(ref unscoped) = self.unscoped_stylesheets {
+            unscoped.clone()
+        } else {
+            Rc::new(
+                self.user_stylesheets
+                    .iter()
+                    .filter(|s| {
+                        user_content_matches_host(host, &s.include_hosts, &s.exclude_hosts)
+                    })
+                    .map(|s| s.sheet.clone())
+                    .collect(),
+            )
+        };
+        (scripts, stylesheets)
     }
 }
 
@@ -1974,6 +2075,19 @@ impl ScriptThread {
                 child_id,
                 aborted,
             ),
+            ScriptThreadMessage::CollapseBlockedIframe {
+                target: browsing_context_id,
+                parent: parent_id,
+                child: _,
+            } => {
+                let iframe = self
+                    .documents
+                    .borrow()
+                    .find_iframe(parent_id, browsing_context_id);
+                if let Some(iframe) = iframe {
+                    iframe.collapse_blocked_by_filter(cx);
+                }
+            },
             ScriptThreadMessage::DispatchStorageEvent(
                 pipeline_id,
                 storage,
@@ -3552,6 +3666,19 @@ impl ScriptThread {
         storage.queue_storage_event(url, key, old_value, new_value);
     }
 
+    /// Notify the constellation that a pipeline fetch was blocked by the embedder's content filter.
+    pub(crate) fn notify_subframe_blocked_by_filter(
+        &self,
+        webview_id: WebViewId,
+        pipeline_id: PipelineId,
+    ) {
+        let _ = self.senders.pipeline_to_constellation_sender.send((
+            webview_id,
+            pipeline_id,
+            ScriptToConstellationMessage::NotifySubframeBlockedByFilter,
+        ));
+    }
+
     /// Notify the containing document of a child iframe that has completed loading.
     fn handle_iframe_finished_loading(
         &self,
@@ -3638,10 +3765,7 @@ impl ScriptThread {
                     .borrow()
                     .get(&user_content_manager_id)
                     .map(|script_thread_user_contents| {
-                        (
-                            script_thread_user_contents.user_scripts.clone(),
-                            script_thread_user_contents.user_stylesheets.clone(),
-                        )
+                        script_thread_user_contents.user_contents_for_url(&final_url)
                     })
             })
             .unwrap_or_default();

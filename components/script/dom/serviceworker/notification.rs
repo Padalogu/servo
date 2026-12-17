@@ -918,7 +918,7 @@ impl Notification {
                 self.register_image_cache_callback(request_id, pending_image_id, resource_type);
                 self.fetch(pending_image_id, request, global);
             },
-            ImageCacheResult::FailedToLoadOrDecode => {
+            ImageCacheResult::FailedToLoadOrDecode | ImageCacheResult::BlockedByFilter => {
                 self.set_resource_and_show_when_ready(request_id, &resource_type, None);
             },
         };
@@ -968,7 +968,7 @@ impl Notification {
                 };
                 self.set_resource_and_show_when_ready(request_id, &resource_type, image);
             },
-            ImageResponse::FailedToLoadOrDecode => {
+            ImageResponse::FailedToLoadOrDecode | ImageResponse::BlockedByFilter => {
                 self.set_resource_and_show_when_ready(request_id, &resource_type, None);
             },
             _ => (),

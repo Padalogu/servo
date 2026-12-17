@@ -50,6 +50,10 @@ pub struct UserStyleSheet {
     id: UserStyleSheetId,
     source: String,
     url: Url,
+    #[serde(default)]
+    include_hosts: Vec<String>,
+    #[serde(default)]
+    exclude_hosts: Vec<String>,
 }
 
 impl UserStyleSheet {
@@ -60,7 +64,21 @@ impl UserStyleSheet {
             id: UserStyleSheetId::next(),
             source,
             url,
+            include_hosts: Vec::new(),
+            exclude_hosts: Vec::new(),
         }
+    }
+
+    /// Restricts this `UserStyleSheet` to documents whose host matches `include_hosts`
+    /// (empty means all hosts) and does not match `exclude_hosts`.
+    pub fn with_host_filter(
+        mut self,
+        include_hosts: Vec<String>,
+        exclude_hosts: Vec<String>,
+    ) -> Self {
+        self.include_hosts = include_hosts;
+        self.exclude_hosts = exclude_hosts;
+        self
     }
 
     #[doc(hidden)]
@@ -76,6 +94,16 @@ impl UserStyleSheet {
     /// Return the source url of this `UserStyleSheet`.
     pub fn url(&self) -> Url {
         self.url.clone()
+    }
+
+    /// Hosts/domains where this stylesheet applies (empty = all hosts).
+    pub fn include_hosts(&self) -> &[String] {
+        &self.include_hosts
+    }
+
+    /// Hosts/domains where this stylesheet must NOT apply.
+    pub fn exclude_hosts(&self) -> &[String] {
+        &self.exclude_hosts
     }
 }
 
@@ -95,17 +123,35 @@ pub struct UserScript {
     id: UserScriptId,
     script: String,
     source_file: Option<PathBuf>,
+    #[serde(default)]
+    include_hosts: Vec<String>,
+    #[serde(default)]
+    exclude_hosts: Vec<String>,
 }
 
 impl UserScript {
-    /// Create a new `UserStyleSheet` for the given source string and an optional `PathBuf` representing
+    /// Create a new `UserScript` for the given source string and an optional `PathBuf` representing
     /// the location of the script on disk.
     pub fn new(script: String, source_file: Option<PathBuf>) -> Self {
         Self {
             id: UserScriptId::next(),
             script,
             source_file,
+            include_hosts: Vec::new(),
+            exclude_hosts: Vec::new(),
         }
+    }
+
+    /// Restricts this `UserScript` to documents whose host matches `include_hosts`
+    /// (empty means all hosts) and does not match `exclude_hosts`.
+    pub fn with_host_filter(
+        mut self,
+        include_hosts: Vec<String>,
+        exclude_hosts: Vec<String>,
+    ) -> Self {
+        self.include_hosts = include_hosts;
+        self.exclude_hosts = exclude_hosts;
+        self
     }
 
     #[doc(hidden)]
@@ -122,6 +168,16 @@ impl UserScript {
     pub fn script(&self) -> &String {
         &self.script
     }
+
+    /// Hosts/domains where this script applies (empty = all hosts).
+    pub fn include_hosts(&self) -> &[String] {
+        &self.include_hosts
+    }
+
+    /// Hosts/domains where this script must NOT apply.
+    pub fn exclude_hosts(&self) -> &[String] {
+        &self.exclude_hosts
+    }
 }
 
 // Maybe we should implement `MallocSizeOf` for `PathBuf` in `malloc_size_of` crate?
@@ -133,6 +189,8 @@ impl malloc_size_of::MallocSizeOf for UserScript {
         if let Some(path) = &self.source_file {
             sum += unsafe { ops.malloc_size_of(path.as_path()) };
         }
+        sum += self.include_hosts.size_of(ops);
+        sum += self.exclude_hosts.size_of(ops);
         sum
     }
 }

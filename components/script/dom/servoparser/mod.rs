@@ -1401,6 +1401,13 @@ impl ParserContext {
                     NetworkError::LoadCancelled => {
                         return;
                     },
+                    NetworkError::BlockedByFilter => {
+                        script_thread.notify_subframe_blocked_by_filter(
+                            self.webview_id,
+                            self.pipeline_id,
+                        );
+                        return;
+                    },
                     _ => {
                         let mut meta = Metadata::default(self.url.clone());
                         let mime: Option<Mime> = "text/html".parse().ok();
@@ -1606,8 +1613,8 @@ impl ParserContext {
                     let page = resources::read_string(Resource::NetErrorHTML);
                     page.replace("${reason}", &escape_html(&format!("{:?}", error)))
                 },
-                NetworkError::LoadCancelled => {
-                    // The next load will show a page
+                NetworkError::LoadCancelled | NetworkError::BlockedByFilter => {
+                    // The next load will show a page (or parent iframe collapsed cleanly)
                     return;
                 },
             };

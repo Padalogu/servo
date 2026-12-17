@@ -205,8 +205,10 @@ impl ImageResolver {
                 self.pending_images.lock().push(image);
                 LayoutImageCacheResult::Pending
             },
-            // Image failed to load, so just return the same error.
-            ImageCacheResult::FailedToLoadOrDecode => LayoutImageCacheResult::LoadError,
+            // Image failed to load or was blocked by filter, so return LoadError.
+            ImageCacheResult::FailedToLoadOrDecode | ImageCacheResult::BlockedByFilter => {
+                LayoutImageCacheResult::LoadError
+            },
         }
     }
 

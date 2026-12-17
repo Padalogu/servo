@@ -111,6 +111,8 @@ pub(crate) struct HTMLIFrameElement {
     /// on the initial creation of the iframe contents. If the iframe
     /// itself changes the `window.name`, that takes precedence.
     frozen_name: DomRefCell<Option<String>>,
+    /// Tracks whether this `<iframe>` was auto-collapsed due to an explicit NetFilter block.
+    collapsed_by_filter: Cell<bool>,
 }
 
 impl HTMLIFrameElement {
@@ -155,6 +157,10 @@ impl HTMLIFrameElement {
         mode: ProcessingMode,
         target_snapshot_params: TargetSnapshotParams,
     ) {
+        if self.collapsed_by_filter.replace(false) {
+            self.upcast::<HTMLElement>()
+                .set_collapsed_by_content_filter(cx, false);
+        }
         self.start_new_pipeline(
             cx,
             load_data,
@@ -163,6 +169,18 @@ impl HTMLIFrameElement {
             mode,
             target_snapshot_params,
         );
+    }
+
+    /// Auto-collapses an `<iframe>` whose navigation was explicitly blocked by the content filter,
+    /// clearing pending load blockers so the parent document's `load` event completes cleanly.
+    pub(crate) fn collapse_blocked_by_filter(&self, cx: &mut JSContext) {
+        if !self.collapsed_by_filter.replace(true) {
+            self.upcast::<HTMLElement>()
+                .set_collapsed_by_content_filter(cx, true);
+        }
+        self.pending_navigation.set(false);
+        LoadBlocker::terminate(cx, &self.load_blocker);
+        self.upcast::<EventTarget>().fire_event(cx, atom!("load"));
     }
 
     fn start_new_pipeline(
@@ -680,6 +698,7 @@ impl HTMLIFrameElement {
             lazy_load_resumption_steps: Default::default(),
             pending_navigation: Default::default(),
             frozen_name: Default::default(),
+            collapsed_by_filter: Cell::new(false),
         }
     }
 

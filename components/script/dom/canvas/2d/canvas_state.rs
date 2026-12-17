@@ -512,7 +512,9 @@ impl CanvasState {
                     return None;
                 }
             },
-            ImageResponse::FailedToLoadOrDecode | ImageResponse::MetadataLoaded(_) => {
+            ImageResponse::FailedToLoadOrDecode |
+            ImageResponse::BlockedByFilter |
+            ImageResponse::MetadataLoaded(_) => {
                 return None;
             },
         };

@@ -371,6 +371,23 @@ impl HTMLElement {
             element.is_disabled_by_ancestor_fieldset(cx.no_gc());
         self.set_disabled_state_and_notify(cx, disabled);
     }
+
+    /// Collapses or restores an embedded element (`<img>`, `<iframe>`, `<object>`) whose fetch
+    /// was explicitly blocked by the embedder's content filter, avoiding empty boxes or broken icons.
+    pub(crate) fn set_collapsed_by_content_filter(&self, cx: &mut JSContext, collapsed: bool) {
+        use crate::dom::bindings::codegen::Bindings::CSSStyleDeclarationBinding::CSSStyleDeclarationMethods;
+        let style = self.Style(cx);
+        if collapsed {
+            let _ = style.SetProperty(
+                cx,
+                DOMString::from("display"),
+                DOMString::from("none"),
+                DOMString::from("important"),
+            );
+        } else {
+            let _ = style.RemoveProperty(cx, DOMString::from("display"));
+        }
+    }
 }
 
 impl HTMLElementMethods<crate::DomTypeHolder> for HTMLElement {

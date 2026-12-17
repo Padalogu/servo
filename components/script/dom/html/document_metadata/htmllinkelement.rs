@@ -874,7 +874,7 @@ impl HTMLLinkElement {
                 };
                 document.fetch_background(request, fetch_context);
             },
-            ImageCacheResult::FailedToLoadOrDecode => {},
+            ImageCacheResult::FailedToLoadOrDecode | ImageCacheResult::BlockedByFilter => {},
         };
     }
 

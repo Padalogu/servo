@@ -273,7 +273,7 @@ impl HTMLVideoElement {
                 self.do_fetch_poster_frame(cx, poster_url, id);
                 id
             },
-            ImageCacheResult::FailedToLoadOrDecode => {
+            ImageCacheResult::FailedToLoadOrDecode | ImageCacheResult::BlockedByFilter => {
                 self.process_image_response(cx, ImageResponse::FailedToLoadOrDecode);
                 return;
             },
@@ -362,7 +362,7 @@ impl HTMLVideoElement {
             },
             ImageResponse::MetadataLoaded(..) => {},
             // The image cache may have loaded a placeholder for an invalid poster url
-            ImageResponse::FailedToLoadOrDecode => {
+            ImageResponse::FailedToLoadOrDecode | ImageResponse::BlockedByFilter => {
                 self.htmlmediaelement.set_poster_frame(cx.no_gc(), None);
                 // A failed load should unblock the document load.
                 LoadBlocker::terminate(cx, &self.load_blocker);

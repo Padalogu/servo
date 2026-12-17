@@ -133,6 +133,8 @@ pub(crate) struct HTMLImageElement {
     /// Line number this element was created on
     line_number: u64,
     image_request: Cell<ImageRequestPhase>,
+    /// Tracks whether this `<img>` was auto-collapsed due to an explicit NetFilter block.
+    collapsed_by_filter: Cell<bool>,
     generation: Cell<u32>,
     /// Deferred image request when `loading="lazy"` postpones network fetch until near viewport.
     #[no_trace]
@@ -349,6 +351,9 @@ impl HTMLImageElement {
             ImageCacheResult::FailedToLoadOrDecode => {
                 self.process_image_response(cx, ImageResponse::FailedToLoadOrDecode)
             },
+            ImageCacheResult::BlockedByFilter => {
+                self.process_image_response(cx, ImageResponse::BlockedByFilter)
+            },
         };
     }
 
@@ -474,10 +479,18 @@ impl HTMLImageElement {
         // => "If the resource type and data corresponds to a supported image format ...""
         let (trigger_image_load, trigger_image_error) = match (image, self.image_request.get()) {
             (ImageResponse::Loaded(image, url), ImageRequestPhase::Current) => {
+                if self.collapsed_by_filter.replace(false) {
+                    self.upcast::<HTMLElement>()
+                        .set_collapsed_by_content_filter(cx, false);
+                }
                 self.handle_loaded_image(cx, image, url);
                 (true, false)
             },
             (ImageResponse::Loaded(image, url), ImageRequestPhase::Pending) => {
+                if self.collapsed_by_filter.replace(false) {
+                    self.upcast::<HTMLElement>()
+                        .set_collapsed_by_content_filter(cx, false);
+                }
                 self.abort_request(cx, State::Unavailable, ImageRequestPhase::Pending);
                 self.image_request.set(ImageRequestPhase::Current);
                 self.handle_loaded_image(cx, image, url);
@@ -545,6 +558,32 @@ impl HTMLImageElement {
                 // Step 4. Fire an event named error at the img element.
                 (false, true)
             },
+            (ImageResponse::BlockedByFilter, ImageRequestPhase::Current) => {
+                self.abort_request(cx, State::Broken, ImageRequestPhase::Current);
+                if !self.collapsed_by_filter.replace(true) {
+                    self.upcast::<HTMLElement>()
+                        .set_collapsed_by_content_filter(cx, true);
+                }
+                (false, true)
+            },
+            (ImageResponse::BlockedByFilter, ImageRequestPhase::Pending) => {
+                self.abort_request(cx, State::Broken, ImageRequestPhase::Current);
+                self.abort_request(cx, State::Unavailable, ImageRequestPhase::Pending);
+                if self.pending_request.borrow().is_some() {
+                    *self.current_request.safe_borrow_mut(cx.no_gc()) = self
+                        .pending_request
+                        .safe_borrow_mut(cx.no_gc())
+                        .take()
+                        .unwrap();
+                }
+                self.image_request.set(ImageRequestPhase::Current);
+                self.current_request.safe_borrow_mut(cx.no_gc()).state = State::Broken;
+                if !self.collapsed_by_filter.replace(true) {
+                    self.upcast::<HTMLElement>()
+                        .set_collapsed_by_content_filter(cx, true);
+                }
+                (false, true)
+            },
         };
 
         // Fire image.onload and loadend
@@ -598,6 +637,13 @@ impl HTMLImageElement {
                 // > resource type is multipart/x-mixed-replace, then set the pending
                 // > request to null and abort these steps.
                 self.abort_request(cx, State::Unavailable, ImageRequestPhase::Pending);
+            },
+            ImageResponse::BlockedByFilter => {
+                self.abort_request(cx, State::Unavailable, ImageRequestPhase::Pending);
+                if !self.collapsed_by_filter.replace(true) {
+                    self.upcast::<HTMLElement>()
+                        .set_collapsed_by_content_filter(cx, true);
+                }
             },
             ImageResponse::MetadataLoaded(meta) => {
                 self.pending_request
@@ -1180,6 +1226,15 @@ impl HTMLImageElement {
                     selected_pixel_density,
                 );
             },
+            ImageCacheResult::BlockedByFilter => {
+                self.process_image_response_for_environment_change(
+                    cx,
+                    ImageResponse::BlockedByFilter,
+                    selected_source,
+                    generation,
+                    selected_pixel_density,
+                );
+            },
             ImageCacheResult::ReadyForRequest(id) => {
                 self.fetch_request(&image_url, id);
                 self.register_image_cache_callback(id, change_type);
@@ -1363,6 +1418,7 @@ impl HTMLImageElement {
         HTMLImageElement {
             htmlelement: HTMLElement::new_inherited(local_name, prefix, document),
             image_request: Cell::new(ImageRequestPhase::Current),
+            collapsed_by_filter: Cell::new(false),
             current_request: AtomicRefCell::new(Box::new(ImageRequest {
                 state: State::Unavailable,
                 parsed_url: None,

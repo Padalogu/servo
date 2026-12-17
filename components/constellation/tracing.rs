@@ -179,6 +179,7 @@ mod from_script {
                 Self::LoadUrl(..) => target!("LoadUrl"),
                 Self::NavigateBrowsingContext { .. } => target!("NavigateBrowsingContext"),
                 Self::AbortLoadUrl => target!("AbortLoadUrl"),
+                Self::NotifySubframeBlockedByFilter => target!("NotifySubframeBlockedByFilter"),
                 Self::PostMessage { .. } => target!("PostMessage"),
                 Self::NavigatedToFragment(..) => target!("NavigatedToFragment"),
                 Self::TraverseHistory(..) => target!("TraverseHistory"),

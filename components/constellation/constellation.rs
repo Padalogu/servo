@@ -1874,6 +1874,9 @@ where
             ScriptToConstellationMessage::AbortLoadUrl => {
                 self.handle_abort_load_url_msg(webview_id, source_pipeline_id);
             },
+            ScriptToConstellationMessage::NotifySubframeBlockedByFilter => {
+                self.handle_subframe_blocked_by_filter(webview_id, source_pipeline_id);
+            },
             ScriptToConstellationMessage::LoadFinished { aborted } => {
                 self.handle_load_finished_message(webview_id, source_pipeline_id, aborted)
             },
@@ -4776,6 +4779,72 @@ where
                 &self.pipelines,
             );
         };
+    }
+
+    #[servo_tracing::instrument(skip_all)]
+    fn handle_subframe_blocked_by_filter(
+        &mut self,
+        webview_id: WebViewId,
+        pipeline_id: PipelineId,
+    ) {
+        let pending_change = self
+            .webviews
+            .get_mut(&webview_id)
+            .and_then(|webview| webview.remove_pending_change_for_pipeline(pipeline_id));
+
+        let browsing_context_id = pending_change
+            .as_ref()
+            .map(|change| change.browsing_context_id)
+            .or_else(|| {
+                self.pipelines
+                    .get(&pipeline_id)
+                    .map(|pipeline| pipeline.browsing_context_id)
+            });
+
+        let parent_pipeline_id = pending_change
+            .as_ref()
+            .and_then(|change| {
+                change
+                    .new_browsing_context_info
+                    .as_ref()
+                    .and_then(|info| info.parent_pipeline_id)
+            })
+            .or_else(|| {
+                browsing_context_id.and_then(|bc_id| {
+                    self.browsing_contexts
+                        .get(&bc_id)
+                        .and_then(|ctx| ctx.parent_pipeline_id)
+                })
+            });
+
+        if let (Some(browsing_context_id), Some(parent_pipeline_id)) =
+            (browsing_context_id, parent_pipeline_id)
+        {
+            let msg = ScriptThreadMessage::CollapseBlockedIframe {
+                target: browsing_context_id,
+                parent: parent_pipeline_id,
+                child: pipeline_id,
+            };
+            if let Some(parent) = self.pipelines.get(&parent_pipeline_id) {
+                if let Err(e) = parent.event_loop.send(msg) {
+                    self.handle_send_error(parent_pipeline_id, e);
+                }
+            }
+        }
+
+        if pending_change.is_some() {
+            self.close_pipeline(
+                pipeline_id,
+                DiscardBrowsingContext::No,
+                ExitPipelineMode::Normal,
+            );
+            if let Some(webview) = self.webviews.get_mut(&webview_id) {
+                webview.send_screenshot_readiness_requests_to_pipelines(
+                    &self.browsing_contexts,
+                    &self.pipelines,
+                );
+            }
+        }
     }
 
     #[servo_tracing::instrument(skip_all)]

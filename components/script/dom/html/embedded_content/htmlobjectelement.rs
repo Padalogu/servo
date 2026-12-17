@@ -2,30 +2,42 @@
  * License, v. 2.0. If a copy of the MPL was not distributed with this
  * file, You can obtain one at https://mozilla.org/MPL/2.0/. */
 
+use std::cell::Cell;
 use std::default::Default;
 
+use bytes::Bytes;
+use content_security_policy::Violation;
 use dom_struct::dom_struct;
 use html5ever::{LocalName, Prefix, local_name};
 use js::context::{JSContext, NoGC};
 use js::rust::HandleObject;
+use net_traits::blob_url_store::UrlWithBlobClaim;
+use net_traits::request::{Destination, RequestBuilder, RequestId};
+use net_traits::{FetchMetadata, NetworkError, ResourceFetchTiming};
 use pixels::RasterImage;
 use script_bindings::cell::DomRefCell;
 use servo_arc::Arc;
+use servo_url::ServoUrl;
 use style::attr::{AttrValue, LengthOrPercentageOrAuto};
 
 use crate::dom::bindings::codegen::Bindings::HTMLObjectElementBinding::HTMLObjectElementMethods;
 use crate::dom::bindings::inheritance::Castable;
+use crate::dom::bindings::refcounted::Trusted;
 use crate::dom::bindings::root::{DomRoot, LayoutDom, MutNullableDom};
 use crate::dom::bindings::str::DOMString;
 use crate::dom::document::Document;
 use crate::dom::element::attributes::storage::AttrRef;
 use crate::dom::element::{AttributeMutation, Element};
+use crate::dom::globalscope::GlobalScope;
 use crate::dom::html::htmlelement::HTMLElement;
 use crate::dom::html::htmlformelement::{FormControl, HTMLFormElement};
 use crate::dom::node::virtualmethods::VirtualMethods;
-use crate::dom::node::{Node, NodeTraits};
+use crate::dom::node::{BindContext, Node, NodeTraits};
 use crate::dom::validation::Validatable;
 use crate::dom::validitystate::ValidityState;
+use crate::dom::performance::performanceresourcetiming::InitiatorType;
+use crate::fetch::fetch::RequestWithGlobalScope;
+use crate::fetch::network_listener::{FetchResponseListener, ResourceTimingListener};
 
 #[dom_struct]
 pub(crate) struct HTMLObjectElement {
@@ -35,6 +47,69 @@ pub(crate) struct HTMLObjectElement {
     image: DomRefCell<Option<Arc<RasterImage>>>,
     form_owner: MutNullableDom<HTMLFormElement>,
     validity_state: MutNullableDom<ValidityState>,
+    collapsed_by_filter: Cell<bool>,
+}
+
+struct ObjectFilterFetchContext {
+    element: Trusted<HTMLObjectElement>,
+    url: ServoUrl,
+}
+
+impl FetchResponseListener for ObjectFilterFetchContext {
+    fn process_request_body(&mut self, _: &GlobalScope, _: RequestId) {}
+
+    fn process_response(
+        &mut self,
+        cx: &mut JSContext,
+        _: &GlobalScope,
+        _: RequestId,
+        metadata: Result<FetchMetadata, NetworkError>,
+    ) {
+        let elem = self.element.root();
+        match metadata {
+            Err(NetworkError::BlockedByFilter) => {
+                if !elem.collapsed_by_filter.replace(true) {
+                    elem.upcast::<HTMLElement>()
+                        .set_collapsed_by_content_filter(cx, true);
+                }
+            },
+            Ok(_) => {
+                if elem.collapsed_by_filter.replace(false) {
+                    elem.upcast::<HTMLElement>()
+                        .set_collapsed_by_content_filter(cx, false);
+                }
+            },
+            Err(_) => {},
+        }
+    }
+
+    fn process_response_chunk(&mut self, _: &mut JSContext, _: &GlobalScope, _: RequestId, _: Bytes) {
+    }
+
+    fn process_response_eof(
+        self,
+        _: &mut JSContext,
+        _: &GlobalScope,
+        _: RequestId,
+        _: Result<(), NetworkError>,
+        _: ResourceFetchTiming,
+    ) {
+    }
+
+    fn process_csp_violations(
+        &mut self,
+        _: &mut JSContext,
+        _: &GlobalScope,
+        _: RequestId,
+        _: Vec<Violation>,
+    ) {
+    }
+}
+
+impl ResourceTimingListener for ObjectFilterFetchContext {
+    fn resource_timing_information(&self) -> (InitiatorType, ServoUrl) {
+        (InitiatorType::LocalName("object".into()), self.url.clone())
+    }
 }
 
 impl HTMLObjectElement {
@@ -48,6 +123,7 @@ impl HTMLObjectElement {
             image: DomRefCell::new(None),
             form_owner: Default::default(),
             validity_state: Default::default(),
+            collapsed_by_filter: Cell::new(false),
         }
     }
 
@@ -74,18 +150,37 @@ trait ProcessDataURL {
 }
 
 impl ProcessDataURL for &HTMLObjectElement {
-    // Makes the local `data` member match the status of the `data` attribute and starts
-    /// prefetching the image. This method must be called after `data` is changed.
+    // Evaluates external `data` URLs through Servo's fetch pipeline with `Destination::Object`
+    // so NetFilter-blocked `<object>` embeds auto-collapse cleanly.
     fn process_data_url(&self) {
         let element = self.upcast::<Element>();
-
-        // TODO: support other values
-        if let (None, Some(_uri)) = (
-            element.get_attribute_string_value(&local_name!("type")),
-            element.get_attribute_string_value(&local_name!("data")),
-        ) {
-            // TODO(gw): Prefetch the image here.
+        let Some(uri) = element.get_attribute_string_value(&local_name!("data")) else {
+            return;
+        };
+        let uri = uri.trim();
+        if uri.is_empty() {
+            return;
         }
+        let document = self.owner_document();
+        let Ok(url) = document.encoding_parse_a_url(uri) else {
+            return;
+        };
+        if !matches!(url.scheme(), "http" | "https") {
+            return;
+        }
+        let global = self.owner_global();
+        let request = RequestBuilder::new(
+            Some(document.webview_id()),
+            UrlWithBlobClaim::from_url_without_having_claimed_blob(url.clone()),
+            global.get_referrer(),
+        )
+        .destination(Destination::Object)
+        .with_global_scope(&global);
+        let context = ObjectFilterFetchContext {
+            element: Trusted::new(self),
+            url,
+        };
+        document.fetch_background(request, context);
     }
 }
 
@@ -184,6 +279,15 @@ impl VirtualMethods for HTMLObjectElement {
         Some(self.upcast::<HTMLElement>() as &dyn VirtualMethods)
     }
 
+    fn bind_to_tree(&self, cx: &mut JSContext, context: &BindContext) {
+        if let Some(s) = self.super_type() {
+            s.bind_to_tree(cx, context);
+        }
+        if context.tree_connected {
+            self.process_data_url();
+        }
+    }
+
     fn attribute_mutated(
         &self,
         cx: &mut js::context::JSContext,
@@ -195,7 +299,7 @@ impl VirtualMethods for HTMLObjectElement {
             .attribute_mutated(cx, attr, mutation);
         match *attr.local_name() {
             local_name!("data") => {
-                if let AttributeMutation::Set(_) = mutation {
+                if let AttributeMutation::Set(_) = mutation && self.upcast::<Node>().is_connected() {
                     self.process_data_url();
                 }
             },

@@ -623,6 +623,8 @@ pub(crate) struct Document {
     /// Tracking this is not necessary for correctness. Instead, it is an optimization to avoid
     /// sending needless `ChangeRunningAnimationsState` messages to `Paint`.
     running_animation_callbacks: Cell<bool>,
+    /// Ensures document-start `UserScript`s execute at most once per document even if `<head>` is re-bound.
+    userscripts_executed: Cell<bool>,
     /// Tracks all outstanding loads related to this document.
     loader: DomRefCell<DocumentLoader>,
     /// The current active HTML parser, to allow resuming after interruptions.
@@ -1135,6 +1137,11 @@ impl Document {
         } else {
             false
         }
+    }
+
+    /// Marks document-start `UserScript`s as executed, returning `true` only on the first call.
+    pub(crate) fn mark_userscripts_executed(&self) -> bool {
+        !self.userscripts_executed.replace(true)
     }
 
     pub(crate) fn pause_throttled_media_elements(&self) {
@@ -4885,6 +4892,7 @@ impl Document {
             animation_frame_ident: Cell::new(0),
             animation_frame_list: DomRefCell::new(VecDeque::new()),
             running_animation_callbacks: Cell::new(false),
+            userscripts_executed: Cell::new(false),
             loader: DomRefCell::new(doc_loader),
             current_parser: Default::default(),
             base_element: Default::default(),

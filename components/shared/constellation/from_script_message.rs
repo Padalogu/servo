@@ -809,6 +809,9 @@ pub enum ScriptToConstellationMessage {
     },
     /// Abort loading after sending a LoadUrl message.
     AbortLoadUrl,
+    /// Notifies the constellation that a pipeline load was explicitly blocked by the content
+    /// filter so its parent `<iframe>` can auto-collapse and finish pending load blockers.
+    NotifySubframeBlockedByFilter,
     /// Post a message to the currently active window of a given browsing context.
     PostMessage {
         /// The target of the posted message.

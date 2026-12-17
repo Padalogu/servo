@@ -288,6 +288,16 @@ pub enum ScriptThreadMessage {
         /// Whether or not the load was finished by aborting.
         aborted: bool,
     },
+    /// Notify a parent pipeline that one of its `<iframe>` children was blocked by the content
+    /// filter and should collapse its visual slot and complete pending load blockers.
+    CollapseBlockedIframe {
+        /// The browsing context of the blocked `<iframe>`.
+        target: BrowsingContextId,
+        /// The parent pipeline containing the `<iframe>` element.
+        parent: PipelineId,
+        /// The blocked child pipeline.
+        child: PipelineId,
+    },
     /// Cause a `storage` event to be dispatched at the appropriate window.
     /// The strings are key, old value and new value.
     DispatchStorageEvent(
