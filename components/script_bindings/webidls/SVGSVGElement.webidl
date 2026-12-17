@@ -11,7 +11,7 @@ interface SVGSVGElement : SVGGraphicsElement {
   //[SameObject] readonly attribute SVGAnimatedLength width;
   //[SameObject] readonly attribute SVGAnimatedLength height;
 
-  //attribute float currentScale;
+  attribute float currentScale;
   //[SameObject] readonly attribute DOMPointReadOnly currentTranslate;
 
   //NodeList getIntersectionList(DOMRectReadOnly rect, SVGElement? referenceElement);

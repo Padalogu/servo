@@ -3206,6 +3206,19 @@ impl Document {
                 load_event.set_trusted(true);
                 debug!("About to dispatch load for {:?}", document.url());
                 window.dispatch_event_with_target_override(cx, &load_event);
+                if let Some(root_elem) = document.GetDocumentElement() &&
+                    root_elem.is::<SVGSVGElement>()
+                {
+                    let svg_load_event = Event::new(
+                        cx,
+                        window.upcast(),
+                        atom!("load"),
+                        EventBubbles::DoesNotBubble,
+                        EventCancelable::NotCancelable,
+                    );
+                    svg_load_event.set_trusted(true);
+                    svg_load_event.fire(cx, root_elem.upcast());
+                }
 
                 // Step 9.6. Invoke WebDriver BiDi load complete with the Document's browsing context,
                 // and a new WebDriver BiDi navigation status whose id is the Document object's during-loading navigation ID

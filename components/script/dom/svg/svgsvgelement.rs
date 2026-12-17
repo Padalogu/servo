@@ -23,6 +23,7 @@ use net_traits::{
     FetchMetadata, FetchResponseMsg, Metadata, ResourceFetchTiming, ResourceTimingType,
 };
 use rustc_hash::{FxHashMap, FxHashSet};
+use script_bindings::num::Finite;
 use servo_arc::Arc as ServoArc;
 use servo_canvas_traits::canvas::Path;
 use servo_url::ServoUrl;
@@ -115,6 +116,7 @@ pub(crate) struct SVGSVGElement {
     retained_serialized_urls: AtomicRefCell<VecDeque<ServoUrl>>,
     needs_reserialization: Cell<bool>,
     skip_layout_requeue: AtomicBool,
+    current_scale: Cell<f32>,
 }
 
 impl SVGSVGElement {
@@ -130,6 +132,7 @@ impl SVGSVGElement {
             retained_serialized_urls: Default::default(),
             needs_reserialization: Cell::new(true),
             skip_layout_requeue: AtomicBool::new(false),
+            current_scale: Cell::new(1.0),
         }
     }
 
@@ -170,6 +173,21 @@ impl SVGSVGElement {
         self.upcast::<Node>().dirty(no_gc, NodeDamage::Other);
     }
 
+    fn is_outermost_svg_element(&self) -> bool {
+        !self
+            .upcast::<Node>()
+            .GetParentNode()
+            .and_then(DomRoot::downcast::<Element>)
+            .is_some_and(|parent_elem| *parent_elem.namespace() == ns!(svg))
+    }
+
+    fn is_document_root_svg(&self) -> bool {
+        self.owner_document()
+            .GetDocumentElement()
+            .as_deref()
+            .is_some_and(|root| std::ptr::eq(root, self.upcast::<Element>()))
+    }
+
     pub(crate) fn serialize_and_cache_subtree(&self, cx: &mut js::context::JSContext) -> bool {
         let self_elem = self.upcast::<Element>();
         if self_elem.is_display_none() {
@@ -206,6 +224,14 @@ impl SVGSVGElement {
             /* attr_taint = */ Default::default(),
         );
         let root_style = owner_window.resolve_style_without_reflow(self_elem);
+        let root_zoom = root_style
+            .as_deref()
+            .map_or(1.0, |s| s.effective_zoom.value());
+        let root_zoom_f64 = if root_zoom > 0.0 {
+            root_zoom as f64
+        } else {
+            1.0
+        };
         let has_root_viewbox = get_attr_value_ci(self_elem, &local_name!("viewBox"))
             .and_then(|raw| parse_view_box(&raw))
             .is_some_and(|(_, _, w, h)| w.is_finite() && h.is_finite() && w > 0.0 && h > 0.0);
@@ -213,8 +239,8 @@ impl SVGSVGElement {
             owner_window
                 .box_area_query_without_reflow(self.upcast(), layout_api::BoxAreaType::Content, true)
                 .and_then(|rect| {
-                    let w = rect.size.width.to_f64_px();
-                    let h = rect.size.height.to_f64_px();
+                    let w = rect.size.width.to_f64_px() / root_zoom_f64;
+                    let h = rect.size.height.to_f64_px() / root_zoom_f64;
                     (w.is_finite() && h.is_finite() && w > 0.0 && h > 0.0).then_some((w, h))
                 })
         } else {
@@ -291,6 +317,12 @@ impl SVGSVGElement {
         normalize_xlink_href_in_subtree(cx, &cloned_node);
         if has_non_scaling_stroke {
             apply_non_scaling_strokes(cx, &doc, &cloned_node, root_style.as_deref());
+        }
+        if self.is_document_root_svg() {
+            let current_scale = self.current_scale.get();
+            if current_scale.is_finite() && current_scale != 1.0 {
+                wrap_svg_root_children_with_scale(cx, &doc, &cloned_node, current_scale as f64);
+            }
         }
 
         let Ok(xml_source) = cloned_node.xml_serialize(TraversalScope::IncludeNode) else {
@@ -619,6 +651,26 @@ impl<'dom> LayoutDom<'dom, SVGSVGElement> {
 }
 
 impl SVGSVGElementMethods<crate::DomTypeHolder> for SVGSVGElement {
+    /// <https://svgwg.org/svg2-draft/struct.html#__svg__SVGSVGElement__currentScale>
+    fn CurrentScale(&self) -> Finite<f32> {
+        if !self.is_outermost_svg_element() {
+            return Finite::wrap(1.0);
+        }
+        Finite::wrap(self.current_scale.get())
+    }
+
+    /// <https://svgwg.org/svg2-draft/struct.html#__svg__SVGSVGElement__currentScale>
+    fn SetCurrentScale(&self, cx: &mut JSContext, value: Finite<f32>) {
+        if !self.is_outermost_svg_element() {
+            return;
+        }
+        let scale = *value;
+        let prev = self.current_scale.replace(scale);
+        if prev != scale && self.is_document_root_svg() {
+            self.force_dirty_for_reserialization(cx.no_gc());
+        }
+    }
+
     /// <https://svgwg.org/svg2-draft/struct.html#__svg__SVGSVGElement__createSVGTransform>
     fn CreateSVGTransform(&self, cx: &mut JSContext) -> DomRoot<SVGTransform> {
         SVGTransform::new(cx, &self.global())
@@ -807,6 +859,49 @@ impl UseExpansionContext {
         self.defs_node = Some(defs_node.clone());
         defs_node
     }
+}
+
+fn wrap_svg_root_children_with_scale(
+    cx: &mut JSContext,
+    document: &Document,
+    root_node: &Node,
+    scale: f64,
+) {
+    let children_to_wrap: Vec<DomRoot<Node>> = root_node
+        .children()
+        .filter(|child| {
+            !child.downcast::<Element>().is_some_and(|el| {
+                let name = el.local_name();
+                is_svg_template_container(name) ||
+                    name == &local_name!("style") ||
+                    name == &local_name!("title") ||
+                    name == &local_name!("desc") ||
+                    name == &local_name!("metadata")
+            })
+        })
+        .collect();
+    if children_to_wrap.is_empty() {
+        return;
+    }
+    let group_elem = Element::create(
+        cx,
+        QualName::new(None, ns!(svg), local_name!("g")),
+        None,
+        document,
+        ElementCreator::ScriptCreated,
+        CustomElementCreationMode::Asynchronous,
+        None,
+    );
+    group_elem.set_attribute(
+        cx,
+        &local_name!("transform"),
+        AttrValue::String(format!("scale({})", format_svg_f64(scale))),
+    );
+    let group_node = DomRoot::upcast::<Node>(group_elem);
+    for child in children_to_wrap {
+        let _ = group_node.AppendChild(cx, &child);
+    }
+    let _ = root_node.AppendChild(cx, &group_node);
 }
 
 fn ensure_defs_child(cx: &mut JSContext, root_node: &Node, document: &Document) -> DomRoot<Node> {
