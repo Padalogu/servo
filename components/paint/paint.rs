@@ -24,7 +24,7 @@ use log::{debug, warn};
 use paint_api::rendering_context::RenderingContext;
 use paint_api::{
     ImageUpdate, PaintMessage, PaintProxy, PainterSurfmanDetails, PainterSurfmanDetailsMap,
-    WebRenderExternalImageIdManager, WebViewTrait,
+    SerializableImageData, VideoFrameObserver, WebRenderExternalImageIdManager, WebViewTrait,
 };
 use profile_traits::mem::{
     ProcessReports, ProfilerRegistration, Report, ReportKind, perform_memory_report,
@@ -51,7 +51,7 @@ use webgl::webgl_thread::WebGLContextBusyMap;
 use webgpu::canvas_context::WebGpuExternalImageMap;
 use webrender::{CaptureBits, MemoryReport};
 use webrender_api::units::{DevicePixel, DevicePoint};
-use webrender_api::{FontInstanceKey, FontKey, ImageKey};
+use webrender_api::{FontInstanceKey, FontKey, ImageFormat, ImageKey};
 #[cfg(feature = "webxr")]
 use webxr::WebXrRegistry;
 
@@ -167,6 +167,9 @@ pub struct Paint {
     /// when it's dropped.
     _mem_profiler_registration: ProfilerRegistration,
 
+    /// Optional observer invoked when raw decoded video frames arrive for a `WebView`.
+    video_frame_observer: RefCell<Option<VideoFrameObserver>>,
+
     /// Some XR devices want to run on the main thread.
     #[cfg(feature = "webxr")]
     webxr_main_thread: RefCell<webxr::MainThreadRegistry>,
@@ -251,6 +254,7 @@ impl Paint {
             time_profiler_chan: state.time_profiler_chan,
             _mem_profiler_registration: registration,
             painter_surfman_details_map,
+            video_frame_observer: RefCell::new(None),
             #[cfg(feature = "webxr")]
             webxr_main_thread: RefCell::new(webxr_main_thread),
             #[cfg(feature = "webgpu")]
@@ -406,7 +410,7 @@ impl Paint {
                         paint_api::count_raw_image_update_bytes(&updates),
                     );
                 },
-                Ok(PaintMessage::UpdateVideoImages(_, updates, ack)) => {
+                Ok(PaintMessage::UpdateVideoImages(_, _, updates, ack)) => {
                     Self::release_and_ack_video_updates(&updates, ack);
                 },
                 _ => {},
@@ -561,7 +565,33 @@ impl Paint {
                     painter.update_images(updates);
                 }
             },
-            PaintMessage::UpdateVideoImages(painter_id, updates, _ack) => {
+            PaintMessage::UpdateVideoImages(painter_id, webview_id, updates, _ack) => {
+                let observer = self.video_frame_observer.borrow().clone();
+                if let (Some(wv_id), Some(observer)) = (webview_id, observer) {
+                    for update in &updates {
+                        match update {
+                            ImageUpdate::AddImage(
+                                key,
+                                desc,
+                                SerializableImageData::Raw(shm),
+                                _,
+                            ) |
+                            ImageUpdate::UpdateImage(
+                                key,
+                                desc,
+                                SerializableImageData::Raw(shm),
+                                _,
+                            ) => {
+                                let key_id = ((u64::from(key.0.0)) << 32) | u64::from(key.1);
+                                let width = desc.size.width.max(0) as u32;
+                                let height = desc.size.height.max(0) as u32;
+                                let is_bgra = matches!(desc.format, ImageFormat::BGRA8);
+                                observer(wv_id, key_id, width, height, is_bgra, shm);
+                            },
+                            _ => {},
+                        }
+                    }
+                }
                 if let Some(mut painter) = self.maybe_painter_mut(painter_id) {
                     painter.update_images(updates);
                 }
@@ -754,6 +784,19 @@ impl Paint {
             .set_webview_hidden(webview_id, true)
     }
 
+    pub fn set_webview_keep_unthrottled_when_hidden(
+        &self,
+        webview_id: WebViewId,
+        keep: bool,
+    ) -> Result<(), UnknownWebView> {
+        self.painter_mut(webview_id.into())
+            .set_webview_keep_unthrottled_when_hidden(webview_id, keep)
+    }
+
+    pub fn set_video_frame_observer(&self, observer: Option<VideoFrameObserver>) {
+        *self.video_frame_observer.borrow_mut() = observer;
+    }
+
     pub fn set_hidpi_scale_factor(
         &self,
         webview_id: WebViewId,
@@ -846,7 +889,7 @@ impl Paint {
                         paint_api::count_raw_image_update_bytes(updates),
                     );
                 },
-                PaintMessage::UpdateVideoImages(_, updates, ack) => {
+                PaintMessage::UpdateVideoImages(_, _, updates, ack) => {
                     Self::release_and_ack_video_updates(updates, ack.take());
                 },
                 _ => {},

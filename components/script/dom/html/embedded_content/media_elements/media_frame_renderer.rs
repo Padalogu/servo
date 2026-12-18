@@ -433,7 +433,7 @@ impl VideoFrameRenderer for MediaFrameRenderer {
                 .flatten();
             if !self
                 .paint_api
-                .update_video_images(self.webview_id.into(), updates, ack)
+                .update_video_images_for_webview(self.webview_id, updates, ack)
             {
                 Self::release_pending_raw_bytes(&self.pending_raw_bytes, reserved_raw_bytes);
             }

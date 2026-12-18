@@ -1550,6 +1550,18 @@ impl Painter {
         Ok(())
     }
 
+    pub(crate) fn set_webview_keep_unthrottled_when_hidden(
+        &mut self,
+        webview_id: WebViewId,
+        keep: bool,
+    ) -> Result<(), UnknownWebView> {
+        let Some(webview_renderer) = self.webview_renderer_mut(webview_id) else {
+            return Err(UnknownWebView(webview_id));
+        };
+        webview_renderer.set_keep_unthrottled_when_hidden(keep);
+        Ok(())
+    }
+
     pub(crate) fn set_hidpi_scale_factor(
         &mut self,
         webview_id: WebViewId,

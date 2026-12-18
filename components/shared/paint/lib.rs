@@ -49,6 +49,10 @@ use webrender_api::{
 
 use crate::viewport_description::ViewportDescription;
 
+/// Observer invoked on `Paint` whenever a raw decoded video frame arrives for a `WebView`.
+/// Parameters: `(webview_id, image_key_id, width, height, is_bgra, raw_bytes)`.
+pub type VideoFrameObserver = Arc<dyn Fn(WebViewId, u64, u32, u32, bool, &[u8]) + Send + Sync>;
+
 /// Sends messages to `Paint`.
 #[derive(Clone)]
 pub struct PaintProxy {
@@ -159,9 +163,10 @@ pub enum PaintMessage {
     /// Perform a resource update operation.
     UpdateImages(PainterId, SmallVec<[ImageUpdate; 1]>),
     /// Perform a video image resource update operation with an optional
-    /// backpressure acknowledgment callback reporting drained raw update bytes.
+    /// source `WebViewId` and backpressure acknowledgment callback reporting drained raw update bytes.
     UpdateVideoImages(
         PainterId,
+        Option<WebViewId>,
         SmallVec<[ImageUpdate; 1]>,
         Option<GenericCallback<usize>>,
     ),
@@ -579,6 +584,27 @@ impl CrossProcessPaintApi {
     pub fn update_video_images(
         &self,
         painter_id: PainterId,
+        updates: SmallVec<[ImageUpdate; 1]>,
+        ack: Option<GenericCallback<usize>>,
+    ) -> bool {
+        self.update_video_images_internal(painter_id, None, updates, ack)
+    }
+
+    /// Perform a video image resource update tagged with the originating `WebViewId`
+    /// so embedders (e.g. Picture-in-Picture) can tap live decoded frames without readback.
+    pub fn update_video_images_for_webview(
+        &self,
+        webview_id: WebViewId,
+        updates: SmallVec<[ImageUpdate; 1]>,
+        ack: Option<GenericCallback<usize>>,
+    ) -> bool {
+        self.update_video_images_internal(webview_id.into(), Some(webview_id), updates, ack)
+    }
+
+    fn update_video_images_internal(
+        &self,
+        painter_id: PainterId,
+        webview_id: Option<WebViewId>,
         mut updates: SmallVec<[ImageUpdate; 1]>,
         ack: Option<GenericCallback<usize>>,
     ) -> bool {
@@ -587,10 +613,9 @@ impl CrossProcessPaintApi {
         if updates.is_empty() {
             return false;
         }
-        if let Err(e) = self
-            .0
-            .send(PaintMessage::UpdateVideoImages(painter_id, updates, ack))
-        {
+        if let Err(e) = self.0.send(PaintMessage::UpdateVideoImages(
+            painter_id, webview_id, updates, ack,
+        )) {
             release_raw_image_update_bytes(reserved_bytes);
             warn!("error sending video image updates: {}", e);
             return false;
@@ -1169,7 +1194,7 @@ mod raw_image_budget_tests {
         let mut adds_received = 0usize;
         let mut deletes_received = 0usize;
         while let Ok(msg) = rx.recv_timeout(Duration::from_millis(200)) {
-            if let PaintMessage::UpdateVideoImages(_, updates, maybe_ack) = msg {
+            if let PaintMessage::UpdateVideoImages(_, _, updates, maybe_ack) = msg {
                 let raw_bytes = count_raw_image_update_bytes(&updates);
                 for u in updates {
                     match u {

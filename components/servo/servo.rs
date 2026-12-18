@@ -49,7 +49,7 @@ use net_traits::FetchThread;
 use net_traits::ResourceThreads;
 use paint::{InitialPaintState, Paint};
 pub use paint_api::rendering_context::RenderingContext;
-use paint_api::{CrossProcessPaintApi, PaintMessage, PaintProxy};
+use paint_api::{CrossProcessPaintApi, PaintMessage, PaintProxy, VideoFrameObserver};
 use profile::{mem as profile_mem, time as profile_time};
 use profile_traits::mem::MemoryReportResult;
 #[cfg(feature = "multiprocess")]
@@ -1256,6 +1256,11 @@ impl Servo {
     /// Registers or clears the global HTTP trace observer invoked by `net::http_loader`.
     pub fn set_http_trace_observer(&self, observer: Option<HttpTraceObserver>) {
         set_http_trace_observer(observer);
+    }
+
+    /// Registers or clears a live raw video frame observer on `Paint` (used by Picture-in-Picture).
+    pub fn set_video_frame_observer(&self, observer: Option<VideoFrameObserver>) {
+        self.0.paint.borrow().set_video_frame_observer(observer);
     }
 
     /// Drains embedder, net, and constellation messages without running `Paint` updates or GL compositing.

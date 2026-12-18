@@ -528,6 +528,15 @@ impl WebView {
             .expect("BUG: invalid WebView instance");
     }
 
+    /// Keeps this [`WebView`]'s script and media pipelines unthrottled even when hidden
+    /// (for example while its `<video>` is playing in Picture-in-Picture from another tab).
+    pub fn set_keep_unthrottled_when_hidden(&self, keep: bool) {
+        let _ = self
+            .servo()
+            .paint()
+            .set_webview_keep_unthrottled_when_hidden(self.id(), keep);
+    }
+
     /// Notify this [`WebView`] of a change to the system theme (e.g. light or dark mode).
     pub fn notify_theme_change(&self, theme: Theme) {
         self.servo()

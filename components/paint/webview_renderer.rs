@@ -297,6 +297,8 @@ pub(crate) struct WebViewRenderer {
     hidpi_scale_factor: Scale<f32, DeviceIndependentPixel, DevicePixel>,
     /// Whether or not this [`WebViewRenderer`] is hidden.
     hidden: bool,
+    /// Keeps Constellation/Script pipelines unthrottled even while hidden (e.g. active PiP).
+    keep_unthrottled_when_hidden: bool,
     /// Whether or not this [`WebViewRenderer`] isn't throttled and has a pipeline with
     /// active animations or animation frame callbacks.
     animating: bool,
@@ -355,6 +357,7 @@ impl WebViewRenderer {
             pinch_zoom: PinchZoom::new(rect),
             hidpi_scale_factor: Scale::new(hidpi_scale_factor.0),
             hidden: false,
+            keep_unthrottled_when_hidden: false,
             animating: false,
             viewport_description: Default::default(),
             screen_size: viewport_details.device_size,
@@ -389,23 +392,47 @@ impl WebViewRenderer {
         self.hidden
     }
 
+    fn effective_hidden_for_constellation(&self) -> bool {
+        self.hidden && !self.keep_unthrottled_when_hidden
+    }
+
     /// Set whether this [`WebViewRenderer`] is in the hidden state or not. Return `true` if the
     /// value changed or `false` otherwise.
     pub(crate) fn set_hidden(&mut self, new_value: bool) -> bool {
+        let old_effective_hidden = self.effective_hidden_for_constellation();
         let old_value = std::mem::replace(&mut self.hidden, new_value);
         if new_value == old_value {
             return false;
         }
 
-        let _ = self.embedder_to_constellation_sender.send(
-            EmbedderToConstellationMessage::SetWebViewHidden(self.id, new_value),
-        );
+        let new_effective_hidden = self.effective_hidden_for_constellation();
+        if new_effective_hidden != old_effective_hidden {
+            let _ = self.embedder_to_constellation_sender.send(
+                EmbedderToConstellationMessage::SetWebViewHidden(self.id, new_effective_hidden),
+            );
+        }
         if new_value {
             self.pending_discrete_wheel_scrolls.clear();
             self.wheel_scroll_animation = None;
         }
         self.update_animation_state();
         true
+    }
+
+    /// Keep pipelines unthrottled when hidden (used for Picture-in-Picture background playback).
+    pub(crate) fn set_keep_unthrottled_when_hidden(&mut self, keep: bool) {
+        let old_effective_hidden = self.effective_hidden_for_constellation();
+        if self.keep_unthrottled_when_hidden == keep {
+            return;
+        }
+        self.keep_unthrottled_when_hidden = keep;
+        let new_effective_hidden = self.effective_hidden_for_constellation();
+        if new_effective_hidden != old_effective_hidden {
+            let _ = self.embedder_to_constellation_sender.send(
+                EmbedderToConstellationMessage::SetWebViewHidden(self.id, new_effective_hidden),
+            );
+        }
+        self.update_animation_state();
     }
 
     /// Returns the [`PipelineDetails`] for the given [`PipelineId`], creating it if needed.
