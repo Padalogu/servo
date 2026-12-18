@@ -93,24 +93,27 @@ pub(crate) fn parse_pseudo_element_selector(input: &str) -> Fallible<String> {
 
     if let Some(rest) = lower.strip_prefix("::")
         && let Some((func, args_and_paren)) = rest.split_once('(')
-        && let Some(args) = args_and_paren.strip_suffix(')')
-        && !args.trim().is_empty()
-        && !args.contains('(')
-        && !args.contains(')')
-        && matches!(
+    {
+        let is_vt_pseudo = matches!(
             func,
-            "part"
-                | "slotted"
-                | "highlight"
-                | "cue"
-                | "cue-region"
-                | "view-transition-group"
+            "view-transition-group"
                 | "view-transition-image-pair"
                 | "view-transition-old"
                 | "view-transition-new"
-        )
-    {
-        return Ok(format!("::{func}({args})"));
+        );
+        let maybe_args = if is_vt_pseudo {
+            Some(args_and_paren.strip_suffix(')').unwrap_or(args_and_paren))
+        } else {
+            args_and_paren.strip_suffix(')')
+        };
+        if let Some(args) = maybe_args
+            && !args.trim().is_empty()
+            && !args.contains('(')
+            && !args.contains(')')
+            && (is_vt_pseudo || matches!(func, "part" | "slotted" | "highlight" | "cue" | "cue-region"))
+        {
+            return Ok(format!("::{func}({})", args.trim()));
+        }
     }
 
     Err(Error::Syntax(None))

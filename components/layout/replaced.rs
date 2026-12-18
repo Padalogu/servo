@@ -959,7 +959,9 @@ impl ReplacedContents {
             logical_natural.inline = None;
         }
         let content_block_size = if contains_block {
-            Au::zero()
+            base.style
+                .contain_intrinsic_block_size()
+                .unwrap_or_default()
         } else {
             match (logical_natural.inline, logical_natural.block) {
                 (Some(nat_inline), Some(nat_block))

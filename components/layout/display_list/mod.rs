@@ -26,6 +26,7 @@ use style::Zero;
 use style::color::{AbsoluteColor, ColorSpace};
 use style::computed_values::background_blend_mode::SingleComputedValue as BackgroundBlendMode;
 use style::computed_values::border_image_outset::T as BorderImageOutset;
+use style::computed_values::isolation::T as ComputedIsolation;
 use style::computed_values::mix_blend_mode::T as ComputedMixBlendMode;
 use style::computed_values::overflow_x::T as ComputedOverflow;
 use style::computed_values::text_decoration_style::T as ComputedTextDecorationStyle;
@@ -42,6 +43,7 @@ use style::values::computed::{
 use style::values::generics::NonNegative;
 use style::values::generics::color::ColorOrAuto;
 use style::values::generics::rect::Rect as StyleRect;
+use style::values::specified::WillChangeBits;
 use style::values::specified::text::TextDecorationLine;
 use style_traits::{CSSPixel as StyloCSSPixel, DevicePixel as StyloDevicePixel};
 use webrender_api::units::{
@@ -497,6 +499,15 @@ impl DisplayListBuilder<'_> {
         true
     }
 
+    fn stacking_context_descendants_have_backdrop_filter(stacking_context: &StackingContext) -> bool {
+        stacking_context.children.iter().any(|child| {
+            let child_has_bf = child.fragment().is_some_and(|fragment| {
+                !fragment.style().get_effects().backdrop_filter.0.is_empty()
+            });
+            child_has_bf || Self::stacking_context_descendants_have_backdrop_filter(child)
+        })
+    }
+
     fn push_webrender_stacking_context_if_necessary(
         &mut self,
         stacking_context: &StackingContext,
@@ -510,6 +521,8 @@ impl DisplayListBuilder<'_> {
                 fragment.style().get_mix_blend_mode() != &ComputedMixBlendMode::Normal
             })
         });
+        let has_descendant_backdrop_filter =
+            Self::stacking_context_descendants_have_backdrop_filter(stacking_context);
 
         let mix_blend_mode;
         let mut filters: Vec<_>;
@@ -527,9 +540,27 @@ impl DisplayListBuilder<'_> {
                 //
                 // TODO: Would it be cleaner to paint the root background at the root fragment
                 // instead of the root stacking context?
-                is_blend_container &= !fragment.base.flags.contains(FragmentFlags::IS_ROOT_ELEMENT);
+                let is_root = fragment.base.flags.contains(FragmentFlags::IS_ROOT_ELEMENT);
+                is_blend_container &= !is_root;
 
                 let opacity_binding = stacking_context.opacity_property_binding;
+                let establishes_backdrop_root = !is_root &&
+                    (effects.opacity != 1.0 ||
+                        opacity_binding.is_some() ||
+                        !effects.filter.0.is_empty() ||
+                        effects.mix_blend_mode != ComputedMixBlendMode::Normal ||
+                        style.get_box().isolation == ComputedIsolation::Isolate ||
+                        style.get_svg().clip_path != ComputedClipPath::None ||
+                        style.has_mask_image() ||
+                        style.get_ui().view_transition_name !=
+                            style::values::computed::ViewTransitionName::none() ||
+                        style
+                            .get_will_change()
+                            .bits
+                            .intersects(WillChangeBits::BACKDROP_ROOT));
+                if establishes_backdrop_root && has_descendant_backdrop_filter {
+                    is_blend_container = true;
+                }
 
                 // WebRender only uses the stacking context to apply certain effects. If we don't
                 // actually need to create a stacking context, just avoid creating one.
@@ -1825,6 +1856,7 @@ impl<'a> BuilderForBoxFragment<'a> {
         self.build_backdrop_filter(builder, state);
         self.build_background(builder, state);
         self.build_box_shadow(builder, state);
+        self.build_column_rules(builder, state);
         if !self.fragment.is_table_grid_with_collapsed_borders() {
             self.build_border(builder, state);
         }
@@ -2308,6 +2340,81 @@ impl<'a> BuilderForBoxFragment<'a> {
                 row_sum += *row_size;
             }
             column_sum += *column_size;
+        }
+    }
+
+    fn build_column_rules(&self, builder: &mut DisplayListBuilder, state: &TraversalState) {
+        let layout_info = self.fragment.specific_layout_info();
+        let Some(SpecificLayoutInfo::Multicol(multicol_info)) = layout_info.as_deref() else {
+            return;
+        };
+        if multicol_info.rules.is_empty() {
+            return;
+        }
+        let style = self.fragment.style();
+        let column = style.get_column();
+        let rule_style = column.column_rule_style;
+        let rule_width = column.column_rule_width.0;
+        if rule_style.none_or_hidden() || rule_width <= Au::zero() {
+            return;
+        }
+        let color = style.resolve_color(&column.column_rule_color);
+        if color.alpha <= 0.0 {
+            return;
+        }
+        let side = self.build_border_side(BorderStyleColor {
+            style: rule_style,
+            color,
+        });
+        let none_side = BorderSide {
+            color: ColorF::TRANSPARENT,
+            style: wr::BorderStyle::None,
+        };
+        let content_offset = self.fragment.content_rect().origin.to_vector();
+        let cb_offset = self.containing_block_origin.to_vector();
+        let width_px = rule_width.to_f32_px();
+
+        for rule_line in &multicol_info.rules {
+            let bounds = rule_line
+                .rect
+                .translate(content_offset)
+                .translate(cb_offset)
+                .to_webrender();
+            if bounds.is_empty() ||
+                !bounds.min.x.is_finite() ||
+                !bounds.min.y.is_finite() ||
+                !bounds.max.x.is_finite() ||
+                !bounds.max.y.is_finite()
+            {
+                continue;
+            }
+            let (details, widths) = if rule_line.is_horizontal_writing_mode {
+                (
+                    BorderDetails::Normal(NormalBorder {
+                        left: side,
+                        right: none_side,
+                        top: none_side,
+                        bottom: none_side,
+                        radius: BorderRadius::default(),
+                        do_aa: true,
+                    }),
+                    SideOffsets2D::new(0.0, 0.0, 0.0, width_px),
+                )
+            } else {
+                (
+                    BorderDetails::Normal(NormalBorder {
+                        left: none_side,
+                        right: none_side,
+                        top: side,
+                        bottom: none_side,
+                        radius: BorderRadius::default(),
+                        do_aa: true,
+                    }),
+                    SideOffsets2D::new(width_px, 0.0, 0.0, 0.0),
+                )
+            };
+            let common = builder.common_properties(state, bounds, style);
+            builder.wr().push_border(&common, bounds, widths, details);
         }
     }
 

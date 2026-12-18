@@ -23,6 +23,7 @@ use style::properties::ComputedValues;
 use super::{BaseFragment, BaseFragmentInfo, CollapsedBlockMargins, Fragment, FragmentFlags};
 use crate::SharedStyle;
 use crate::display_list::{ClipId, ToWebRender};
+use crate::flow::multicol::SpecificMulticolInfo;
 use crate::formatting_contexts::Baselines;
 use crate::fragment_tree::CumulativeContentRectCalculation;
 use crate::geom::{PhysicalPoint, PhysicalRect, PhysicalSides, SyncPhysicalRectAu, ToLogical};
@@ -53,6 +54,7 @@ pub(crate) struct ExtraBackground {
 #[derive(Clone, Debug, MallocSizeOf)]
 pub(crate) enum SpecificLayoutInfo {
     Grid(Box<SpecificTaffyGridInfo>),
+    Multicol(Box<SpecificMulticolInfo>),
     TableCellWithCollapsedBorders,
     TableGridWithCollapsedBorders(Box<SpecificTableGridInfo>),
     TableWrapper,

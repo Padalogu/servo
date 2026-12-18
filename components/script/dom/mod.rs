@@ -340,6 +340,8 @@ pub(crate) mod url;
 pub(crate) use self::url::*;
 pub(crate) mod userscripts;
 pub(crate) mod values;
+pub(crate) mod viewtransition;
+pub(crate) mod viewtransitiontypeset;
 pub(crate) mod visualviewport;
 pub(crate) mod wakelock;
 pub(crate) use self::wakelock::*;

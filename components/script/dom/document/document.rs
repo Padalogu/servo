@@ -148,6 +148,7 @@ use crate::dom::bindings::codegen::Bindings::XPathNSResolverBinding::XPathNSReso
 use crate::dom::bindings::codegen::UnionTypes::{
     BooleanOrImportNodeOptions, HTMLScriptElementOrSVGScriptElement, NodeOrString,
     StringOrElementCreationOptions, TrustedHTMLOrString, UnrestrictedDoubleOrString,
+    ViewTransitionUpdateCallbackOrStartViewTransitionOptions,
 };
 use crate::dom::bindings::domname::{
     self, is_valid_attribute_local_name, is_valid_element_local_name, namespace_from_domstring,
@@ -255,6 +256,7 @@ use crate::dom::touchlist::TouchList;
 use crate::dom::trustedtypes::trustedhtml::TrustedHTML;
 use crate::dom::types::{HTMLCanvasElement, VisibilityStateEntry};
 use crate::dom::uievent::UIEvent;
+use crate::dom::viewtransition::ViewTransition;
 use crate::dom::visualviewport::VisualViewport;
 use crate::dom::window::Window;
 use crate::dom::window::scrolling_box::{ScrollAxisState, ScrollingBox};
@@ -675,6 +677,8 @@ pub(crate) struct Document {
 
     /// Entry node for fullscreen.
     fullscreen_element: MutNullableDom<Element>,
+    /// <https://drafts.csswg.org/css-view-transitions-1/#document-active-view-transition>
+    active_view_transition: MutNullableDom<ViewTransition>,
     /// <https://fullscreen.spec.whatwg.org/#top-layer>
     top_layer_elements: DomRefCell<Vec<Dom<Element>>>,
     /// <https://html.spec.whatwg.org/multipage/#showing-auto-popover-list>
@@ -5139,6 +5143,7 @@ impl Document {
             live_ranges: Default::default(),
             module_map: Default::default(),
             cookie_cache: Default::default(),
+            active_view_transition: Default::default(),
         }
     }
 
@@ -7417,6 +7422,14 @@ impl Document {
     pub(crate) fn will_declaratively_refresh(&self) -> bool {
         self.declarative_refresh.borrow().is_some()
     }
+
+    pub(crate) fn active_view_transition(&self) -> Option<DomRoot<ViewTransition>> {
+        self.active_view_transition.get()
+    }
+
+    pub(crate) fn set_active_view_transition(&self, vt: Option<&ViewTransition>) {
+        self.active_view_transition.set(vt);
+    }
     pub(crate) fn set_declarative_refresh(&self, refresh: DeclarativeRefresh) {
         *self.declarative_refresh.borrow_mut() = Some(refresh);
     }
@@ -7449,7 +7462,11 @@ impl Document {
         // TODO ScreenOrientation hasn't implemented yet
 
         // Step 5 Run the view transition page visibility change steps with document.
-        // TODO ViewTransition hasn't implemented yet
+        if visibility_state == DocumentVisibilityState::Hidden &&
+            let Some(vt) = self.active_view_transition.get()
+        {
+            vt.skip_with_error(cx, Error::InvalidState(None));
+        }
 
         // Step 6 Run any page visibility change steps which may be defined in other specifications, with visibility
         // state and document. Any other specs' visibility steps will go here.
@@ -9575,6 +9592,20 @@ impl DocumentMethods<crate::DomTypeHolder> for Document {
         let promise = Promise::new_in_realm(cx);
         promise.resolve_native(cx, &self.has_storage_access_granted());
         promise
+    }
+
+    /// <https://drafts.csswg.org/css-view-transitions-2/#dom-document-startviewtransition>
+    fn StartViewTransition(
+        &self,
+        cx: &mut JSContext,
+        callback_options: ViewTransitionUpdateCallbackOrStartViewTransitionOptions,
+    ) -> DomRoot<ViewTransition> {
+        ViewTransition::start(cx, self, None, callback_options)
+    }
+
+    /// <https://drafts.csswg.org/css-view-transitions-2/#dom-document-activeviewtransition>
+    fn GetActiveViewTransition(&self) -> Option<DomRoot<ViewTransition>> {
+        self.active_view_transition.get()
     }
 
     /// <https://privacycg.github.io/storage-access/#dom-document-requeststorageaccess>

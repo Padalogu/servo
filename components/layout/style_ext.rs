@@ -26,8 +26,8 @@ use style::values::CSSFloat;
 use style::values::computed::basic_shape::ClipPath;
 use style::values::computed::image::Image as ComputedImageLayer;
 use style::values::computed::{
-    BorderSideWidth, BorderStyle, Color, ContainerType, Inset, ItemPlacement, LengthPercentage,
-    Margin, SelfAlignment, TextWrapMode, WhiteSpaceCollapse,
+    BorderSideWidth, BorderStyle, Color, ContainIntrinsicSize, ContainerType, Inset, ItemPlacement,
+    LengthPercentage, Margin, SelfAlignment, TextWrapMode, ViewTransitionName, WhiteSpaceCollapse,
 };
 use style::values::generics::box_::Perspective;
 use style::values::generics::position::{GenericAspectRatio, PreferredRatio};
@@ -373,6 +373,8 @@ pub(crate) trait ComputedValuesExt {
     fn used_transform_style(&self, fragment_flags: FragmentFlags) -> ComputedTransformStyle;
     fn contains_inline_size(&self, fragment_flags: FragmentFlags) -> bool;
     fn contains_block_size(&self, fragment_flags: FragmentFlags) -> bool;
+    fn contain_intrinsic_inline_size(&self) -> Option<Au>;
+    fn contain_intrinsic_block_size(&self) -> Option<Au>;
     fn establishes_block_formatting_context(&self, fragment_flags: FragmentFlags) -> bool;
     fn establishes_stacking_context(&self, fragment_flags: FragmentFlags) -> bool;
     fn establishes_scroll_container(&self, fragment_flags: FragmentFlags) -> bool;
@@ -776,6 +778,36 @@ impl ComputedValuesExt for ComputedValues {
             is_display_eligible_for_size_containment(box_style.display, fragment_flags)
     }
 
+    fn contain_intrinsic_inline_size(&self) -> Option<Au> {
+        let pos = self.get_position();
+        let value = if self.writing_mode.is_horizontal() {
+            pos.get_contain_intrinsic_width()
+        } else {
+            pos.get_contain_intrinsic_height()
+        };
+        match *value {
+            ContainIntrinsicSize::Length(l) | ContainIntrinsicSize::AutoLength(l) => {
+                Some(Au::from_f32_px(l.px()).max(Au::zero()))
+            },
+            ContainIntrinsicSize::None | ContainIntrinsicSize::AutoNone => None,
+        }
+    }
+
+    fn contain_intrinsic_block_size(&self) -> Option<Au> {
+        let pos = self.get_position();
+        let value = if self.writing_mode.is_horizontal() {
+            pos.get_contain_intrinsic_height()
+        } else {
+            pos.get_contain_intrinsic_width()
+        };
+        match *value {
+            ContainIntrinsicSize::Length(l) | ContainIntrinsicSize::AutoLength(l) => {
+                Some(Au::from_f32_px(l.px()).max(Au::zero()))
+            },
+            ContainIntrinsicSize::None | ContainIntrinsicSize::AutoNone => None,
+        }
+    }
+
     /// Return true if this style is a normal block and establishes
     /// a new block formatting context.
     ///
@@ -833,9 +865,15 @@ impl ComputedValuesExt for ComputedValues {
         // > If any non-initial value of a property would create a stacking context on the element,
         // > specifying that property in will-change must create a stacking context on the element.
         let will_change_bits = self.get_will_change().bits;
-        if will_change_bits
-            .intersects(WillChangeBits::STACKING_CONTEXT_UNCONDITIONAL | WillChangeBits::OPACITY)
-        {
+        if will_change_bits.intersects(
+            WillChangeBits::STACKING_CONTEXT_UNCONDITIONAL |
+                WillChangeBits::OPACITY |
+                WillChangeBits::BACKDROP_ROOT,
+        ) {
+            return true;
+        }
+
+        if self.get_ui().view_transition_name != ViewTransitionName::none() {
             return true;
         }
 

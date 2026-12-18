@@ -300,13 +300,25 @@ impl IndependentFormattingContext {
             .style()
             .contains_inline_size(self.base.base_fragment_info.flags)
         {
+            let size = self
+                .style()
+                .contain_intrinsic_inline_size()
+                .unwrap_or_default();
             return InlineContentSizesResult {
-                sizes: ContentSizes::zero(),
+                sizes: ContentSizes::from(size),
                 depends_on_block_constraints: false,
             };
         }
-        self.base
-            .inline_content_sizes(layout_context, constraint_space, &self.contents)
+        let mut result =
+            self.base
+                .inline_content_sizes(layout_context, constraint_space, &self.contents);
+        if matches!(self.contents, IndependentFormattingContextContents::Flow(_)) &&
+            self.style().get_column().is_multicol()
+        {
+            result.sizes =
+                crate::flow::multicol::multicol_inline_content_sizes(self.style(), result.sizes);
+        }
+        result
     }
 
     /// Computes the tentative intrinsic block sizes that may be needed while computing
@@ -566,7 +578,10 @@ impl IndependentFormattingContext {
             .style()
             .contains_block_size(self.base.base_fragment_info.flags)
         {
-            result.content_block_size = Au::zero();
+            result.content_block_size = self
+                .style()
+                .contain_intrinsic_block_size()
+                .unwrap_or_default();
         }
         result
     }

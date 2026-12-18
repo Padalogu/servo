@@ -687,17 +687,10 @@ fn resolve_grid_template(
 }
 
 #[expect(unsafe_code)]
-pub fn process_resolved_style_request_for_unstyled_node(
+pub fn resolve_unstyled_node_style(
     context: &SharedStyleContext,
     node: ServoLayoutNode<'_>,
-    pseudo: &Option<PseudoElement>,
-    property: &PropertyId,
-) -> String {
-    // In a display: none subtree. No pseudo-element exists.
-    if pseudo.is_some() {
-        return String::new();
-    }
-
+) -> ServoArc<ComputedValues> {
     let mut tlc = ThreadLocalStyleContext::new();
     let mut context = StyleContext {
         shared: context,
@@ -709,10 +702,16 @@ pub fn process_resolved_style_request_for_unstyled_node(
         &mut context,
         unsafe { element.dangerous_style_element() },
         RuleInclusion::All,
-        pseudo.as_ref(),
+        None,
         None,
     );
-    let style = styles.primary();
+    styles.primary().clone()
+}
+
+pub fn format_resolved_style_for_unstyled_style(
+    style: &ComputedValues,
+    property: &PropertyId,
+) -> String {
     let longhand_id = match *property {
         PropertyId::NonCustom(id) => match id.longhand_or_shorthand() {
             Ok(longhand_id) => longhand_id,
@@ -737,6 +736,21 @@ pub fn process_resolved_style_request_for_unstyled_node(
         // subtree, use the computed value.
         _ => style.computed_value_to_string(PropertyDeclarationId::Longhand(longhand_id)),
     }
+}
+
+pub fn process_resolved_style_request_for_unstyled_node(
+    context: &SharedStyleContext,
+    node: ServoLayoutNode<'_>,
+    pseudo: &Option<PseudoElement>,
+    property: &PropertyId,
+) -> String {
+    // In a display: none subtree. No pseudo-element exists.
+    if pseudo.is_some() {
+        return String::new();
+    }
+
+    let style = resolve_unstyled_node_style(context, node);
+    format_resolved_style_for_unstyled_style(&style, property)
 }
 
 fn shorthand_to_css_string(

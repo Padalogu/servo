@@ -290,6 +290,10 @@ pub struct LayoutThread {
 
     /// Whether a renderer scroll offset update arrived while scroll-driven animations are active.
     scroll_driven_update_pending: Cell<bool>,
+
+    /// Single-entry cache for `getComputedStyle()` queries on unstyled (`display: none`) nodes,
+    /// avoiding repeated full Stylo selector cascades when JS reads many properties of the same node.
+    last_unstyled_resolved_style: RefCell<Option<(TrustedNodeAddress, u64, ServoArc<ComputedValues>)>>,
 }
 
 pub struct LayoutFactoryImpl();
@@ -327,6 +331,7 @@ impl Layout for LayoutThread {
         }
 
         device.set_color_scheme(theme);
+        self.last_unstyled_resolved_style.borrow_mut().take();
         self.device_has_changed = true;
         true
     }
@@ -586,7 +591,28 @@ impl Layout for LayoutThread {
         animation_timeline_value: f64,
     ) -> String {
         with_layout_state(|| {
-            let node = unsafe { ServoLayoutNode::new(&node) };
+            let node_addr = node;
+            let node = unsafe { ServoLayoutNode::new(&node_addr) };
+            let is_unstyled = node
+                .as_element()
+                .is_some_and(|element| element.style_data().is_none());
+            if is_unstyled {
+                if pseudo.is_some() {
+                    return String::new();
+                }
+                let time_bits = animation_timeline_value.to_bits();
+                if let Some((cached_addr, cached_time, ref cached_style)) =
+                    *self.last_unstyled_resolved_style.borrow()
+                    && cached_addr == node_addr
+                    && cached_time == time_bits
+                {
+                    return crate::query::format_resolved_style_for_unstyled_style(
+                        cached_style,
+                        &property_id,
+                    );
+                }
+            }
+
             let document = unsafe { node.dangerous_style_node() }.owner_doc();
             let shared_locks = document.shared_style_locks();
             let guards = StylesheetGuards {
@@ -602,6 +628,15 @@ impl Layout for LayoutThread {
                 &animations,
                 TraversalFlags::empty(),
             );
+
+            if is_unstyled {
+                let style = crate::query::resolve_unstyled_node_style(&shared_style_context, node);
+                let formatted =
+                    crate::query::format_resolved_style_for_unstyled_style(&style, &property_id);
+                *self.last_unstyled_resolved_style.borrow_mut() =
+                    Some((node_addr, animation_timeline_value.to_bits(), style));
+                return formatted;
+            }
 
             let fragment_tree = self.fragment_tree.borrow();
             let initial_containing_block = fragment_tree
@@ -1161,6 +1196,7 @@ impl LayoutThread {
             container_query_states: Default::default(),
             has_scroll_driven_animations: Cell::new(false),
             scroll_driven_update_pending: Cell::new(false),
+            last_unstyled_resolved_style: RefCell::new(None),
         }
     }
 
@@ -1362,6 +1398,8 @@ impl LayoutThread {
             }
             handled_scroll_node_early = true;
         }
+
+        self.last_unstyled_resolved_style.borrow_mut().take();
 
         let document = unsafe { ServoLayoutNode::new(&reflow_request.document) };
         let document = unsafe { document.dangerous_style_node() }

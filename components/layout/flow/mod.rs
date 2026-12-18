@@ -49,6 +49,7 @@ use crate::{ConstraintSpace, ContainingBlock, ContainingBlockSize, IndefiniteCon
 mod construct;
 pub mod float;
 pub mod inline;
+pub(crate) mod multicol;
 mod root;
 mod same_formatting_context_block;
 
@@ -447,6 +448,54 @@ impl BlockFormattingContext {
         lazy_block_size: &LazySize,
         base: Option<&LayoutBoxBase>,
     ) -> IndependentFormattingContextLayoutResult {
+        if let Some(base) = base &&
+            base.style.get_column().is_multicol()
+        {
+            let previous_positioning_context_len = positioning_context.len();
+            if let Some(mut mc_result) = multicol::layout_multicol(
+                self,
+                layout_context,
+                positioning_context,
+                containing_block,
+                lazy_block_size,
+                base,
+            ) {
+                if base
+                    .base_fragment_info
+                    .flags
+                    .contains(FragmentFlags::IS_BUTTON)
+                {
+                    mc_result.depends_on_block_constraints = true;
+                    let content_block_size = mc_result.content_block_size;
+                    let final_block_size = lazy_block_size.resolve(|| content_block_size);
+                    let align_fragment_rect = LogicalRect {
+                        start_corner: LogicalVec2 {
+                            inline: Au::zero(),
+                            block: Au::zero().max((final_block_size - content_block_size) / 2),
+                        },
+                        size: LogicalVec2 {
+                            inline: containing_block.size.inline,
+                            block: content_block_size,
+                        },
+                    }
+                    .as_physical(Some(containing_block));
+                    positioning_context.adjust_static_position_of_hoisted_fragments_with_offset(
+                        &align_fragment_rect.origin.to_vector(),
+                        previous_positioning_context_len,
+                    );
+                    mc_result.fragments = vec![Fragment::Positioning(
+                        PositioningFragment::new_anonymous(
+                            base.style.clone(),
+                            align_fragment_rect,
+                            mc_result.fragments,
+                            false,
+                        ),
+                    )];
+                }
+                return mc_result;
+            }
+        }
+
         let mut sequential_layout_state =
             if self.contains_floats || !layout_context.allow_parallel_layout {
                 Some(SequentialLayoutState::new(containing_block.size.inline))
@@ -826,7 +875,7 @@ impl ComputeInlineContentSizes for BlockContainer {
     }
 }
 
-fn layout_block_level_children(
+pub(super) fn layout_block_level_children(
     layout_context: &LayoutContext,
     positioning_context: &mut PositioningContext,
     child_boxes: &[ArcRefCell<BlockLevelBox>],

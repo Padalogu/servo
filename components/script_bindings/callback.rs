@@ -128,6 +128,14 @@ impl<T> std::ops::Deref for TracedCallback<T> {
     }
 }
 
+impl<T: js::conversions::ToJSValConvertible> js::conversions::ToJSValConvertible
+    for TracedCallback<T>
+{
+    fn to_jsval(&self, cx: &mut JSContext, rval: MutableHandleValue<'_>) {
+        self.0.to_jsval(cx, rval)
+    }
+}
+
 #[expect(unsafe_code)]
 pub(crate) unsafe fn create_callback_rooted<D: DomTypes, T: HasCallbackHolder<D = D>>(
     cx: &JSContext,

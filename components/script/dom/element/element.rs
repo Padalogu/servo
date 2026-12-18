@@ -115,6 +115,7 @@ use crate::dom::bindings::codegen::UnionTypes::{
     TrustedHTMLOrString,
     TrustedHTMLOrTrustedScriptOrTrustedScriptURLOrString as TrustedTypeOrString,
     UnrestrictedDoubleOrKeyframeAnimationOptions, UnrestrictedDoubleOrKeyframeEffectOptions,
+    ViewTransitionUpdateCallbackOrStartViewTransitionOptions,
 };
 use crate::dom::bindings::conversions::DerivedFrom;
 use crate::dom::bindings::domname::{
@@ -131,6 +132,7 @@ use crate::dom::customelementregistry::{
     CustomElementState, is_valid_custom_element_name,
 };
 use crate::dom::document::Document;
+use crate::dom::viewtransition::ViewTransition;
 use crate::dom::documentfragment::DocumentFragment;
 use crate::dom::domrect::DOMRect;
 use crate::dom::domrectlist::DOMRectList;
@@ -393,6 +395,26 @@ impl Element {
 
     pub(crate) fn clean_up_style_data(&self) {
         self.style_data.borrow_mut().take();
+    }
+
+    pub(crate) fn active_view_transition(&self) -> Option<DomRoot<ViewTransition>> {
+        self.rare_data()
+            .as_ref()
+            .and_then(|rd| rd.active_view_transition.get())
+    }
+
+    pub(crate) fn set_active_view_transition(&self, vt: Option<&ViewTransition>) {
+        if vt.is_none() {
+            if let Some(rd) = self.rare_data().as_ref() {
+                rd.active_view_transition.set(None);
+            }
+            return;
+        }
+        let mut rd = self.rare_data_mut();
+        if rd.is_none() {
+            *rd = Some(Default::default());
+        }
+        rd.as_mut().unwrap().active_view_transition.set(vt);
     }
 
     pub(crate) fn restyle(&self, no_gc: &NoGC, damage: NodeDamage) {
@@ -4542,6 +4564,21 @@ impl ElementMethods<crate::DomTypeHolder> for Element {
     fn GetCustomElementRegistry(&self) -> Option<DomRoot<CustomElementRegistry>> {
         // The customElementRegistry getter steps are to return this’s custom element registry.
         self.custom_element_registry()
+    }
+
+    /// <https://drafts.csswg.org/css-view-transitions-2/#scoped-transitions>
+    fn StartViewTransition(
+        &self,
+        cx: &mut JSContext,
+        callback_options: ViewTransitionUpdateCallbackOrStartViewTransitionOptions,
+    ) -> DomRoot<ViewTransition> {
+        let doc = self.owner_document();
+        ViewTransition::start(cx, &doc, Some(self), callback_options)
+    }
+
+    /// <https://drafts.csswg.org/css-view-transitions-2/#dom-element-activeviewtransition>
+    fn GetActiveViewTransition(&self) -> Option<DomRoot<ViewTransition>> {
+        self.active_view_transition()
     }
 
     /// <https://w3c.github.io/aria/#ref-for-dom-ariamixin-role-1>

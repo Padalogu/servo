@@ -24,6 +24,7 @@ use crate::dom::nodelist::NodeList;
 use crate::dom::range::Range;
 use crate::dom::shadowroot::shadowroot::ShadowRoot;
 use crate::dom::types::Element;
+use crate::dom::viewtransition::ViewTransition;
 use crate::dom::window::LayoutValue;
 
 // XXX(ferjm) Ideally merge NodeRareData and ElementRareData so they share
@@ -109,4 +110,7 @@ pub(crate) struct ElementRareData {
     /// Only ever set on customized built-in elements, which are very rare.
     #[no_trace]
     pub(crate) is_value: Option<LocalName>,
+
+    /// <https://drafts.csswg.org/css-view-transitions-2/#dom-element-activeviewtransition>
+    pub(crate) active_view_transition: MutNullableDom<ViewTransition>,
 }

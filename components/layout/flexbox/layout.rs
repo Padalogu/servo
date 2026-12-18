@@ -20,6 +20,7 @@ use style::properties::ComputedValues;
 use style::properties::longhands::align_items::computed_value::T as AlignItems;
 use style::properties::longhands::box_sizing::computed_value::T as BoxSizing;
 use style::properties::longhands::flex_wrap::computed_value::T as FlexWrap;
+use style::properties::longhands::visibility::computed_value::T as Visibility;
 use style::values::computed::LengthPercentage;
 use style::values::generics::flex::GenericFlexBasis as FlexBasis;
 use style::values::generics::length::LengthPercentageOrNormal;
@@ -688,6 +689,9 @@ impl FlexContainer {
             let kid = &*kid.borrow();
             match kid {
                 FlexLevelBox::FlexItem(item) => {
+                    if item.style().get_inherited_box().visibility == Visibility::Collapse {
+                        continue;
+                    }
                     sum_of_flex_grow_factors += item.style().get_position().flex_grow.0;
                     sum_of_flex_shrink_factors += item.style().get_position().flex_shrink.0;
 
@@ -890,7 +894,10 @@ impl FlexContainer {
             FlexAxis::Row => containing_block.size.inline,
             FlexAxis::Column => lazy_block_size.resolve(|| {
                 if self.style.contains_block_size(FragmentFlags::empty()) {
-                    return Au::zero();
+                    return self
+                        .style
+                        .contain_intrinsic_block_size()
+                        .unwrap_or_default();
                 }
                 let mut containing_block = IndefiniteContainingBlock::from(containing_block);
                 containing_block.size.block = if self.config.flex_wrap != FlexWrap::NOWRAP {
@@ -966,12 +973,72 @@ impl FlexContainer {
 
         // “Resolve the flexible lengths of all the flex items to find their *used main size*.”
         // https://drafts.csswg.org/css-flexbox/#algo-flex
-        let initial_line_layouts = do_initial_flex_line_layout(
-            &mut flex_context,
-            container_main_size,
-            &flex_items,
-            main_gap,
-        );
+        // CSS Flexbox §4.4: collapsed flex items (`visibility: collapse`) contribute their
+        // line's cross size as a strut, then are removed before final main-axis flexing.
+        let collapsed_flags: Vec<bool> = flex_items
+            .iter()
+            .map(|item| item.style().get_inherited_box().visibility == Visibility::Collapse)
+            .collect();
+        let has_collapsed_items = collapsed_flags.iter().any(|&c| c);
+
+        let visible_flex_items: Vec<AtomicRef<'_, FlexItemBox>>;
+        let initial_line_layouts = if has_collapsed_items {
+            let probe_lines = do_initial_flex_line_layout(
+                &mut flex_context,
+                container_main_size,
+                &flex_items,
+                main_gap,
+            );
+            let mut max_strut_cross = Au::zero();
+            let mut item_cursor = 0usize;
+            for line in &probe_lines {
+                let line_len = line.items.len();
+                let line_has_collapsed = collapsed_flags[item_cursor..item_cursor + line_len]
+                    .iter()
+                    .any(|&c| c);
+                if line_has_collapsed {
+                    max_strut_cross = max_strut_cross.max(line.line_size.cross);
+                }
+                item_cursor += line_len;
+            }
+            drop(probe_lines);
+
+            visible_flex_items = flex_items
+                .into_iter()
+                .zip(collapsed_flags.iter().copied())
+                .filter_map(|(item, collapsed)| (!collapsed).then_some(item))
+                .collect();
+
+            if visible_flex_items.is_empty() {
+                vec![InitialFlexLineLayout {
+                    items: Vec::new(),
+                    line_size: FlexRelativeVec2 {
+                        main: Au::zero(),
+                        cross: max_strut_cross,
+                    },
+                    free_space_in_main_axis: container_main_size,
+                }]
+            } else {
+                let mut layouts = do_initial_flex_line_layout(
+                    &mut flex_context,
+                    container_main_size,
+                    &visible_flex_items,
+                    main_gap,
+                );
+                if let Some(first_line) = layouts.first_mut() {
+                    first_line.line_size.cross = first_line.line_size.cross.max(max_strut_cross);
+                }
+                layouts
+            }
+        } else {
+            visible_flex_items = flex_items;
+            do_initial_flex_line_layout(
+                &mut flex_context,
+                container_main_size,
+                &visible_flex_items,
+                main_gap,
+            )
+        };
 
         let line_count = initial_line_layouts.len();
         let content_cross_size = initial_line_layouts
@@ -1177,19 +1244,26 @@ impl FlexContainer {
             },
         );
 
+        let mut flex_item_index = 0usize;
         let fragments = absolutely_positioned_items_with_original_order
             .into_iter()
-            .map(|child_as_abspos| match child_as_abspos {
-                FlexContent::AbsolutelyPositionedBox(absolutely_positioned_box) => self
-                    .create_absolutely_positioned_flex_child_fragment(
+            .filter_map(|child_as_abspos| match child_as_abspos {
+                FlexContent::AbsolutelyPositionedBox(absolutely_positioned_box) => Some(
+                    self.create_absolutely_positioned_flex_child_fragment(
                         absolutely_positioned_box,
                         containing_block,
                         container_size,
                         positioning_context,
                     ),
+                ),
                 FlexContent::FlexItemPlaceholder => {
+                    let is_collapsed = collapsed_flags[flex_item_index];
+                    flex_item_index += 1;
+                    if is_collapsed {
+                        return None;
+                    }
                     // The `flex_item_fragments` iterator yields one fragment
-                    // per flex item, in the original order.
+                    // per visible flex item, in the original order.
                     let (fragment, mut child_positioning_context) =
                         flex_item_fragments.next().unwrap();
                     let fragment = Fragment::Box(fragment);
@@ -1198,7 +1272,7 @@ impl FlexContainer {
                         PositioningContextLength::zero(),
                     );
                     positioning_context.append(child_positioning_context);
-                    fragment
+                    Some(fragment)
                 },
             })
             .collect::<Vec<_>>();
