@@ -79,6 +79,7 @@ use style::queries::values::PrefersColorScheme;
 use style::selector_parser::{PseudoElement, SnapshotMap};
 use style::servo::media_features::PointerCapabilities;
 use style::shared_lock::{SharedRwLock, StylesheetGuards};
+use style::stylesheets::scope_rule::ImplicitScopeRoot;
 use style::stylesheets::{DocumentStyleSheet, Origin, Stylesheet};
 use style::stylist::{RuleInclusion, Stylist};
 use style::traversal::{DomTraversal, UndisplayedStyleCache, resolve_style};
@@ -283,6 +284,12 @@ pub struct LayoutThread {
 
     /// Last laid-out query geometry snapshot per eligible container (`OpaqueNode::0`).
     container_query_states: RefCell<FxHashMap<usize, ContainerQueryGeometry>>,
+
+    /// Whether the document currently has active scroll-driven CSS animations.
+    has_scroll_driven_animations: Cell<bool>,
+
+    /// Whether a renderer scroll offset update arrived while scroll-driven animations are active.
+    scroll_driven_update_pending: Cell<bool>,
 }
 
 pub struct LayoutFactoryImpl();
@@ -347,14 +354,16 @@ impl Layout for LayoutThread {
         &mut self,
         stylesheet: ServoArc<Stylesheet>,
         before_stylesheet: Option<ServoArc<Stylesheet>>,
+        implicit_scope_root: Option<ImplicitScopeRoot>,
     ) {
         let guard = stylesheet.shared_lock.read();
-        let stylesheet = DocumentStyleSheet(stylesheet.clone());
+        let stylesheet =
+            DocumentStyleSheet::with_implicit_scope_root(stylesheet.clone(), implicit_scope_root);
 
         match before_stylesheet {
             Some(insertion_point) => self.stylist.insert_stylesheet_before(
                 stylesheet,
-                DocumentStyleSheet(insertion_point),
+                DocumentStyleSheet::new(insertion_point),
                 &guard,
             ),
             None => self.stylist.append_stylesheet(stylesheet, &guard),
@@ -364,7 +373,7 @@ impl Layout for LayoutThread {
     #[servo_tracing::instrument(skip_all)]
     fn remove_stylesheet(&mut self, stylesheet: ServoArc<Stylesheet>) {
         let guard = stylesheet.shared_lock.read();
-        let stylesheet = DocumentStyleSheet(stylesheet.clone());
+        let stylesheet = DocumentStyleSheet::new(stylesheet.clone());
         self.stylist.remove_stylesheet(stylesheet, &guard);
     }
 
@@ -910,6 +919,10 @@ impl Layout for LayoutThread {
             .scroll_tree
             .set_all_scroll_offsets(scroll_states);
 
+        if !offsets.is_empty() && self.has_scroll_driven_animations.get() {
+            self.scroll_driven_update_pending.set(true);
+        }
+
         // Accessibility node bounds are relative to the viewport origin, so a renderer scroll
         // makes every one of them stale without any reflow occurring. Requesting an accessibility
         // update schedules a rendering update and prevents that update's reflow from being skipped,
@@ -1146,6 +1159,8 @@ impl LayoutThread {
                 as StylesheetWebFontLoadFinishedCallback,
             has_size_containers: Cell::new(false),
             container_query_states: Default::default(),
+            has_scroll_driven_animations: Cell::new(false),
+            scroll_driven_update_pending: Cell::new(false),
         }
     }
 
@@ -1177,7 +1192,8 @@ impl LayoutThread {
         // If a restyle is necessary, restyle (and possibly reflow) is needed.
         if reflow_request.restyle.is_some() ||
             !self.have_added_user_agent_stylesheets ||
-            self.device_has_changed
+            self.device_has_changed ||
+            self.scroll_driven_update_pending.get()
         {
             return false;
         }
@@ -1334,14 +1350,17 @@ impl LayoutThread {
     fn handle_reflow(&mut self, mut reflow_request: ReflowRequest) -> Option<ReflowResult> {
         self.maybe_print_reflow_event(&reflow_request);
 
+        let mut handled_scroll_node_early = false;
         if self.can_skip_reflow_request_entirely(&reflow_request) {
             // We can skip layout, but we might need to update a scroll node.
-            return self
-                .handle_update_scroll_node_request(&reflow_request)
-                .then(|| ReflowResult {
+            let scroll_updated = self.handle_update_scroll_node_request(&reflow_request);
+            if !scroll_updated || !reflow_request.animations.has_scroll_driven_animations() {
+                return scroll_updated.then(|| ReflowResult {
                     reflow_phases_run: ReflowPhasesRun::UpdatedScrollNodeOffset,
                     ..Default::default()
                 });
+            }
+            handled_scroll_node_early = true;
         }
 
         let document = unsafe { ServoLayoutNode::new(&reflow_request.document) };
@@ -1380,22 +1399,44 @@ impl LayoutThread {
             None
         };
 
-        let (mut reflow_phases_run, iframe_sizes, changed_web_fonts) = self
-            .restyle_and_build_trees(
-                &mut reflow_request,
+        let (mut reflow_phases_run, mut iframe_sizes, changed_web_fonts) =
+            if handled_scroll_node_early {
+                Default::default()
+            } else {
+                self.restyle_and_build_trees(
+                    &mut reflow_request,
+                    document,
+                    root_element,
+                    &image_resolver,
+                    accessibility_damage.as_mut(),
+                )
+            };
+
+        if !handled_scroll_node_early && self.build_stacking_context_tree_for_reflow(&reflow_request)
+        {
+            reflow_phases_run.insert(ReflowPhasesRun::BuiltStackingContextTree);
+        }
+        if !handled_scroll_node_early &&
+            self.refresh_scroll_driven_animations(
+                &reflow_request,
                 document,
                 root_element,
                 &image_resolver,
                 accessibility_damage.as_mut(),
+                &mut iframe_sizes,
+            )
+        {
+            reflow_phases_run.insert(
+                ReflowPhasesRun::RanLayout | ReflowPhasesRun::BuiltStackingContextTree,
             );
-
-        if self.build_stacking_context_tree_for_reflow(&reflow_request) {
-            reflow_phases_run.insert(ReflowPhasesRun::BuiltStackingContextTree);
         }
-        if self.build_display_list(&reflow_request, &image_resolver, &mut reflow_statistics) {
+        if !handled_scroll_node_early &&
+            self.build_display_list(&reflow_request, &image_resolver, &mut reflow_statistics)
+        {
             reflow_phases_run.insert(ReflowPhasesRun::BuiltDisplayList);
         }
-        let scroll_node_updated = self.handle_update_scroll_node_request(&reflow_request) ||
+        let scroll_node_updated = handled_scroll_node_early ||
+            self.handle_update_scroll_node_request(&reflow_request) ||
             match reflow_request.reflow_goal {
                 ReflowGoal::UpdateScrollNode(external_scroll_id, ..) => {
                     pre_reflow_scroll_offset.is_some() &&
@@ -1405,7 +1446,25 @@ impl LayoutThread {
             };
         if scroll_node_updated {
             reflow_phases_run.insert(ReflowPhasesRun::UpdatedScrollNodeOffset);
+            if self.refresh_scroll_driven_animations(
+                &reflow_request,
+                document,
+                root_element,
+                &image_resolver,
+                accessibility_damage.as_mut(),
+                &mut iframe_sizes,
+            ) {
+                reflow_phases_run.insert(
+                    ReflowPhasesRun::RanLayout | ReflowPhasesRun::BuiltStackingContextTree,
+                );
+                if self.build_display_list(&reflow_request, &image_resolver, &mut reflow_statistics)
+                {
+                    reflow_phases_run.insert(ReflowPhasesRun::BuiltDisplayList);
+                }
+            }
         }
+        self.has_scroll_driven_animations
+            .set(reflow_request.animations.has_scroll_driven_animations());
         let mut pending_accessibility_actions = vec![];
         if self.handle_accessibility_tree_update(
             &root_element.as_node(),
@@ -1993,6 +2052,116 @@ impl LayoutThread {
     }
 
     #[expect(clippy::too_many_arguments)]
+    fn refresh_scroll_driven_animations<'dom>(
+        &mut self,
+        reflow_request: &ReflowRequest,
+        document: ServoDangerousStyleDocument<'_>,
+        root_element: ServoLayoutElement<'dom>,
+        image_resolver: &Arc<ImageResolver>,
+        mut accessibility_damage: Option<&mut AccessibilityDamageMap<'dom>>,
+        iframe_sizes: &mut IFrameSizes,
+    ) -> bool {
+        self.scroll_driven_update_pending.set(false);
+        if !reflow_request.animations.has_scroll_driven_animations() {
+            return false;
+        }
+
+        if self.stacking_context_tree.borrow().is_none() && self.fragment_tree.borrow().is_some() {
+            self.need_new_display_list.set(true);
+            self.build_stacking_context_tree(reflow_request.viewport_details);
+        }
+
+        let updates = {
+            let fragment_tree = self.fragment_tree.borrow();
+            let stacking_context_tree = self.stacking_context_tree.borrow();
+            let (Some(fragment_tree), Some(stacking_context_tree)) =
+                (fragment_tree.as_deref(), stacking_context_tree.as_ref())
+            else {
+                return false;
+            };
+            crate::scroll_driven_animations::compute_scroll_driven_updates(
+                fragment_tree,
+                &stacking_context_tree.paint_info.scroll_tree,
+                self.id,
+                &reflow_request.animations,
+            )
+        };
+
+        let changed_nodes = reflow_request
+            .animations
+            .update_scroll_driven_progress(&updates);
+        if changed_nodes.is_empty() {
+            return false;
+        }
+
+        let changed_ids: FxHashSet<usize> = changed_nodes.iter().map(|node| node.0).collect();
+        let root_node = root_element.as_node();
+        if !mark_scroll_driven_nodes_for_restyle(root_node, &changed_ids) {
+            return false;
+        }
+
+        let rayon_pool = STYLE_THREAD_POOL.lock();
+        let rayon_pool = rayon_pool.pool();
+        let rayon_pool = rayon_pool.as_ref();
+        let dangerous_root_element = unsafe { root_element.dangerous_style_element() };
+        let shared_locks = document.shared_style_locks();
+
+        let pass_snapshot_map = SnapshotMap::new();
+        let pass_guards = StylesheetGuards {
+            author: &shared_locks.author.read(),
+            ua_or_user: &shared_locks.ua_or_user.read(),
+        };
+        let pass_context = LayoutContext {
+            style_context: self.build_shared_style_context(
+                pass_guards,
+                &pass_snapshot_map,
+                reflow_request.animation_timeline_value,
+                &reflow_request.animations,
+                TraversalFlags::empty(),
+            ),
+            font_context: self.font_context.clone(),
+            iframe_sizes: Mutex::default(),
+            allow_parallel_layout: rayon_pool.is_some(),
+            image_resolver: image_resolver.clone(),
+            painter_id: self.webview_id.into(),
+            parallelism_job_count_minimum: pref!(layout_parallelism_job_count_minimum) as usize,
+            parallelism_job_size_minimum: pref!(layout_parallelism_job_size_minimum) as usize,
+            device_size: reflow_request.viewport_details.device_size.cast_unit(),
+            has_size_containers: std::sync::atomic::AtomicBool::new(false),
+        };
+
+        let pass_dirty_root = {
+            let recalc_style_traversal = RecalcStyle::new(&pass_context);
+            let token = {
+                let shared = DomTraversal::<ServoDangerousStyleElement>::shared_context(
+                    &recalc_style_traversal,
+                );
+                RecalcStyle::pre_traverse(dangerous_root_element, shared)
+            };
+            if !token.should_traverse() {
+                return false;
+            }
+            driver::traverse_dom(&recalc_style_traversal, token, rayon_pool).as_node()
+        };
+
+        let pass_ran_layout = self.run_box_damage_and_layout(
+            &pass_context,
+            pass_dirty_root.layout_node(),
+            root_node,
+            LayoutDamage::empty(),
+            false,
+            rayon_pool,
+            accessibility_damage.as_mut().map(|map| &mut **map),
+        );
+        iframe_sizes.extend(std::mem::take(&mut *pass_context.iframe_sizes.lock()));
+        if pass_ran_layout || self.need_new_stacking_context_tree.get() {
+            self.need_new_display_list.set(true);
+            self.build_stacking_context_tree(reflow_request.viewport_details);
+        }
+        true
+    }
+
+    #[expect(clippy::too_many_arguments)]
     fn run_box_damage_and_layout<'dom>(
         &self,
         layout_context: &LayoutContext<'_>,
@@ -2445,7 +2614,7 @@ fn get_ua_stylesheets(shared_lock: &SharedRwLock) -> Rc<UserAgentStylesheets> {
         let url = Url::parse(&format!("chrome://resources/{filename}")).unwrap_or_else(|_| {
             panic!("Could not parse user stylesheet URL: {filename}");
         });
-        DocumentStyleSheet(ServoArc::new(Stylesheet::from_bytes(
+        DocumentStyleSheet::new(ServoArc::new(Stylesheet::from_bytes(
             content,
             url.into(),
             None,
@@ -2776,6 +2945,38 @@ fn diff_container_query_states(
         }
     }
     changed
+}
+
+fn mark_scroll_driven_nodes_for_restyle<'dom>(
+    root_node: ServoLayoutNode<'dom>,
+    changed_ids: &FxHashSet<usize>,
+) -> bool {
+    if changed_ids.is_empty() {
+        return false;
+    }
+    let mut stack = vec![root_node];
+    let mut remaining = changed_ids.len();
+    let mut any_marked = false;
+    while let Some(node) = stack.pop() {
+        if changed_ids.contains(&node.opaque().0) {
+            if let Some(el) = node.as_element() {
+                let style_el = unsafe { el.dangerous_style_element() };
+                if let Some(mut data) = style_el.mutate_data() {
+                    data.hint.insert(
+                        RestyleHint::RESTYLE_SELF | RestyleHint::RESTYLE_PSEUDOS,
+                    );
+                    any_marked = true;
+                }
+                propagate_dirty_descendants_to_root(node, root_node);
+            }
+            remaining -= 1;
+            if remaining == 0 {
+                break;
+            }
+        }
+        stack.extend(node.flat_tree_children());
+    }
+    any_marked
 }
 
 fn mark_container_subtrees_for_restyle<'dom>(

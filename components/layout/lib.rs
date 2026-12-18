@@ -29,6 +29,7 @@ mod positioned;
 mod query;
 mod quotes;
 mod replaced;
+mod scroll_driven_animations;
 mod selection;
 mod sizing;
 mod style_ext;

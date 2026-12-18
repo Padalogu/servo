@@ -22,6 +22,7 @@ use super::cssmediarule::CSSMediaRule;
 use super::cssnamespacerule::CSSNamespaceRule;
 use super::cssnesteddeclarations::CSSNestedDeclarations;
 use super::csspropertyrule::CSSPropertyRule;
+use super::cssscoperule::CSSScopeRule;
 use super::cssstartingstylerule::CSSStartingStyleRule;
 use super::cssstylerule::CSSStyleRule;
 use super::cssstylesheet::CSSStyleSheet;
@@ -97,6 +98,8 @@ impl CSSRule {
         } else if let Some(rule) = self.downcast::<CSSFontFeatureValuesRule>() {
             rule as &dyn SpecificCSSRule
         } else if let Some(rule) = self.downcast::<CSSStartingStyleRule>() {
+            rule as &dyn SpecificCSSRule
+        } else if let Some(rule) = self.downcast::<CSSScopeRule>() {
             rule as &dyn SpecificCSSRule
         } else if let Some(rule) = self.downcast::<CSSContainerRule>() {
             rule as &dyn SpecificCSSRule
@@ -201,7 +204,13 @@ impl CSSRule {
                 s,
             )),
             StyleCssRule::Margin(_) => unimplemented!(), // TODO
-            StyleCssRule::Scope(_) => unimplemented!(),  // TODO
+            StyleCssRule::Scope(s) => DomRoot::upcast(CSSScopeRule::new(
+                cx,
+                window,
+                parent_rule,
+                parent_stylesheet,
+                s,
+            )),
             StyleCssRule::StartingStyle(s) => DomRoot::upcast(CSSStartingStyleRule::new(
                 cx,
                 window,
@@ -317,7 +326,11 @@ impl CSSRule {
                 }
             },
             StyleCssRule::Margin(_) => unimplemented!(), // TODO
-            StyleCssRule::Scope(_) => unimplemented!(),  // TODO
+            StyleCssRule::Scope(s) => {
+                if let Some(rule) = self.downcast::<CSSScopeRule>() {
+                    rule.update_rule(s.clone(), guard);
+                }
+            },
             StyleCssRule::StartingStyle(s) => {
                 if let Some(rule) = self.downcast::<CSSStartingStyleRule>() {
                     rule.update_rule(s.clone(), guard);

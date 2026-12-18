@@ -77,6 +77,7 @@ use style::properties::style_structs::Font;
 use style::properties::{ComputedValues, LonghandId, PropertyId, ShorthandId};
 use style::selector_parser::{PseudoElement, RestyleDamage, Snapshot};
 use style::str::char_is_whitespace;
+use style::stylesheets::scope_rule::ImplicitScopeRoot;
 use style::stylesheets::{DocumentStyleSheet, Stylesheet};
 use style::stylist::Stylist;
 #[cfg(debug_assertions)]
@@ -327,6 +328,7 @@ pub trait Layout {
         &mut self,
         stylesheet: ServoArc<Stylesheet>,
         before_stylesheet: Option<ServoArc<Stylesheet>>,
+        implicit_scope_root: Option<ImplicitScopeRoot>,
     );
 
     /// Inform the layout that its ScriptThread is about to exit.

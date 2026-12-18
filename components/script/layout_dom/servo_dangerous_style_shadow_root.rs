@@ -7,6 +7,7 @@
 use std::fmt;
 
 use style::dom::TShadowRoot;
+use style::stylesheets::scope_rule::ImplicitScopeRoot;
 use style::stylist::CascadeData;
 
 use crate::dom::bindings::root::LayoutDom;
@@ -52,5 +53,10 @@ impl<'dom> TShadowRoot for ServoDangerousStyleShadowRoot<'dom> {
         Self: 'a,
     {
         Some(self.shadow_root.get_style_data_for_layout())
+    }
+
+    fn implicit_scope_for_sheet(&self, sheet_index: usize) -> Option<ImplicitScopeRoot> {
+        self.shadow_root
+            .implicit_scope_for_sheet_for_layout(sheet_index)
     }
 }

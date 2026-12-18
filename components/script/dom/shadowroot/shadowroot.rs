@@ -713,6 +713,20 @@ impl<'dom> LayoutDom<'dom, ShadowRoot> {
     }
 
     #[inline]
+    #[expect(unsafe_code)]
+    pub(crate) fn implicit_scope_for_sheet_for_layout(
+        self,
+        sheet_index: usize,
+    ) -> Option<style::stylesheets::scope_rule::ImplicitScopeRoot> {
+        use style::stylesheets::StylesheetInDocument;
+        let author_styles = unsafe { self.unsafe_get().author_styles.borrow_for_layout() };
+        author_styles
+            .stylesheets
+            .get(sheet_index)
+            .and_then(|sheet| sheet.implicit_scope_root())
+    }
+
+    #[inline]
     pub(crate) fn is_user_agent_widget(&self) -> bool {
         self.unsafe_get().is_user_agent_widget()
     }

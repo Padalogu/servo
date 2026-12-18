@@ -290,7 +290,7 @@ impl ScriptThreadUserContents {
             .stylesheets
             .iter()
             .map(|user_stylesheet| {
-                let sheet = DocumentStyleSheet(ServoArc::new(Stylesheet::from_str(
+                let sheet = DocumentStyleSheet::new(ServoArc::new(Stylesheet::from_str(
                     user_stylesheet.source(),
                     user_stylesheet.url().into(),
                     Origin::User,
@@ -2246,6 +2246,13 @@ impl ScriptThread {
         } else if !scroll_states.offsets.is_empty() {
             doc.event_handler()
                 .handle_embedder_scroll_event(scrolled_node);
+        }
+        if !scroll_states.offsets.is_empty() &&
+            doc.animation_manager()
+                .sets()
+                .has_scroll_driven_animations()
+        {
+            self.set_needs_rendering_update();
         }
         if doc.has_lazy_images() {
             doc.add_rendering_update_reason(

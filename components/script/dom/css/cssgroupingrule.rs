@@ -12,6 +12,7 @@ use super::cssconditionrule::CSSConditionRule;
 use super::csslayerblockrule::CSSLayerBlockRule;
 use super::cssrule::CSSRule;
 use super::cssrulelist::{CSSRuleList, RulesSource};
+use super::cssscoperule::CSSScopeRule;
 use super::cssstartingstylerule::CSSStartingStyleRule;
 use super::cssstylerule::CSSStyleRule;
 use super::cssstylesheet::CSSStyleSheet;
@@ -47,6 +48,8 @@ impl CSSGroupingRule {
             } else if let Some(rule) = self.downcast::<CSSLayerBlockRule>() {
                 rule.clone_rules()
             } else if let Some(rule) = self.downcast::<CSSStartingStyleRule>() {
+                rule.clone_rules()
+            } else if let Some(rule) = self.downcast::<CSSScopeRule>() {
                 rule.clone_rules()
             } else if let Some(rule) = self.downcast::<CSSStyleRule>() {
                 rule.ensure_rules()

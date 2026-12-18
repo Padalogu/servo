@@ -6059,16 +6059,18 @@ impl Document {
                 .cloned()
         };
 
+        let owner = StylesheetSource::Element(Dom::from_ref(owner_node));
         if self.has_browsing_context() {
             self.add_stylesheet_to_stylist(
                 sheet.clone(),
                 insertion_point.as_ref().map(|s| s.sheet.clone()),
+                owner.implicit_scope_root(),
             );
         }
 
         let stylesheets = &mut *self.stylesheets.borrow_mut();
         DocumentOrShadowRoot::add_stylesheet(
-            StylesheetSource::Element(Dom::from_ref(owner_node)),
+            owner,
             StylesheetSetRef::Document(stylesheets),
             sheet,
             insertion_point,
@@ -6095,16 +6097,18 @@ impl Document {
                 .cloned()
         };
 
+        let owner = StylesheetSource::Constructed(Dom::from_ref(cssom_stylesheet));
         if self.has_browsing_context() {
             self.add_stylesheet_to_stylist(
                 sheet.clone(),
                 insertion_point.as_ref().map(|s| s.sheet.clone()),
+                owner.implicit_scope_root(),
             );
         }
 
         let stylesheets = &mut *self.stylesheets.borrow_mut();
         DocumentOrShadowRoot::add_stylesheet(
-            StylesheetSource::Constructed(Dom::from_ref(cssom_stylesheet)),
+            owner,
             StylesheetSetRef::Document(stylesheets),
             sheet,
             insertion_point,
@@ -6116,10 +6120,11 @@ impl Document {
         &self,
         stylesheet: Arc<Stylesheet>,
         before_stylesheet: Option<Arc<Stylesheet>>,
+        implicit_scope_root: Option<style::stylesheets::scope_rule::ImplicitScopeRoot>,
     ) {
         self.window
             .layout_mut()
-            .add_stylesheet(stylesheet, before_stylesheet);
+            .add_stylesheet(stylesheet, before_stylesheet, implicit_scope_root);
     }
 
     /// Remove a stylesheet owned by `owner` from the list of document sheets.

@@ -27,10 +27,11 @@ use crate::dom::bindings::codegen::Bindings::NodeBinding::GetRootNodeOptions;
 use crate::dom::bindings::codegen::Bindings::NodeBinding::Node_Binding::NodeMethods;
 use crate::dom::bindings::inheritance::Castable;
 use crate::dom::bindings::num::Finite;
-use crate::dom::bindings::root::{Dom, DomRoot, MutNullableDom};
+use crate::dom::bindings::root::{Dom, DomRoot, MutNullableDom, ToLayout};
 use crate::dom::css::stylesheetlist::StyleSheetListOwner;
 use crate::dom::customelementregistry::CustomElementRegistry;
 use crate::dom::element::Element;
+use crate::dom::html::document_metadata::htmlstyleelement::HTMLStyleElement;
 use crate::dom::node::{self, Node};
 use crate::dom::selection::Selection;
 use crate::dom::types::{CSSStyleSheet, EventTarget, ShadowRoot};
@@ -62,6 +63,69 @@ impl StylesheetSource {
 
     pub(crate) fn is_constructed(&self) -> bool {
         matches!(self, StylesheetSource::Constructed(_))
+    }
+    #[expect(unsafe_code)]
+    pub(crate) fn implicit_scope_root(&self) -> Option<ImplicitScopeRoot> {
+        let opaque_from_addr = |addr: usize| {
+            let ptr = addr as *const ();
+            if ptr.is_null() {
+                None
+            } else {
+                Some(::selectors::OpaqueElement::new(unsafe { &*ptr }))
+            }
+        };
+        match self {
+            StylesheetSource::Constructed(_) => Some(ImplicitScopeRoot::Constructed),
+            StylesheetSource::Element(owner_el) => {
+                // Per CSS Cascading 6 §2.5.1, an inline `<style>` element's implicit `@scope`
+                // root is its parent element (or shadow host if direct child of a ShadowRoot).
+                // Linked stylesheets (`<link>`) scope to the containing tree root (shadow host
+                // or document element), matching `Constructed` semantics in Stylo.
+                if style::thread_state::get().is_layout() {
+                    let layout_el = unsafe { owner_el.to_layout() };
+                    if layout_el.downcast::<HTMLStyleElement>().is_none() {
+                        return Some(ImplicitScopeRoot::Constructed);
+                    }
+                    let layout_node = layout_el.upcast::<Node>();
+                    let parent = layout_node.parent_node_ref()?;
+                    if let Some(parent_el) = parent.downcast::<Element>() {
+                        let opaque = opaque_from_addr(parent_el.upcast::<Node>().opaque().0)?;
+                        if layout_node.containing_shadow_root_for_layout().is_some() {
+                            Some(ImplicitScopeRoot::InShadowTree(opaque))
+                        } else {
+                            Some(ImplicitScopeRoot::InLightTree(opaque))
+                        }
+                    } else if let Some(shadow_root) = parent.downcast::<ShadowRoot>() {
+                        let opaque = opaque_from_addr(
+                            shadow_root.get_host_for_layout().upcast::<Node>().opaque().0,
+                        )?;
+                        Some(ImplicitScopeRoot::ShadowHost(opaque))
+                    } else {
+                        Some(ImplicitScopeRoot::DocumentElement)
+                    }
+                } else {
+                    if !owner_el.is::<HTMLStyleElement>() {
+                        return Some(ImplicitScopeRoot::Constructed);
+                    }
+                    let node = owner_el.upcast::<Node>();
+                    let parent = node.GetParentNode()?;
+                    if let Some(parent_el) = parent.downcast::<Element>() {
+                        let opaque = opaque_from_addr(parent_el.upcast::<Node>().to_opaque().0)?;
+                        if node.containing_shadow_root().is_some() {
+                            Some(ImplicitScopeRoot::InShadowTree(opaque))
+                        } else {
+                            Some(ImplicitScopeRoot::InLightTree(opaque))
+                        }
+                    } else if let Some(shadow_root) = parent.downcast::<ShadowRoot>() {
+                        let host = shadow_root.Host();
+                        let opaque = opaque_from_addr(host.upcast::<Node>().to_opaque().0)?;
+                        Some(ImplicitScopeRoot::ShadowHost(opaque))
+                    } else {
+                        Some(ImplicitScopeRoot::DocumentElement)
+                    }
+                }
+            },
+        }
     }
 }
 
@@ -111,7 +175,7 @@ impl ::style::stylesheets::StylesheetInDocument for ServoStylesheetInDocument {
     }
 
     fn implicit_scope_root(&self) -> Option<ImplicitScopeRoot> {
-        None
+        self.owner.implicit_scope_root()
     }
 }
 

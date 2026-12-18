@@ -3243,7 +3243,7 @@ fn extract_opacity_track(
             })
         },
         ActivePropertySource::Animation(anim) => {
-            if anim.duration <= 0.0 || !anim.duration.is_finite() {
+            if anim.is_scroll_driven() || anim.duration <= 0.0 || !anim.duration.is_finite() {
                 return None;
             }
             let (probe_fwd, duration) = build_normalized_probe_set(anim, false);
@@ -3459,7 +3459,7 @@ fn extract_transform_track(
             })
         },
         ActivePropertySource::Animation(anim) => {
-            if anim.duration <= 0.0 || !anim.duration.is_finite() {
+            if anim.is_scroll_driven() || anim.duration <= 0.0 || !anim.duration.is_finite() {
                 return None;
             }
             let (probe_fwd, duration) = build_normalized_probe_set(anim, false);
