@@ -1961,6 +1961,58 @@ impl ScriptThread {
             } => {
                 self.handle_update_service_worker_state(pipeline_id, state, worker_id);
             },
+            ScriptThreadMessage::UpdateServiceWorkerRegistrationState {
+                pipeline_id,
+                registration_id,
+                scope_url,
+                script_url,
+                installing_worker,
+                waiting_worker,
+                active_worker,
+            } => {
+                let Some(global) = self.documents.borrow().find_global(pipeline_id) else {
+                    return;
+                };
+                let trusted_global = Trusted::new(&*global);
+                let task = task!(update_sw_reg_state: move |cx| {
+                    trusted_global.root().update_service_worker_registration_state(
+                        cx,
+                        registration_id,
+                        &scope_url,
+                        &script_url,
+                        installing_worker,
+                        waiting_worker,
+                        active_worker,
+                    );
+                });
+                global
+                    .task_manager()
+                    .dom_manipulation_task_source()
+                    .queue(task);
+            },
+            ScriptThreadMessage::ServiceWorkerControllerChanged {
+                pipeline_id,
+                scope_url,
+                script_url,
+                worker_id,
+            } => {
+                let Some(global) = self.documents.borrow().find_global(pipeline_id) else {
+                    return;
+                };
+                let trusted_global = Trusted::new(&*global);
+                let task = task!(sw_controller_changed: move |cx| {
+                    trusted_global.root().service_worker_controller_changed(
+                        cx,
+                        &scope_url,
+                        &script_url,
+                        worker_id,
+                    );
+                });
+                global
+                    .task_manager()
+                    .dom_manipulation_task_source()
+                    .queue(task);
+            },
             ScriptThreadMessage::StopDelayingLoadEventsMode(pipeline_id) => {
                 self.handle_stop_delaying_load_events_mode(pipeline_id)
             },
@@ -2297,7 +2349,9 @@ impl ScriptThread {
                 reason,
                 msg,
             } => {
-                let global = self.documents.borrow().find_global(pipeline_id).unwrap();
+                let Some(global) = self.documents.borrow().find_global(pipeline_id) else {
+                    return;
+                };
                 let _ac = enter_auto_realm(cx, &*global);
                 global.gpu_device_lost(device, reason, msg);
             },
@@ -2306,7 +2360,9 @@ impl ScriptThread {
                 pipeline_id,
                 error,
             } => {
-                let global = self.documents.borrow().find_global(pipeline_id).unwrap();
+                let Some(global) = self.documents.borrow().find_global(pipeline_id) else {
+                    return;
+                };
                 let _ac = enter_auto_realm(cx, &*global);
                 global.handle_uncaptured_gpu_error(device, error);
             },

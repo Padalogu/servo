@@ -110,8 +110,16 @@ impl ServiceWorkerRegistration {
         self.active.get().is_some()
     }
 
-    pub(crate) fn set_installing(&self, worker: &ServiceWorker) {
-        self.installing.set(Some(worker));
+    pub(crate) fn set_installing(&self, worker: Option<&ServiceWorker>) {
+        self.installing.set(worker);
+    }
+
+    pub(crate) fn set_waiting(&self, worker: Option<&ServiceWorker>) {
+        self.waiting.set(worker);
+    }
+
+    pub(crate) fn set_active(&self, worker: Option<&ServiceWorker>) {
+        self.active.set(worker);
     }
 
     pub(crate) fn get_navigation_preload_header_value(&self) -> ByteString {
@@ -131,7 +139,13 @@ impl ServiceWorkerRegistration {
         self.navigation_preload_enabled.set(flag)
     }
 
-    pub(crate) fn create_scope_things(global: &GlobalScope, script_url: ServoUrl) -> ScopeThings {
+    pub(crate) fn create_scope_things(
+        global: &GlobalScope,
+        script_url: ServoUrl,
+    ) -> Option<ScopeThings> {
+        let window = global.downcast::<Window>()?;
+        let browsing_context_id = window.window_proxy().browsing_context_id();
+        let webview_id = global.webview_id()?;
         let worker_load_origin = WorkerScriptLoadOrigin {
             referrer_url: match global.get_referrer() {
                 Referrer::Client(url) => Some(url),
@@ -143,9 +157,7 @@ impl ServiceWorkerRegistration {
         };
 
         #[cfg(feature = "webgl")]
-        let webgl_chan = global
-            .downcast::<Window>()
-            .and_then(|window| window.webgl_chan());
+        let webgl_chan = window.webgl_chan();
         let worker_id = WorkerId(Uuid::new_v4());
         #[cfg(feature = "devtools")]
         let devtools_chan = global.devtools_chan().cloned();
@@ -157,14 +169,7 @@ impl ServiceWorkerRegistration {
             #[cfg(feature = "webgl")]
             webgl_chan,
         );
-        let browsing_context_id = global
-            .downcast::<Window>()
-            .map(|w: &Window| w.window_proxy().browsing_context_id())
-            .expect("Service worker must be registered from a Window global");
-        let webview_id = global
-            .webview_id()
-            .expect("Service worker must have a WebViewId");
-        ScopeThings {
+        Some(ScopeThings {
             script_url,
             init,
             worker_load_origin,
@@ -174,7 +179,7 @@ impl ServiceWorkerRegistration {
             worker_id,
             browsing_context_id,
             webview_id,
-        }
+        })
     }
 
     /// <https://w3c.github.io/ServiceWorker/#get-newest-worker-algorithm>
@@ -207,6 +212,36 @@ impl ServiceWorkerRegistrationMethods<crate::DomTypeHolder> for ServiceWorkerReg
     /// <https://w3c.github.io/ServiceWorker/#service-worker-registration-installing-attribute>
     fn GetInstalling(&self) -> Option<DomRoot<ServiceWorker>> {
         self.installing.get()
+    }
+
+    /// <https://w3c.github.io/ServiceWorker/#dom-serviceworkerregistration-update>
+    fn Update(&self, cx: &mut JSContext) -> RootedPromise {
+        let global = self.global();
+        let promise = Promise::new(cx, &global);
+        let Some(worker) = self.get_newest_worker() else {
+            promise.resolve_native(cx, &());
+            return promise;
+        };
+        let Some(window) = global.downcast::<Window>() else {
+            promise.resolve_native(cx, &());
+            return promise;
+        };
+        let Some(storage_key) = global.obtain_storage_key() else {
+            promise.reject_error(
+                cx,
+                Error::Type(c"Failed to obtain a storage key".to_owned()),
+            );
+            return promise;
+        };
+        let service_worker_container = window.Navigator(cx).ServiceWorker(cx);
+        service_worker_container.create_and_schedule_update_job(
+            cx,
+            storage_key,
+            self.scope.clone(),
+            worker.get_script_url(),
+            &promise,
+        );
+        promise
     }
 
     /// <https://w3c.github.io/ServiceWorker/#dom-serviceworkerregistration-unregister>
@@ -293,4 +328,7 @@ impl ServiceWorkerRegistrationMethods<crate::DomTypeHolder> for ServiceWorkerReg
         self.cookie_manager
             .or_init(|| CookieStoreManager::new(cx, &self.global(), self))
     }
+
+    // <https://w3c.github.io/ServiceWorker/#dom-serviceworkerregistration-onupdatefound>
+    event_handler!(updatefound, GetOnupdatefound, SetOnupdatefound);
 }

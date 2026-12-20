@@ -113,6 +113,8 @@ pub struct CustomResponse {
     )]
     pub raw_status: (StatusCode, String),
     pub body: Vec<u8>,
+    #[serde(default)]
+    pub network_error: bool,
 }
 
 impl CustomResponse {
@@ -125,6 +127,16 @@ impl CustomResponse {
             headers,
             raw_status,
             body,
+            network_error: false,
+        }
+    }
+
+    pub fn network_error() -> CustomResponse {
+        CustomResponse {
+            headers: HeaderMap::new(),
+            raw_status: (StatusCode::BAD_GATEWAY, "Bad Gateway".to_owned()),
+            body: Vec::new(),
+            network_error: true,
         }
     }
 }
@@ -133,6 +145,9 @@ impl CustomResponse {
 pub struct CustomResponseMediator {
     pub response_chan: GenericCallback<Option<CustomResponse>>,
     pub load_url: ServoUrl,
+    pub scope_match_url: ServoUrl,
+    pub method: String,
+    pub headers: Vec<(String, Vec<u8>)>,
 }
 
 /// [Policies](https://w3c.github.io/webappsec-referrer-policy/#referrer-policy-states)
@@ -1073,6 +1088,8 @@ pub enum CoreResourceMsg {
     ClearCache(Option<GenericSender<()>>),
     /// Send the service worker network mediator for an origin to CoreResourceThread
     NetworkMediator(GenericSender<CustomResponseMediator>, ImmutableOrigin),
+    /// Remove the service worker network mediator for an origin from CoreResourceThread
+    RemoveNetworkMediator(ImmutableOrigin),
     /// Message forwarded to file manager's handler
     ToFileManager(FileManagerThreadMsg),
     TotalSizeOfInFlightKeepAliveRecords(PipelineId, GenericSender<u64>),

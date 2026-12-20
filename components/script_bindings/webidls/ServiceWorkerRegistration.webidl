@@ -13,11 +13,11 @@ interface ServiceWorkerRegistration : EventTarget {
   readonly attribute USVString scope;
   readonly attribute ServiceWorkerUpdateViaCache updateViaCache;
 
-  // [NewObject] Promise<void> update();
+  [NewObject] Promise<undefined> update();
   [NewObject] Promise<boolean> unregister();
 
   // event
-  // attribute EventHandler onupdatefound;
+  attribute EventHandler onupdatefound;
 };
 
 enum ServiceWorkerUpdateViaCache {

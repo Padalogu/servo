@@ -426,7 +426,8 @@ pub struct Constellation<STF, SWF> {
     pub(crate) bluetooth_ipc_sender: GenericSender<BluetoothRequest>,
 
     /// A map of origin to sender to a Service worker manager.
-    sw_managers: HashMap<ImmutableOrigin, GenericSender<ServiceWorkerMsg>>,
+    /// Maps `(is_private, origin)` to its ServiceWorker manager channel.
+    sw_managers: HashMap<(bool, ImmutableOrigin), GenericSender<ServiceWorkerMsg>>,
 
     /// A channel for the constellation to send messages to the
     /// time profiler thread.
@@ -1385,6 +1386,55 @@ where
                         }
                     });
             },
+            ServiceWorkerManagerMsg::UpdateRegistrationState {
+                registration_id,
+                scope_url,
+                script_url,
+                installing_worker,
+                waiting_worker,
+                active_worker,
+                origin,
+            } => {
+                self.pipelines
+                    .values()
+                    .filter(|pipeline| pipeline.url.origin() == origin)
+                    .for_each(|pipeline| {
+                        let _ = pipeline.event_loop.send(
+                            ScriptThreadMessage::UpdateServiceWorkerRegistrationState {
+                                pipeline_id: pipeline.id,
+                                registration_id,
+                                scope_url: scope_url.clone(),
+                                script_url: script_url.clone(),
+                                installing_worker,
+                                waiting_worker,
+                                active_worker,
+                            },
+                        );
+                    });
+            },
+            ServiceWorkerManagerMsg::ControllerChanged {
+                origin,
+                scope_url,
+                script_url,
+                worker_id,
+            } => {
+                self.pipelines
+                    .values()
+                    .filter(|pipeline| {
+                        pipeline.url.origin() == origin &&
+                            pipeline.url.as_str().starts_with(scope_url.as_str())
+                    })
+                    .for_each(|pipeline| {
+                        let _ = pipeline.event_loop.send(
+                            ScriptThreadMessage::ServiceWorkerControllerChanged {
+                                pipeline_id: pipeline.id,
+                                scope_url: scope_url.clone(),
+                                script_url: script_url.clone(),
+                                worker_id,
+                            },
+                        );
+                    });
+            },
         }
     }
 
@@ -1577,6 +1627,12 @@ where
             },
             EmbedderToConstellationMessage::SetNetworkOnlineState(online) => {
                 self.handle_set_network_online_state(online);
+            },
+            EmbedderToConstellationMessage::ClearServiceWorkersForSites(sites) => {
+                self.handle_clear_service_workers_for_sites(&sites);
+            },
+            EmbedderToConstellationMessage::ClearAllServiceWorkers => {
+                self.handle_clear_all_service_workers();
             },
         }
     }
@@ -2130,7 +2186,12 @@ where
                 self.handle_serviceworker_algorithm(source_pipeline_id, algorithm);
             },
             ScriptToConstellationMessage::ForwardDOMMessage(msg_vec, scope_url) => {
-                if let Some(mgr) = self.sw_managers.get(&scope_url.origin()) {
+                let is_private = self
+                    .pipelines
+                    .get(&source_pipeline_id)
+                    .and_then(|p| self.browsing_contexts.get(&p.browsing_context_id))
+                    .is_some_and(|ctx| ctx.is_private);
+                if let Some(mgr) = self.sw_managers.get(&(is_private, scope_url.origin())) {
                     let _ = mgr.send(ServiceWorkerMsg::ForwardDOMMessage(msg_vec, scope_url));
                 } else {
                     warn!("Unable to forward DOMMessage for postMessage call");
@@ -2386,12 +2447,20 @@ where
                     },
                     Some(webgpu_chan) => {
                         let adapter_request = WebGPURequest::RequestAdapter {
-                            sender: response_sender,
+                            sender: response_sender.clone(),
                             options,
                             adapter_id,
                         };
                         if webgpu_chan.0.send(adapter_request).is_err() {
                             warn!("Failed to send request adapter message on WebGPU channel");
+                            if let Some(browsing_context_group) =
+                                self.browsing_context_group_for_webview_id(&webview_id) &&
+                                let Some(source_pipeline) = self.pipelines.get(&source_pipeline_id) &&
+                                let Some(host) = registered_domain_name(&source_pipeline.url)
+                            {
+                                browsing_context_group.borrow_mut().webgpus.remove(&host);
+                            }
+                            let _ = response_sender.send(None);
                         }
                     },
                 }
@@ -2761,9 +2830,12 @@ where
         let origin = match &algorithm {
             ServiceWorkerAlgorithm::StartRegister(job) => job.storage_key.clone(),
             ServiceWorkerAlgorithm::Unregister(job) => job.storage_key.clone(),
+            ServiceWorkerAlgorithm::Update(job) => job.storage_key.clone(),
             ServiceWorkerAlgorithm::MatchServiceWorkerRegistration { storage_key, .. } => {
                 storage_key.clone()
             },
+            ServiceWorkerAlgorithm::GetRegistrations { storage_key, .. } => storage_key.clone(),
+            ServiceWorkerAlgorithm::WaitForReady { storage_key, .. } => storage_key.clone(),
         };
 
         if self
@@ -2775,8 +2847,19 @@ where
             );
         }
 
+        let is_private = self
+            .pipelines
+            .get(&pipeline_id)
+            .and_then(|p| self.browsing_contexts.get(&p.browsing_context_id))
+            .is_some_and(|ctx| ctx.is_private);
+        let resource_threads = if is_private {
+            self.private_resource_threads.clone()
+        } else {
+            self.public_resource_threads.clone()
+        };
+
         // This match is equivalent to Entry.or_insert_with but allows for early return.
-        let sw_manager = match self.sw_managers.entry(origin.clone()) {
+        let sw_manager = match self.sw_managers.entry((is_private, origin.clone())) {
             Entry::Occupied(entry) => entry.into_mut(),
             Entry::Vacant(entry) => {
                 let (own_sender, receiver) =
@@ -2784,7 +2867,7 @@ where
 
                 let sw_senders = SWManagerSenders {
                     constellation_sender: self.sw_manager_sender.clone(),
-                    resource_threads: self.public_resource_threads.clone(),
+                    resource_threads,
                     own_sender: own_sender.clone(),
                     receiver,
                     paint_api: self.paint_proxy.cross_process_paint_api.clone(),
@@ -2819,6 +2902,57 @@ where
         };
         if let Err(err) = sw_manager.send(ServiceWorkerMsg::HandleAlgorithm(algorithm)) {
             warn!("Failed to send algorithm to SW manager: {:?}", err);
+        }
+    }
+
+    fn handle_clear_service_workers_for_sites(&mut self, sites: &[String]) {
+        if sites.is_empty() {
+            return;
+        }
+        let matching_keys: Vec<(bool, ImmutableOrigin)> = self
+            .sw_managers
+            .keys()
+            .filter(|(_, origin)| {
+                let Ok(url) = ServoUrl::parse(&origin.ascii_serialization()) else {
+                    return false;
+                };
+                if let Some(domain) = registered_domain_name(&url) {
+                    let domain_str = domain.to_string();
+                    return sites
+                        .iter()
+                        .any(|site| site.eq_ignore_ascii_case(&domain_str));
+                }
+                url.host_str()
+                    .is_some_and(|host| sites.iter().any(|site| site.eq_ignore_ascii_case(host)))
+            })
+            .cloned()
+            .collect();
+        for key in matching_keys {
+            if let Some(mgr) = self.sw_managers.remove(&key) {
+                let _ = mgr.send(ServiceWorkerMsg::Exit);
+            }
+            let threads = if key.0 {
+                &self.private_resource_threads
+            } else {
+                &self.public_resource_threads
+            };
+            let _ = threads
+                .core_thread
+                .send(net_traits::CoreResourceMsg::RemoveNetworkMediator(key.1));
+        }
+    }
+
+    fn handle_clear_all_service_workers(&mut self) {
+        for ((is_private, origin), mgr) in self.sw_managers.drain() {
+            let _ = mgr.send(ServiceWorkerMsg::Exit);
+            let threads = if is_private {
+                &self.private_resource_threads
+            } else {
+                &self.public_resource_threads
+            };
+            let _ = threads
+                .core_thread
+                .send(net_traits::CoreResourceMsg::RemoveNetworkMediator(origin));
         }
     }
 

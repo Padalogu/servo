@@ -673,6 +673,42 @@ impl Request {
         headers.set_guard(Guard::Immutable);
         Ok(request)
     }
+
+    pub(crate) fn from_sw_mediator(
+        cx: &mut JSContext,
+        global: &GlobalScope,
+        url: ServoUrl,
+        method_str: &str,
+        raw_headers: &[(String, Vec<u8>)],
+    ) -> DomRoot<Request> {
+        let request = Request::new(cx, global, None, url, None /* state */);
+        request
+            .signal
+            .set(Some(&AbortSignal::create_dependent_abort_signal(
+                cx,
+                vec![],
+                global,
+            )));
+        let method = HttpMethod::from_bytes(method_str.as_bytes()).unwrap_or(HttpMethod::GET);
+        let mut hyper_headers = HyperHeaders::new();
+        for (name, value) in raw_headers {
+            if let (Ok(header_name), Ok(header_value)) = (
+                HeaderName::from_bytes(name.as_bytes()),
+                HeaderValue::from_bytes(value),
+            ) {
+                hyper_headers.append(header_name, header_value);
+            }
+        }
+        {
+            let mut net_req = request.request.borrow_mut();
+            net_req.method = method;
+            net_req.headers = hyper_headers.clone();
+        }
+        let headers = request.Headers(cx);
+        headers.set_headers(hyper_headers);
+        headers.set_guard(Guard::Immutable);
+        request
+    }
 }
 
 fn net_request_from_global(global: &GlobalScope, url: ServoUrl) -> NetTraitsRequest {

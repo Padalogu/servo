@@ -85,6 +85,8 @@ mod from_embedder {
                 Self::ForwardAccessibilityAction(..) => target!("ForwardAccessibilityAction"),
                 Self::ClearSessionHistory(..) => target!("ClearHistory"),
                 Self::SetNetworkOnlineState(..) => target!("SetNetworkOnlineState"),
+                Self::ClearServiceWorkersForSites(..) => target!("ClearServiceWorkersForSites"),
+                Self::ClearAllServiceWorkers => target!("ClearAllServiceWorkers"),
             }
         }
     }

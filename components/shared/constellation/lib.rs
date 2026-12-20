@@ -128,6 +128,10 @@ pub enum EmbedderToConstellationMessage {
     /// Inform the `Constellation` that the embedder has changed the network
     /// online state.
     SetNetworkOnlineState(bool),
+    /// Terminate and unregister ServiceWorkers belonging to the specified sites.
+    ClearServiceWorkersForSites(Vec<String>),
+    /// Terminate and unregister all active ServiceWorkers.
+    ClearAllServiceWorkers,
 }
 
 pub enum UserContentManagerAction {

@@ -129,6 +129,7 @@ fn create_http_state(fc: Option<GenericEmbedderProxy<NetToEmbedderMsg>>) -> Http
         config_dir: None,
         cookie_persist_scheduled: Default::default(),
         cookie_listeners: Default::default(),
+        sw_managers: Default::default(),
     }
 }
 

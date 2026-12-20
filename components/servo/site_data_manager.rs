@@ -16,6 +16,7 @@ use storage_traits::webstorage_thread::{OriginDescriptor, WebStorageType};
 use url::Url;
 
 use crate::CookieSource;
+use crate::proxies::ConstellationProxy;
 
 bitflags! {
     /// Identifies categories of site data associated with a site.
@@ -100,6 +101,7 @@ pub struct SiteDataManager {
     private_resource_threads: ResourceThreads,
     public_storage_threads: StorageThreads,
     private_storage_threads: StorageThreads,
+    constellation_proxy: ConstellationProxy,
     next_cookie_op_id: Cell<u64>,
     pending_cookie_callbacks: RefCell<FxHashMap<CookieOperationId, CookieOperationCallback>>,
 }
@@ -110,12 +112,14 @@ impl SiteDataManager {
         private_resource_threads: ResourceThreads,
         public_storage_threads: StorageThreads,
         private_storage_threads: StorageThreads,
+        constellation_proxy: ConstellationProxy,
     ) -> Self {
         Self {
             public_resource_threads,
             private_resource_threads,
             public_storage_threads,
             private_storage_threads,
+            constellation_proxy,
             next_cookie_op_id: Cell::new(0),
             pending_cookie_callbacks: RefCell::new(FxHashMap::default()),
         }
@@ -179,6 +183,12 @@ impl SiteDataManager {
                 .private_storage_threads
                 .webstorage_origins(WebStorageType::Local);
             add_origins(private_origins, StorageType::Local);
+
+            let public_cache_origins = self.public_storage_threads.cache_storage_origins();
+            add_origins(public_cache_origins, StorageType::Local);
+
+            let private_cache_origins = self.private_storage_threads.cache_storage_origins();
+            add_origins(private_cache_origins, StorageType::Local);
         }
 
         if storage_types.contains(StorageType::Session) {
@@ -222,6 +232,12 @@ impl SiteDataManager {
                 .clear_cache_storage_for_sites(sites);
             self.private_storage_threads
                 .clear_cache_storage_for_sites(sites);
+            let site_names: Vec<String> = sites.iter().map(|s| (*s).to_owned()).collect();
+            self.constellation_proxy.send(
+                servo_constellation_traits::EmbedderToConstellationMessage::ClearServiceWorkersForSites(
+                    site_names,
+                ),
+            );
         }
 
         if storage_types.contains(StorageType::Session) {
@@ -230,6 +246,15 @@ impl SiteDataManager {
             self.private_storage_threads
                 .clear_webstorage_for_sites(WebStorageType::Session, sites);
         }
+    }
+
+    /// Clears all CacheStorage entries and active ServiceWorkers across public and private contexts.
+    pub fn clear_all_cache_storage(&self) {
+        self.public_storage_threads.clear_all_cache_storage();
+        self.private_storage_threads.clear_all_cache_storage();
+        self.constellation_proxy.send(
+            servo_constellation_traits::EmbedderToConstellationMessage::ClearAllServiceWorkers,
+        );
     }
 
     /// Clears all cookies from both the public and private cookie jars.

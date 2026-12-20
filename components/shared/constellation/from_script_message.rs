@@ -96,6 +96,23 @@ pub enum ServiceWorkerManagerMsg {
         /// The script url origin.
         origin: ImmutableOrigin,
     },
+    /// Synchronize a registration's installing/waiting/active worker slots across origin pipelines.
+    UpdateRegistrationState {
+        registration_id: ServiceWorkerRegistrationId,
+        scope_url: ServoUrl,
+        script_url: ServoUrl,
+        installing_worker: Option<ServiceWorkerId>,
+        waiting_worker: Option<ServiceWorkerId>,
+        active_worker: Option<ServiceWorkerId>,
+        origin: ImmutableOrigin,
+    },
+    /// Notify pipelines matching `scope_url` that `worker_id` is now their active controller.
+    ControllerChanged {
+        origin: ImmutableOrigin,
+        scope_url: ServoUrl,
+        script_url: ServoUrl,
+        worker_id: ServiceWorkerId,
+    },
 }
 
 /// <https://w3c.github.io/ServiceWorker/#dfn-state>
@@ -318,6 +335,35 @@ pub enum ServiceWorkerMsg {
     },
     /// <https://w3c.github.io/ServiceWorker/#algorithms>
     HandleAlgorithm(ServiceWorkerAlgorithm),
+    /// Notification from a ServiceWorkerGlobalScope after script fetch and initial evaluation.
+    WorkerScriptLoaded {
+        scope_url: ServoUrl,
+        worker_id: ServiceWorkerId,
+        ok: bool,
+        error: Option<JobError>,
+    },
+    /// Notification from a ServiceWorkerGlobalScope after the `install` event settles.
+    InstallCompleted {
+        scope_url: ServoUrl,
+        worker_id: ServiceWorkerId,
+        ok: bool,
+    },
+    /// Notification from a ServiceWorkerGlobalScope after the `activate` event settles.
+    ActivateCompleted {
+        scope_url: ServoUrl,
+        worker_id: ServiceWorkerId,
+        ok: bool,
+    },
+    /// Request from `self.skipWaiting()` inside a ServiceWorkerGlobalScope.
+    SkipWaiting {
+        scope_url: ServoUrl,
+        worker_id: ServiceWorkerId,
+    },
+    /// Request from `self.clients.claim()` inside a ServiceWorkerGlobalScope.
+    ClaimClients {
+        scope_url: ServoUrl,
+        worker_id: ServiceWorkerId,
+    },
     SetNetworkOnlineState(bool),
     /// Exit the service worker manager
     Exit,
@@ -386,8 +432,24 @@ pub enum ServiceWorkerAlgorithm {
     StartRegister(Job),
     /// <https://w3c.github.io/ServiceWorker/#unregister>
     Unregister(Job),
+    /// <https://w3c.github.io/ServiceWorker/#update>
+    Update(Job),
     /// <https://w3c.github.io/ServiceWorker/#match-service-worker-registration>
     MatchServiceWorkerRegistration {
+        op_id: u64,
+        storage_key: ImmutableOrigin,
+        client_url: ServoUrl,
+        result_handler: GenericCallback<ServiceWorkerAlgorithmResult>,
+    },
+    /// <https://w3c.github.io/ServiceWorker/#navigator-service-worker-getRegistrations>
+    GetRegistrations {
+        op_id: u64,
+        storage_key: ImmutableOrigin,
+        result_handler: GenericCallback<ServiceWorkerAlgorithmResult>,
+    },
+    /// <https://w3c.github.io/ServiceWorker/#navigator-service-worker-ready>
+    WaitForReady {
+        op_id: u64,
         storage_key: ImmutableOrigin,
         client_url: ServoUrl,
         result_handler: GenericCallback<ServiceWorkerAlgorithmResult>,
@@ -400,10 +462,16 @@ pub enum ServiceWorkerAlgorithm {
 pub enum ServiceWorkerAlgorithmResult {
     /// <https://w3c.github.io/ServiceWorker/#resolve-job-promise-algorithm>
     /// <https://w3c.github.io/ServiceWorker/#reject-job-promise-algorithm>
-    Job(JobResult),
+    Job(u64, JobResult),
 
     /// <https://w3c.github.io/ServiceWorker/#match-service-worker-registration>
-    MatchServiceWorkerRegistration(Option<ServiceWorkerRegistrationInfo>),
+    MatchServiceWorkerRegistration(u64, Option<ServiceWorkerRegistrationInfo>),
+
+    /// <https://w3c.github.io/ServiceWorker/#navigator-service-worker-getRegistrations>
+    GetRegistrations(u64, Vec<ServiceWorkerRegistrationInfo>),
+
+    /// <https://w3c.github.io/ServiceWorker/#navigator-service-worker-ready>
+    Ready(u64, ServiceWorkerRegistrationInfo),
 
     /// <https://w3c.github.io/ServiceWorker/#dom-client-postmessage-message-options>
     /// Note: this is not algorithm; re-using algo channel for convenience.
@@ -419,6 +487,8 @@ pub enum ServiceWorkerAlgorithmResult {
 #[derive(Clone, Debug, Deserialize, MallocSizeOf, Serialize)]
 /// <https://w3c.github.io/ServiceWorker/#dfn-job>
 pub struct Job {
+    /// Operation identifier correlating responses to the originating promise.
+    pub op_id: u64,
     /// <https://w3c.github.io/ServiceWorker/#dfn-job-type>
     pub job_type: JobType,
     /// <https://w3c.github.io/ServiceWorker/#dfn-job-scope-url>
@@ -437,7 +507,9 @@ pub struct Job {
 
 impl Job {
     /// <https://w3c.github.io/ServiceWorker/#create-job-algorithm>
+    #[allow(clippy::too_many_arguments)]
     pub fn create_job(
+        op_id: u64,
         job_type: JobType,
         scope_url: ServoUrl,
         script_url: ServoUrl,
@@ -447,6 +519,7 @@ impl Job {
         storage_key: ImmutableOrigin,
     ) -> Job {
         Job {
+            op_id,
             job_type,
             scope_url,
             script_url,

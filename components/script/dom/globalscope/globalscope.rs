@@ -395,7 +395,9 @@ impl GlobalScope {
         if let Some(worker) = self.downcast::<SharedWorkerGlobalScope>() {
             return Some(worker.webview_id());
         }
-        // TODO: This should only return None for ServiceWorkerGlobalScope.
+        if let Some(worker) = self.downcast::<ServiceWorkerGlobalScope>() {
+            return Some(worker.webview_id());
+        }
         None
     }
 
@@ -533,40 +535,94 @@ impl GlobalScope {
         scope: &ServoUrl,
         registration_id: ServiceWorkerRegistrationId,
         installing_worker: Option<ServiceWorkerId>,
-        _waiting_worker: Option<ServiceWorkerId>,
-        _active_worker: Option<ServiceWorkerId>,
+        waiting_worker: Option<ServiceWorkerId>,
+        active_worker: Option<ServiceWorkerId>,
     ) -> DomRoot<ServiceWorkerRegistration> {
-        // Step 1
-        {
-            let registrations = self.registration_map.borrow_mut();
+        let registration = {
+            let registrations = self.registration_map.borrow();
+            registrations
+                .get(&registration_id)
+                .map(|registration| DomRoot::from_ref(&**registration))
+        };
 
-            if let Some(registration) = registrations.get(&registration_id) {
-                // Step 3
-                return DomRoot::from_ref(&**registration);
-            }
+        let registration = match registration {
+            Some(existing) => existing,
+            None => {
+                let new_registration =
+                    ServiceWorkerRegistration::new(cx, self, scope.clone(), registration_id);
+                self.registration_map
+                    .borrow_mut()
+                    .insert(registration_id, Dom::from_ref(&*new_registration));
+                new_registration
+            },
+        };
+
+        let installing =
+            installing_worker.map(|id| self.get_serviceworker(cx, script_url, scope, id));
+        registration.set_installing(installing.as_deref());
+
+        let waiting = waiting_worker.map(|id| self.get_serviceworker(cx, script_url, scope, id));
+        registration.set_waiting(waiting.as_deref());
+
+        let active = active_worker.map(|id| self.get_serviceworker(cx, script_url, scope, id));
+        registration.set_active(active.as_deref());
+
+        registration
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn update_service_worker_registration_state(
+        &self,
+        cx: &mut JSContext,
+        registration_id: ServiceWorkerRegistrationId,
+        scope: &ServoUrl,
+        script_url: &ServoUrl,
+        installing_worker: Option<ServiceWorkerId>,
+        waiting_worker: Option<ServiceWorkerId>,
+        active_worker: Option<ServiceWorkerId>,
+    ) {
+        let existing = {
+            let registrations = self.registration_map.borrow();
+            registrations
+                .get(&registration_id)
+                .map(|r| DomRoot::from_ref(&**r))
+        };
+        let Some(registration) = existing else {
+            return;
+        };
+        use crate::dom::bindings::codegen::Bindings::ServiceWorkerRegistrationBinding::ServiceWorkerRegistrationMethods;
+        let had_installing = registration.GetInstalling().is_some();
+        let installing =
+            installing_worker.map(|id| self.get_serviceworker(cx, script_url, scope, id));
+        registration.set_installing(installing.as_deref());
+
+        let waiting = waiting_worker.map(|id| self.get_serviceworker(cx, script_url, scope, id));
+        registration.set_waiting(waiting.as_deref());
+
+        let active = active_worker.map(|id| self.get_serviceworker(cx, script_url, scope, id));
+        registration.set_active(active.as_deref());
+
+        if !had_installing && installing_worker.is_some() {
+            registration
+                .upcast()
+                .fire_event(cx, stylo_atoms::Atom::from("updatefound"));
         }
+    }
 
-        // Step 2.1 -> 2.5
-        let new_registration =
-            ServiceWorkerRegistration::new(cx, self, scope.clone(), registration_id);
-
-        // Step 2.6
-        if let Some(worker_id) = installing_worker {
-            let worker = self.get_serviceworker(cx, script_url, scope, worker_id);
-            new_registration.set_installing(&worker);
-        }
-
-        // TODO: 2.7 (waiting worker)
-
-        // TODO: 2.8 (active worker)
-
-        // Step 2.9
-        self.registration_map
-            .borrow_mut()
-            .insert(registration_id, Dom::from_ref(&*new_registration));
-
-        // Step 3
-        new_registration
+    pub(crate) fn service_worker_controller_changed(
+        &self,
+        cx: &mut JSContext,
+        scope_url: &ServoUrl,
+        script_url: &ServoUrl,
+        worker_id: ServiceWorkerId,
+    ) {
+        use crate::dom::bindings::codegen::Bindings::NavigatorBinding::NavigatorMethods;
+        let Some(window) = self.downcast::<Window>() else {
+            return;
+        };
+        let worker = self.get_serviceworker(cx, script_url, scope_url, worker_id);
+        let container = window.Navigator(cx).ServiceWorker(cx);
+        container.set_controller(cx, &worker);
     }
 
     /// <https://w3c.github.io/ServiceWorker/#update-state-algorithm>

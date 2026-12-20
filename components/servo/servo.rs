@@ -1195,6 +1195,7 @@ impl Servo {
                 private_resource_threads,
                 public_storage_threads,
                 private_storage_threads,
+                constellation_proxy.clone(),
             ),
             javascript_evaluator: Rc::new(RefCell::new(JavaScriptEvaluator::new(
                 constellation_proxy.clone(),

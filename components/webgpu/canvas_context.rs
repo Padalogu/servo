@@ -539,8 +539,11 @@ impl crate::WGPU {
     }
 
     pub(crate) fn set_image_key(&self, context_id: WebGPUContextId, image_key: ImageKey) {
-        let mut webgpu_contexts = self.wgpu_image_map.lock().unwrap();
-        let context_data = webgpu_contexts.get_mut(&context_id).unwrap();
+        let mut webgpu_contexts = self.wgpu_image_map.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(context_data) = webgpu_contexts.get_mut(&context_id) else {
+            warn!("set_image_key called for destroyed WebGPU context {context_id:?}");
+            return;
+        };
 
         if let Some(old_image_key) = context_data.image_key.replace(image_key) {
             self.paint_api.delete_image(old_image_key);
@@ -566,8 +569,11 @@ impl crate::WGPU {
         pending_texture: Option<PendingTexture>,
         sender: GenericSender<SharedSnapshot>,
     ) {
-        let mut webgpu_contexts = self.wgpu_image_map.lock().unwrap();
-        let context_data = webgpu_contexts.get_mut(&context_id).unwrap();
+        let mut webgpu_contexts = self.wgpu_image_map.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(context_data) = webgpu_contexts.get_mut(&context_id) else {
+            let _ = sender.send(Snapshot::empty().into_shared());
+            return;
+        };
         if let Some(PendingTexture {
             texture_id,
             encoder_id,
@@ -578,9 +584,7 @@ impl crate::WGPU {
             let Some(staging_buffer) = context_data.get_or_make_available_buffer(&configuration)
             else {
                 warn!("Failure obtaining available staging buffer");
-                sender
-                    .send(SharedSnapshot::cleared(configuration.size))
-                    .unwrap();
+                let _ = sender.send(SharedSnapshot::cleared(configuration.size));
                 return;
             };
 
@@ -595,41 +599,39 @@ impl crate::WGPU {
                 staging_buffer,
                 configuration,
                 move |staging_buffer| {
-                    let mut webgpu_contexts = wgpu_image_map.lock().unwrap();
-                    let context_data = webgpu_contexts.get_mut(&context_id).unwrap();
-                    sender
-                        .send(
-                            staging_buffer
-                                .snapshot()
-                                .as_ref()
-                                .map(Snapshot::to_shared)
-                                .unwrap_or_else(|| SharedSnapshot::cleared(configuration.size)),
-                        )
-                        .unwrap();
-                    if staging_buffer.is_mapped() {
-                        context_data.replace_presentation(PresentationStagingBuffer::new(
-                            epoch,
-                            staging_buffer,
-                        ));
-                    } else {
-                        // failure
-                        context_data.return_staging_buffer(staging_buffer);
+                    let mut webgpu_contexts =
+                        wgpu_image_map.lock().unwrap_or_else(|e| e.into_inner());
+                    let _ = sender.send(
+                        staging_buffer
+                            .snapshot()
+                            .as_ref()
+                            .map(Snapshot::to_shared)
+                            .unwrap_or_else(|| SharedSnapshot::cleared(configuration.size)),
+                    );
+                    if let Some(context_data) = webgpu_contexts.get_mut(&context_id) {
+                        if staging_buffer.is_mapped() {
+                            context_data.replace_presentation(PresentationStagingBuffer::new(
+                                epoch,
+                                staging_buffer,
+                            ));
+                        } else {
+                            // failure
+                            context_data.return_staging_buffer(staging_buffer);
+                        }
                     }
                 },
             );
         } else {
-            sender
-                .send(
-                    context_data
-                        .presentation
-                        .as_ref()
-                        .and_then(|presentation_staging_buffer| {
-                            presentation_staging_buffer.staging_buffer.snapshot()
-                        })
-                        .unwrap_or_else(Snapshot::empty)
-                        .into_shared(),
-                )
-                .unwrap();
+            let _ = sender.send(
+                context_data
+                    .presentation
+                    .as_ref()
+                    .and_then(|presentation_staging_buffer| {
+                        presentation_staging_buffer.staging_buffer.snapshot()
+                    })
+                    .unwrap_or_else(Snapshot::empty)
+                    .into_shared(),
+            );
         }
     }
 
@@ -642,8 +644,10 @@ impl crate::WGPU {
         size: Size2D<u32>,
         canvas_epoch: Epoch,
     ) {
-        let mut webgpu_contexts = self.wgpu_image_map.lock().unwrap();
-        let context_data = webgpu_contexts.get_mut(&context_id).unwrap();
+        let mut webgpu_contexts = self.wgpu_image_map.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(context_data) = webgpu_contexts.get_mut(&context_id) else {
+            return;
+        };
 
         let Some(image_key) = context_data.image_key else {
             return;
@@ -693,8 +697,11 @@ impl crate::WGPU {
             staging_buffer,
             configuration,
             move |staging_buffer| {
-                let mut webgpu_contexts = wgpu_image_map.lock().unwrap();
-                let context_data = webgpu_contexts.get_mut(&context_id).unwrap();
+                let mut webgpu_contexts =
+                    wgpu_image_map.lock().unwrap_or_else(|e| e.into_inner());
+                let Some(context_data) = webgpu_contexts.get_mut(&context_id) else {
+                    return;
+                };
                 if staging_buffer.is_mapped() {
                     context_data.replace_presentation(PresentationStagingBuffer::new(
                         epoch,

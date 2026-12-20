@@ -16,6 +16,7 @@ use storage_traits::cache_storage::{
     CacheQueryParams, CacheStorageThreadHandle, CacheStorageThreadMessage,
     CacheStorageThreadResponse, CachedHttpEntry,
 };
+use storage_traits::webstorage_thread::OriginDescriptor;
 
 const MAX_CACHE_ENTRY_BYTES: usize = 16 * 1024 * 1024;
 const MAX_CACHE_ORIGIN_BYTES: usize = 64 * 1024 * 1024;
@@ -248,6 +249,10 @@ trait CacheStorageEngine {
     fn delete_cache(&mut self, origin: ImmutableOrigin, cache_name: &str) -> Result<bool, String>;
 
     fn clear_data_for_sites(&mut self, sites: &[String]);
+
+    fn clear_all(&mut self);
+
+    fn list_origins(&self) -> Vec<OriginDescriptor>;
 
     fn origin_usage(&self, origin: &ImmutableOrigin) -> u64;
 }
@@ -646,6 +651,23 @@ impl CacheStorageEngine for MemCacheStorageEngine {
         }
     }
 
+    fn clear_all(&mut self) {
+        if self.origins.is_empty() && self.caches.is_empty() {
+            return;
+        }
+        self.origins.clear();
+        self.caches.clear();
+        self.persist();
+    }
+
+    fn list_origins(&self) -> Vec<OriginDescriptor> {
+        self.origins
+            .keys()
+            .filter(|origin| origin.is_tuple())
+            .map(|origin| OriginDescriptor::new(origin.ascii_serialization().into_owned()))
+            .collect()
+    }
+
     fn origin_usage(&self, origin: &ImmutableOrigin) -> u64 {
         self.origins
             .get(origin)
@@ -945,6 +967,13 @@ where
                 CacheStorageThreadMessage::ClearDataForSites { sites, sender } => {
                     self.engine.clear_data_for_sites(&sites);
                     let _ = sender.send(());
+                },
+                CacheStorageThreadMessage::ClearAll { sender } => {
+                    self.engine.clear_all();
+                    let _ = sender.send(());
+                },
+                CacheStorageThreadMessage::ListOrigins { sender } => {
+                    let _ = sender.send(self.engine.list_origins());
                 },
                 CacheStorageThreadMessage::OriginUsage { origin, sender } => {
                     let _ = sender.send(self.engine.origin_usage(&origin));

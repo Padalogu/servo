@@ -123,6 +123,20 @@ impl StorageThreads {
         let _ = receiver.recv();
     }
 
+    pub fn cache_storage_origins(&self) -> Vec<OriginDescriptor> {
+        let Some((sender, receiver)) = generic_channel::channel() else {
+            return Vec::new();
+        };
+        if self
+            .cache_storage_thread
+            .send(CacheStorageThreadMessage::ListOrigins { sender })
+            .is_err()
+        {
+            return Vec::new();
+        }
+        receiver.recv().unwrap_or_default()
+    }
+
     pub fn clear_cache_storage_for_sites(&self, sites: &[&str]) {
         let sites = sites.iter().map(|site| site.to_string()).collect();
         let (sender, receiver) = generic_channel::channel().unwrap();
@@ -130,6 +144,19 @@ impl StorageThreads {
             .cache_storage_thread
             .send(CacheStorageThreadMessage::ClearDataForSites { sites, sender });
         let _ = receiver.recv();
+    }
+
+    pub fn clear_all_cache_storage(&self) {
+        let Some((sender, receiver)) = generic_channel::channel() else {
+            return;
+        };
+        if self
+            .cache_storage_thread
+            .send(CacheStorageThreadMessage::ClearAll { sender })
+            .is_ok()
+        {
+            let _ = receiver.recv();
+        }
     }
 }
 

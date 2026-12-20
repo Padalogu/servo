@@ -28,6 +28,14 @@ pub fn start_webgpu_thread(
     if !pref!(dom_webgpu_enabled) {
         return None;
     }
+    if std::env::var("ROVELO_WEBGPU_DISABLE").is_ok_and(|v| {
+        matches!(
+            v.trim().to_ascii_lowercase().as_str(),
+            "1" | "true" | "on" | "yes"
+        )
+    }) {
+        return None;
+    }
     let (sender, receiver) = match generic_channel::channel() {
         Some(sender_and_receiver) => sender_and_receiver,
         None => {
@@ -48,15 +56,22 @@ pub fn start_webgpu_thread(
     if let Err(e) = std::thread::Builder::new()
         .name("WGPU".to_owned())
         .spawn(move || {
-            WGPU::new(
-                receiver,
-                sender_clone,
-                script_sender,
-                paint_api,
-                webrender_external_image_id_manager,
-                wgpu_image_map,
-            )
-            .run();
+            let script_exit_sender = script_sender.clone();
+            let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || {
+                WGPU::new(
+                    receiver,
+                    sender_clone,
+                    script_sender,
+                    paint_api,
+                    webrender_external_image_id_manager,
+                    wgpu_image_map,
+                )
+                .run();
+            }));
+            if let Err(payload) = result {
+                warn!("WGPU thread panicked safely and exited: {:?}", payload);
+                let _ = script_exit_sender.send(WebGPUMsg::Exit);
+            }
         })
     {
         warn!("Failed to spawn WGPU thread ({})", e);

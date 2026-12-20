@@ -99,35 +99,60 @@ impl WGPU {
             );
             wgpu_types::Backends::from_comma_list(&backend_pref)
         };
-        let global = Arc::new(wgpu_core::global::Global::new(
-            "wgpu-core",
-            InstanceDescriptor {
-                backends,
-                backend_options: wgpu_types::BackendOptions {
-                    gl: wgpu_types::GlBackendOptions {
-                        gles_minor_version: wgpu_types::Gles3MinorVersion::Automatic,
-                        fence_behavior: wgpu_types::GlFenceBehavior::Normal,
-                        debug_fns: wgpu_types::GlDebugFns::Auto,
+        let mut flags = wgpu_types::InstanceFlags::AUTOMATIC_TIMESTAMP_NORMALIZATION |
+            wgpu_types::InstanceFlags::STRICT_WEBGPU_COMPLIANCE;
+        if std::env::var("ROVELO_WEBGPU_VALIDATION").is_ok_and(|v| {
+            matches!(
+                v.trim().to_ascii_lowercase().as_str(),
+                "1" | "true" | "on" | "yes"
+            )
+        }) {
+            flags |= wgpu_types::InstanceFlags::VALIDATION;
+        }
+        let global = Arc::new(
+            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                wgpu_core::global::Global::new(
+                    "wgpu-core",
+                    InstanceDescriptor {
+                        backends,
+                        backend_options: wgpu_types::BackendOptions {
+                            gl: wgpu_types::GlBackendOptions {
+                                gles_minor_version: wgpu_types::Gles3MinorVersion::Automatic,
+                                fence_behavior: wgpu_types::GlFenceBehavior::Normal,
+                                debug_fns: wgpu_types::GlDebugFns::Auto,
+                            },
+                            dx12: wgpu_types::Dx12BackendOptions {
+                                ..Default::default()
+                            },
+                            noop: wgpu_types::NoopBackendOptions::default(),
+                        },
+                        flags,
+                        // TODO(sagudev): firefox actually sets this, but it can cause OOM for us
+                        // meaning that we are likely leaking something
+                        memory_budget_thresholds: wgpu_types::MemoryBudgetThresholds {
+                            for_resource_creation: Some(95),
+                            for_device_loss: Some(99),
+                        },
+                        display: None,
                     },
-                    dx12: wgpu_types::Dx12BackendOptions {
-                        ..Default::default()
+                    None,
+                )
+            }))
+            .unwrap_or_else(|_| {
+                warn!("wgpu_core::Global::new panicked; falling back to empty backend instance");
+                wgpu_core::global::Global::new(
+                    "wgpu-core-empty",
+                    InstanceDescriptor {
+                        backends: wgpu_types::Backends::empty(),
+                        backend_options: wgpu_types::BackendOptions::default(),
+                        flags,
+                        memory_budget_thresholds: wgpu_types::MemoryBudgetThresholds::default(),
+                        display: None,
                     },
-                    noop: wgpu_types::NoopBackendOptions::default(),
-                },
-
-                flags: wgpu_types::InstanceFlags::from_build_config() |
-                    wgpu_types::InstanceFlags::AUTOMATIC_TIMESTAMP_NORMALIZATION |
-                    wgpu_types::InstanceFlags::STRICT_WEBGPU_COMPLIANCE,
-                // TODO(sagudev): firefox actually sets this, but it can cause OOM for us
-                // meaning that we are likely leaking something
-                memory_budget_thresholds: wgpu_types::MemoryBudgetThresholds {
-                    for_resource_creation: Some(95),
-                    for_device_loss: Some(99),
-                },
-                display: None,
-            },
-            None,
-        ));
+                    None,
+                )
+            }),
+        );
         WGPU {
             poller: Poller::new(Arc::clone(&global)),
             receiver,
@@ -143,10 +168,9 @@ impl WGPU {
     }
 
     pub(crate) fn run(&mut self) {
-        loop {
-            if let Ok(msg) = self.receiver.recv() {
-                log::trace!("recv: {msg:?}");
-                match msg {
+        while let Ok(msg) = self.receiver.recv() {
+            log::trace!("recv: {msg:?}");
+            match msg {
                     WebGPURequest::SetImageKey {
                         context_id,
                         image_key,
@@ -511,18 +535,19 @@ impl WGPU {
                     WebGPURequest::DropDevice(device_id) => {
                         let global = &self.global;
                         global.device_drop(device_id);
-                        let device_scope = self
+                        if let Some(device_scope) = self
                             .devices
                             .lock()
-                            .unwrap()
+                            .unwrap_or_else(|e| e.into_inner())
                             .remove(&device_id)
-                            .expect("Device should not be dropped by this point");
-                        if let Err(e) = self.script_sender.send(WebGPUMsg::FreeDevice {
-                            device_id,
-                            pipeline_id: device_scope.pipeline_id,
-                        }) {
-                            warn!("Unable to send FreeDevice({:?}) ({:?})", device_id, e);
-                        };
+                        {
+                            if let Err(e) = self.script_sender.send(WebGPUMsg::FreeDevice {
+                                device_id,
+                                pipeline_id: device_scope.pipeline_id,
+                            }) {
+                                warn!("Unable to send FreeDevice({:?}) ({:?})", device_id, e);
+                            };
+                        }
                     },
                     WebGPURequest::RequestAdapter {
                         sender,
@@ -530,27 +555,33 @@ impl WGPU {
                         adapter_id,
                     } => {
                         let global = &self.global;
-                        let response = self
-                            .global
-                            .request_adapter(
-                                &options,
-                                wgpu_types::Backends::all(),
-                                Some(adapter_id),
-                            )
-                            .map(|adapter_id| {
-                                // TODO: can we do this lazily
-                                let adapter_info = global.adapter_get_info(adapter_id);
-                                let limits = global.adapter_limits(adapter_id);
-                                let features = global.adapter_features(adapter_id);
-                                Adapter {
-                                    adapter_info,
-                                    adapter_id: WebGPUAdapter(adapter_id),
-                                    features,
-                                    limits,
-                                    channel: WebGPU(self.sender.clone()),
-                                }
-                            })
-                            .map_err(|err| err.to_string());
+                        let response =
+                            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                                global
+                                    .request_adapter(
+                                        &options,
+                                        wgpu_types::Backends::all(),
+                                        Some(adapter_id),
+                                    )
+                                    .map(|adapter_id| {
+                                        // TODO: can we do this lazily
+                                        let adapter_info = global.adapter_get_info(adapter_id);
+                                        let limits = global.adapter_limits(adapter_id);
+                                        let features = global.adapter_features(adapter_id);
+                                        Adapter {
+                                            adapter_info,
+                                            adapter_id: WebGPUAdapter(adapter_id),
+                                            features,
+                                            limits,
+                                            channel: WebGPU(self.sender.clone()),
+                                        }
+                                    })
+                                    .map_err(|err| err.to_string())
+                            }))
+                            .unwrap_or_else(|_| {
+                                warn!("wgpu request_adapter panicked; returning null adapter");
+                                Err("WebGPU adapter unavailable".to_owned())
+                            });
 
                         if let Err(e) = sender.send(Some(response)) {
                             warn!(
@@ -609,13 +640,13 @@ impl WGPU {
                                         },
                                     };
                                     // make device lost by removing error scopes stack
-                                    let _ = devices
+                                    if let Some(device_scope) = devices
                                         .lock()
-                                        .unwrap()
+                                        .unwrap_or_else(|e| e.into_inner())
                                         .get_mut(&device_id)
-                                        .expect("Device should not be dropped by this point")
-                                        .error_scope_stack
-                                        .take();
+                                    {
+                                        let _ = device_scope.error_scope_stack.take();
+                                    }
                                     if let Err(e) = script_sender.send(WebGPUMsg::DeviceLost {
                                         device,
                                         pipeline_id,
@@ -996,13 +1027,12 @@ impl WGPU {
                     },
                     WebGPURequest::PushErrorScope { device_id, filter } => {
                         // <https://www.w3.org/TR/webgpu/#dom-gpudevice-pusherrorscope>
-                        let mut devices = self.devices.lock().unwrap();
-                        let device_scope = devices
-                            .get_mut(&device_id)
-                            .expect("Device should not be dropped by this point");
-                        if let Some(error_scope_stack) = &mut device_scope.error_scope_stack {
+                        let mut devices = self.devices.lock().unwrap_or_else(|e| e.into_inner());
+                        if let Some(device_scope) = devices.get_mut(&device_id) &&
+                            let Some(error_scope_stack) = &mut device_scope.error_scope_stack
+                        {
                             error_scope_stack.push(ErrorScope::new(filter));
-                        } // else device is lost
+                        }
                     },
                     WebGPURequest::DispatchError { device_id, error } => {
                         self.dispatch_error(device_id, error);
@@ -1012,11 +1042,8 @@ impl WGPU {
                         callback: sender,
                     } => {
                         // <https://www.w3.org/TR/webgpu/#dom-gpudevice-poperrorscope>
-                        let mut devices = self.devices.lock().unwrap();
-                        let device_scope = devices
-                            .get_mut(&device_id)
-                            .expect("Device should not be dropped by this point");
-                        let result =
+                        let mut devices = self.devices.lock().unwrap_or_else(|e| e.into_inner());
+                        let result = if let Some(device_scope) = devices.get_mut(&device_id) {
                             if let Some(error_scope_stack) = &mut device_scope.error_scope_stack {
                                 if let Some(error_scope) = error_scope_stack.pop() {
                                     Ok(
@@ -1029,7 +1056,10 @@ impl WGPU {
                             } else {
                                 // This means the device has been lost.
                                 Err(PopError::Lost)
-                            };
+                            }
+                        } else {
+                            Err(PopError::Lost)
+                        };
                         if let Err(error) = sender.send(result) {
                             warn!("Error while sending PopErrorScope result: {error}");
                         }
@@ -1281,7 +1311,6 @@ impl WGPU {
                         );
                         self.maybe_dispatch_wgpu_error(device_id, result.err());
                     },
-                }
             }
         }
         if let Err(e) = self.script_sender.send(WebGPUMsg::Exit) {
@@ -1308,10 +1337,10 @@ impl WGPU {
     /// <https://www.w3.org/TR/webgpu/#abstract-opdef-dispatch-error>
     fn dispatch_error(&mut self, device_id: id::DeviceId, error: Error) {
         log::trace!("Dispatching error for device {:?}: {:?}", device_id, error);
-        let mut devices = self.devices.lock().unwrap();
-        let device_scope = devices
-            .get_mut(&device_id)
-            .expect("Device should not be dropped by this point");
+        let mut devices = self.devices.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(device_scope) = devices.get_mut(&device_id) else {
+            return;
+        };
         if let Some(error_scope_stack) = &mut device_scope.error_scope_stack {
             if let Some(error_scope) = error_scope_stack
                 .iter_mut()

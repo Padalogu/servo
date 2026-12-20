@@ -52,8 +52,8 @@ pub fn new_storage_threads(
 ) -> (StorageThreads, StorageThreads) {
     let private_storage_threads = new_storage_thread_group(
         mem_profiler_chan.clone(),
-        config_dir.clone(),
-        temporary_storage,
+        None,
+        true,
         "private",
     );
     let public_storage_threads =

@@ -51,11 +51,11 @@ use net_traits::request::{
 };
 use net_traits::response::{CacheState, RedirectTaint, Response, ResponseBody, ResponseType};
 use net_traits::{
-    CookieAsyncResponse, CookieChange, CookieData, CookieSource, DOCUMENT_ACCEPT_HEADER_VALUE,
-    DiscardFetch, NetworkError, RedirectEndValue, RedirectStartValue, ReferrerPolicy,
-    ResourceAttribute, ResourceFetchTiming, ResourceFetchTimingContainer, ResourceTimeValue,
-    ResourceTimingType, ServoCipherSuite, ServoNamedGroup, ServoProtocolVersion,
-    SharedCookieVersion, TlsSecurityInfo, TlsSecurityState,
+    CookieAsyncResponse, CookieChange, CookieData, CookieSource, CustomResponse,
+    CustomResponseMediator, DOCUMENT_ACCEPT_HEADER_VALUE, DiscardFetch, NetworkError,
+    RedirectEndValue, RedirectStartValue, ReferrerPolicy, ResourceAttribute, ResourceFetchTiming,
+    ResourceFetchTimingContainer, ResourceTimeValue, ResourceTimingType, ServoCipherSuite,
+    ServoNamedGroup, ServoProtocolVersion, SharedCookieVersion, TlsSecurityInfo, TlsSecurityState,
 };
 use parking_lot::{Mutex, RwLock};
 use profile_traits::mem::{Report, ReportKind};
@@ -64,7 +64,7 @@ use profile_traits::path;
 use profile_traits::trace_span;
 use rustc_hash::FxHashMap;
 use servo_base::cross_process_instant::CrossProcessInstant;
-use servo_base::generic_channel::{GenericCallback, GenericSharedMemory};
+use servo_base::generic_channel::{GenericCallback, GenericSender, GenericSharedMemory};
 use servo_base::id::{CookieStoreId, HistoryStateId};
 use servo_config::pref;
 use servo_url::{ImmutableOrigin, ServoUrl};
@@ -160,6 +160,7 @@ pub struct HttpState {
     pub cookie_persist_scheduled: AtomicBool,
     pub cookie_listeners:
         RwLock<FxHashMap<CookieStoreId, (ServoUrl, GenericCallback<CookieAsyncResponse>)>>,
+    pub sw_managers: RwLock<FxHashMap<ImmutableOrigin, GenericSender<CustomResponseMediator>>>,
 }
 
 impl HttpState {
@@ -1512,9 +1513,76 @@ pub(crate) async fn http_fetch(
     let mut response: Option<Response> = None;
 
     // Step 3. If request’s service-workers mode is "all", then
-    if request.service_workers_mode == ServiceWorkersMode::All {
-        // TODO: Substep 1
-        // Set response to the result of invoking handle fetch for request.
+    // Note: `evaluate_fast_web_resource_filter` (rovelo-netfilter) already executed in
+    // `fetch/methods.rs::main_fetch` before reaching `http_fetch`, so blocked/redirected
+    // requests can never be intercepted or served from CacheStorage by a ServiceWorker.
+    if request.service_workers_mode == ServiceWorkersMode::All && pref!(dom_serviceworker_enabled) {
+        let current_url = request.current_url();
+        let sw_origin = if request.mode == RequestMode::Navigate {
+            current_url.origin()
+        } else if let Origin::Origin(ref origin) = request.origin {
+            origin.clone()
+        } else if let Some(ref client) = request.client &&
+            let Origin::Origin(ref origin) = client.origin
+        {
+            origin.clone()
+        } else {
+            current_url.origin()
+        };
+        let mediator_sender = context.state.sw_managers.read().get(&sw_origin).cloned();
+        if let Some(mediator_sender) = mediator_sender {
+            let scope_match_url = if request.mode == RequestMode::Navigate {
+                current_url.clone()
+            } else {
+                request
+                    .referrer
+                    .to_url()
+                    .cloned()
+                    .unwrap_or_else(|| current_url.clone())
+            };
+            let (tx, rx) = tokio::sync::oneshot::channel::<Option<CustomResponse>>();
+            let tx_slot = StdArc::new(Mutex::new(Some(tx)));
+            if let Ok(response_chan) = GenericCallback::new(move |msg| {
+                if let Some(tx) = tx_slot.lock().take() {
+                    let _ = tx.send(msg.ok().flatten());
+                }
+            }) {
+                let headers = request
+                    .headers
+                    .iter()
+                    .map(|(k, v)| (k.as_str().to_owned(), v.as_bytes().to_vec()))
+                    .collect();
+                let mediator = CustomResponseMediator {
+                    response_chan,
+                    load_url: current_url.clone(),
+                    scope_match_url,
+                    method: request.method.as_str().to_owned(),
+                    headers,
+                };
+                if mediator_sender.send(mediator).is_ok() {
+                    if let Ok(Ok(Some(custom))) =
+                        tokio::time::timeout(Duration::from_secs(10), rx).await
+                    {
+                        if custom.network_error {
+                            return Response::network_error(NetworkError::ResourceLoadError(
+                                "ServiceWorker respondWith rejected".into(),
+                            ));
+                        }
+                        let mut sw_response = Response::new(
+                            current_url.clone(),
+                            fetch_params.timing_info.inner().clone(),
+                        );
+                        sw_response.headers = custom.headers;
+                        sw_response.status = HttpStatus::new(
+                            custom.raw_status.0,
+                            custom.raw_status.1.into_bytes(),
+                        );
+                        *sw_response.body.lock() = ResponseBody::Done(custom.body);
+                        response = Some(sw_response);
+                    }
+                }
+            }
+        }
 
         // Substep 2
         if let Some(ref res) = response {

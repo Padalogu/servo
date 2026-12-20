@@ -167,6 +167,34 @@ pub enum ScriptThreadMessage {
         /// The pipeline.
         pipeline_id: PipelineId,
     },
+    /// Update a service worker registration's worker slots in the target pipeline.
+    UpdateServiceWorkerRegistrationState {
+        /// The target pipeline identifier.
+        pipeline_id: PipelineId,
+        /// The registration identifier.
+        registration_id: servo_base::id::ServiceWorkerRegistrationId,
+        /// The registration scope URL.
+        scope_url: ServoUrl,
+        /// The service worker script URL.
+        script_url: ServoUrl,
+        /// The currently installing worker, if any.
+        installing_worker: Option<ServiceWorkerId>,
+        /// The currently waiting worker, if any.
+        waiting_worker: Option<ServiceWorkerId>,
+        /// The currently active worker, if any.
+        active_worker: Option<ServiceWorkerId>,
+    },
+    /// Notify a pipeline that its controlling service worker changed.
+    ServiceWorkerControllerChanged {
+        /// The target pipeline identifier.
+        pipeline_id: PipelineId,
+        /// The controlling registration scope URL.
+        scope_url: ServoUrl,
+        /// The controlling worker script URL.
+        script_url: ServoUrl,
+        /// The controlling service worker identifier.
+        worker_id: ServiceWorkerId,
+    },
     /// Span a new `Pipeline` in this `ScriptThread` and start fetching the contents
     /// according to the provided `LoadData`. This will ultimately create a `Window`
     /// and all associated data structures such as `Layout` in the `ScriptThread`.

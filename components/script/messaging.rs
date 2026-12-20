@@ -63,6 +63,12 @@ impl MixedMessage {
                 ScriptThreadMessage::UpdateServiceWorkerState { pipeline_id, .. } => {
                     Some(*pipeline_id)
                 },
+                ScriptThreadMessage::UpdateServiceWorkerRegistrationState {
+                    pipeline_id, ..
+                } => Some(*pipeline_id),
+                ScriptThreadMessage::ServiceWorkerControllerChanged { pipeline_id, .. } => {
+                    Some(*pipeline_id)
+                },
                 ScriptThreadMessage::StopDelayingLoadEventsMode(id) => Some(*id),
                 ScriptThreadMessage::SpawnPipeline(new_pipeline_info) => new_pipeline_info
                     .parent_info
@@ -522,9 +528,11 @@ impl ScriptThreadReceivers {
                 #[cfg(feature = "webgpu")]
                 {
                     debug_assert_eq!(index, webgpu_index);
-                    MixedMessage::FromWebGPUServer(
-                        operation.recv(&*webgpu_receiver).unwrap().unwrap(),
-                    )
+                    let msg = match operation.recv(&*webgpu_receiver) {
+                        Ok(Ok(msg)) => msg,
+                        _ => WebGPUMsg::Exit,
+                    };
+                    MixedMessage::FromWebGPUServer(msg)
                 }
                 #[cfg(not(feature = "webgpu"))]
                 unreachable!("select returned an unknown index {index}")
@@ -571,7 +579,8 @@ impl ScriptThreadReceivers {
         }
         #[cfg(feature = "webgpu")]
         if let Ok(message) = self.webgpu_receiver.borrow().try_recv() {
-            return MixedMessage::FromWebGPUServer(message.unwrap()).into();
+            let msg = message.unwrap_or(WebGPUMsg::Exit);
+            return MixedMessage::FromWebGPUServer(msg).into();
         }
         None
     }

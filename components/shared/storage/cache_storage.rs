@@ -10,6 +10,7 @@ use servo_base::generic_channel::{GenericCallback, GenericSender};
 use servo_url::ImmutableOrigin;
 
 use crate::client_storage::StorageProxyMap;
+use crate::webstorage_thread::OriginDescriptor;
 
 #[derive(Debug, Deserialize, Serialize)]
 pub enum CacheStorageError<T> {
@@ -198,6 +199,12 @@ pub enum CacheStorageThreadMessage {
     ClearDataForSites {
         sites: Vec<String>,
         sender: GenericSender<()>,
+    },
+    ClearAll {
+        sender: GenericSender<()>,
+    },
+    ListOrigins {
+        sender: GenericSender<Vec<OriginDescriptor>>,
     },
     OriginUsage {
         origin: ImmutableOrigin,
