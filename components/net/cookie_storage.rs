@@ -20,7 +20,24 @@ use net_traits::{CookieSource, SiteDescriptor};
 use serde::{Deserialize, Serialize};
 use servo_url::ServoUrl;
 
-use crate::cookie::{CookieRequestContext, ServoCookie};
+use crate::cookie::{CookieRequestContext, ServoCookie, is_potentially_trustworthy_cookie_url};
+
+#[derive(Clone, Debug, Default)]
+pub struct CookiePushChange {
+    pub changed: Vec<ServoCookie>,
+    pub deleted: Vec<ServoCookie>,
+}
+
+impl CookiePushChange {
+    pub fn is_empty(&self) -> bool {
+        self.changed.is_empty() && self.deleted.is_empty()
+    }
+
+    pub fn extend(&mut self, other: CookiePushChange) {
+        self.changed.extend(other.changed);
+        self.deleted.extend(other.deleted);
+    }
+}
 
 #[derive(Clone, Debug, Deserialize, Serialize, MallocSizeOf)]
 pub struct CookieStorage {
@@ -55,7 +72,7 @@ impl CookieStorage {
         let cookies = self.cookies_map.entry(domain).or_default();
 
         // https://www.ietf.org/id/draft-ietf-httpbis-cookie-alone-01.txt Step 2
-        if !cookie.cookie.secure().unwrap_or(false) && !url.is_secure_scheme() {
+        if !cookie.cookie.secure().unwrap_or(false) && !is_potentially_trustworthy_cookie_url(url) {
             let new_domain = cookie.cookie.domain().as_ref().unwrap().to_owned();
             let new_path = cookie.cookie.path().as_ref().unwrap().to_owned();
 
@@ -147,38 +164,95 @@ impl CookieStorage {
     }
 
     pub fn delete_cookie_with_name(&mut self, url: &ServoUrl, name: String) {
+        let _ = self.delete_cookie_with_name_for_source(url, name, CookieSource::HTTP);
+    }
+
+    pub fn delete_cookie_with_name_for_source(
+        &mut self,
+        url: &ServoUrl,
+        name: String,
+        source: CookieSource,
+    ) -> Vec<ServoCookie> {
+        let mut deleted = Vec::new();
         let domain = reg_host(url.host_str().unwrap_or(""));
         if let Some(cookies) = self.cookies_map.get_mut(&domain) {
             for cookie in cookies.iter_mut() {
                 if cookie.cookie.name() == name {
+                    if source == CookieSource::NonHTTP && cookie.cookie.http_only().unwrap_or(false)
+                    {
+                        continue;
+                    }
+                    if !is_cookie_expired(cookie) {
+                        deleted.push(cookie.clone());
+                    }
                     cookie.set_expiry_time_in_past();
                 }
             }
         }
         self.remove_all_expired_cookies();
+        deleted
     }
 
     // http://tools.ietf.org/html/rfc6265#section-5.3
-    pub fn push(&mut self, mut cookie: ServoCookie, url: &ServoUrl, source: CookieSource) {
+    pub fn push(&mut self, cookie: ServoCookie, url: &ServoUrl, source: CookieSource) {
+        let _ = self.push_with_change(cookie, url, source);
+    }
+
+    // http://tools.ietf.org/html/rfc6265#section-5.3
+    pub fn push_with_change(
+        &mut self,
+        mut cookie: ServoCookie,
+        url: &ServoUrl,
+        source: CookieSource,
+    ) -> CookiePushChange {
+        let mut change = CookiePushChange::default();
         if cookie.cookie.name().len() + cookie.cookie.value().len() >
             crate::cookie::MAX_COOKIE_NAME_VALUE_BYTES
         {
-            return;
+            return change;
         }
 
         // https://www.ietf.org/id/draft-ietf-httpbis-cookie-alone-01.txt Step 1
-        if cookie.cookie.secure().unwrap_or(false) && !url.is_secure_scheme() {
-            return;
+        if cookie.cookie.secure().unwrap_or(false) && !is_potentially_trustworthy_cookie_url(url) {
+            return change;
         }
 
         let old_cookie = self.remove(&cookie, url, source);
-        if old_cookie.is_err() {
+        let Ok(old_cookie) = old_cookie else {
             // This new cookie is not allowed to overwrite an existing one.
-            return;
+            return change;
+        };
+
+        let old_was_live = old_cookie
+            .as_ref()
+            .is_some_and(|old| !is_cookie_expired(old));
+
+        // If the incoming cookie is already expired, do not store it; emit deletion only if a live
+        // cookie was actually removed.
+        if is_cookie_expired(&cookie) {
+            if let Some(old) = old_cookie &&
+                old_was_live
+            {
+                change.deleted.push(old);
+            }
+            return change;
         }
 
+        let unchanged = old_cookie.as_ref().is_some_and(|old| {
+            old_was_live &&
+                old.cookie.value() == cookie.cookie.value() &&
+                old.cookie.domain() == cookie.cookie.domain() &&
+                old.cookie.path() == cookie.cookie.path() &&
+                old.cookie.secure() == cookie.cookie.secure() &&
+                old.cookie.http_only() == cookie.cookie.http_only() &&
+                old.cookie.same_site() == cookie.cookie.same_site() &&
+                old.cookie.partitioned() == cookie.cookie.partitioned() &&
+                old.persistent == cookie.persistent &&
+                old.cookie.expires_datetime() == cookie.cookie.expires_datetime()
+        });
+
         // Step 11
-        if let Some(old_cookie) = old_cookie.unwrap() {
+        if let Some(old_cookie) = old_cookie {
             // Step 11.3
             cookie.creation_time = old_cookie.creation_time;
         }
@@ -196,10 +270,14 @@ impl CookieStorage {
             if new_len == old_len &&
                 !evict_one_cookie(cookie.cookie.secure().unwrap_or(false), cookies)
             {
-                return;
+                return change;
             }
         }
+        if !unchanged {
+            change.changed.push(cookie.clone());
+        }
         cookies.push(cookie);
+        change
     }
 
     pub fn cookie_comparator(a: &ServoCookie, b: &ServoCookie) -> Ordering {

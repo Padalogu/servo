@@ -269,7 +269,7 @@ impl ServoCookie {
 
         // Step 13. If the request-uri does not denote a "secure" connection (as defined by the user agent),
         // and the cookie's secure-only-flag is true, then abort these steps and ignore the cookie entirely.
-        if secure_only && !request.is_secure_scheme() {
+        if secure_only && !is_potentially_trustworthy_cookie_url(request) {
             return None;
         }
 
@@ -477,7 +477,7 @@ impl ServoCookie {
         }
 
         // If the cookie's secure-only-flag is true, then the retrieval's URI must denote a "secure" connection
-        if self.cookie.secure().unwrap_or(false) && !url.is_secure_scheme() {
+        if self.cookie.secure().unwrap_or(false) && !is_potentially_trustworthy_cookie_url(url) {
             return false;
         }
 
@@ -503,6 +503,35 @@ impl ServoCookie {
             return false;
         }
 
+        true
+    }
+
+    /// Checks whether this cookie is visible to a JS `CookieStore` listener for `url`,
+    /// ignoring expiry (used for `CookieChangeEvent` dispatch including deletions).
+    pub(crate) fn matches_cookie_store_listener(&self, url: &ServoUrl) -> bool {
+        if self.cookie.http_only().unwrap_or(false) {
+            return false;
+        }
+        let domain = url.host_str();
+        if self.host_only {
+            if self.cookie.domain() != domain {
+                return false;
+            }
+        } else if let (Some(domain), Some(cookie_domain)) = (domain, &self.cookie.domain()) {
+            if !ServoCookie::domain_match(domain, cookie_domain) {
+                return false;
+            }
+        } else {
+            return false;
+        }
+        if let Some(cookie_path) = self.cookie.path() &&
+            !ServoCookie::path_match(url.path(), cookie_path)
+        {
+            return false;
+        }
+        if self.cookie.secure().unwrap_or(false) && !is_potentially_trustworthy_cookie_url(url) {
+            return false;
+        }
         true
     }
 
@@ -754,4 +783,24 @@ impl ServoCookie {
             .iter()
             .any(|c| *c == 0x7f || (*c <= 0x1f && *c != 0x09))
     }
+}
+
+/// Returns true when `url` is treated as a secure origin for `Secure` cookies
+/// (HTTPS/WSS or loopback `http://localhost` / `http://127.0.0.1` / `http://[::1]`).
+pub(crate) fn is_potentially_trustworthy_cookie_url(url: &ServoUrl) -> bool {
+    if url.is_secure_scheme() {
+        return true;
+    }
+    if url.scheme() != "http" {
+        return false;
+    }
+    let Some(host) = url.host_str() else {
+        return false;
+    };
+    let lower = host.to_ascii_lowercase();
+    lower == "localhost" ||
+        lower.ends_with(".localhost") ||
+        lower == "127.0.0.1" ||
+        lower == "::1" ||
+        lower == "[::1]"
 }

@@ -257,6 +257,7 @@ use crate::dom::trustedtypes::trustedhtml::TrustedHTML;
 use crate::dom::types::{HTMLCanvasElement, VisibilityStateEntry};
 use crate::dom::uievent::UIEvent;
 use crate::dom::viewtransition::ViewTransition;
+use crate::dom::wakelock::wakelocksentinel::WakeLockSentinel;
 use crate::dom::visualviewport::VisualViewport;
 use crate::dom::window::Window;
 use crate::dom::window::scrolling_box::{ScrollAxisState, ScrollingBox};
@@ -824,6 +825,9 @@ pub(crate) struct Document {
     /// <https://wicg.github.io/container-timing/#dom-performancecontainertiming-firstrendertime>
     #[no_trace]
     container_first_render_times: DomRefCell<HashMap<OpaqueNode, CrossProcessInstant>>,
+    /// Active screen wake locks held by this document; released automatically when hidden/unloaded.
+    /// <https://w3c.github.io/screen-wake-lock/#dfn-activelocks>
+    active_wake_locks: DomRefCell<Vec<Dom<WakeLockSentinel>>>,
     /// The constructed stylesheet that is adopted by this [Document].
     /// The DOM-side adopted stylesheet list for this [Document], including duplicates.
     /// <https://drafts.csswg.org/cssom/#dom-documentorshadowroot-adoptedstylesheets>
@@ -5100,6 +5104,7 @@ impl Document {
             paint_timing_info: Cell::new(PaintTimingInfo::now()),
             container_timing_records: DomRefCell::new(Default::default()),
             container_first_render_times: DomRefCell::new(Default::default()),
+            active_wake_locks: Default::default(),
             adopted_stylesheets: Default::default(),
             pending_scroll_events: Default::default(),
             active_smooth_scrolls: Default::default(),
@@ -7471,6 +7476,11 @@ impl Document {
         // Step 6 Run any page visibility change steps which may be defined in other specifications, with visibility
         // state and document. Any other specs' visibility steps will go here.
 
+        // <https://www.w3c.org/TR/screen-wake-lock/#handling-document-loss-of-visibility>
+        if visibility_state == DocumentVisibilityState::Hidden {
+            self.release_all_wake_locks(cx);
+        }
+
         // <https://www.w3.org/TR/geolocation/#dfn-request-a-position>
         // Position requests made while the document was hidden resume once it becomes visible.
         if let Some(geolocation) = self.window.maybe_geolocation() {
@@ -7495,6 +7505,42 @@ impl Document {
         // Step 7 Fire an event named visibilitychange at document, with its bubbles attribute initialized to true.
         self.upcast::<EventTarget>()
             .fire_bubbling_event(cx, atom!("visibilitychange"));
+    }
+
+    pub(crate) fn register_wake_lock(&self, sentinel: &WakeLockSentinel) {
+        self.active_wake_locks
+            .borrow_mut()
+            .push(Dom::from_ref(sentinel));
+    }
+
+    pub(crate) fn unregister_wake_lock(&self, sentinel: &WakeLockSentinel) {
+        self.active_wake_locks
+            .borrow_mut()
+            .retain(|entry| &**entry != sentinel);
+    }
+
+    pub(crate) fn release_all_wake_locks(&self, cx: &mut JSContext) {
+        let sentinels: Vec<DomRoot<WakeLockSentinel>> = self
+            .active_wake_locks
+            .borrow_mut()
+            .drain(..)
+            .map(|entry| entry.as_rooted())
+            .collect();
+        for sentinel in sentinels {
+            sentinel.release_with_event(cx);
+        }
+    }
+
+    pub(crate) fn release_all_wake_locks_on_teardown(&self) {
+        let sentinels: Vec<DomRoot<WakeLockSentinel>> = self
+            .active_wake_locks
+            .borrow_mut()
+            .drain(..)
+            .map(|entry| entry.as_rooted())
+            .collect();
+        for sentinel in sentinels {
+            sentinel.release_on_teardown();
+        }
     }
 
     /// <https://html.spec.whatwg.org/multipage/#is-initial-about:blank>
@@ -7989,6 +8035,7 @@ impl DocumentMethods<crate::DomTypeHolder> for Document {
         sanitizer.sanitize(cx, document.upcast(), true)?;
 
         // Step 6. Return document.
+        document.update_the_current_document_readiness(cx, DocumentReadyState::Complete);
         Ok(document)
     }
 

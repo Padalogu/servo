@@ -76,6 +76,10 @@ pub fn set(preferences: Preferences) {
         "layout.css.writing-mode.enabled",
         preferences.layout_css_writing_mode_enabled
     );
+    stylo_static_prefs::set_pref!(
+        "layout.css.math-properties.enabled",
+        preferences.mathml_core_enabled
+    );
 
     *PREFERENCES.write().unwrap() = preferences;
 

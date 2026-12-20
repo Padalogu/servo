@@ -31,6 +31,7 @@ use hyper::Response as HyperResponse;
 use hyper::body::{Bytes, Frame};
 use hyper::ext::ReasonPhrase;
 use hyper::header::{HeaderName, TRANSFER_ENCODING};
+use hyper_serde::Serde;
 use ipc_channel::IpcError;
 use ipc_channel::ipc::{self, IpcSender};
 use ipc_channel::router::ROUTER;
@@ -50,10 +51,11 @@ use net_traits::request::{
 };
 use net_traits::response::{CacheState, RedirectTaint, Response, ResponseBody, ResponseType};
 use net_traits::{
-    CookieSource, DOCUMENT_ACCEPT_HEADER_VALUE, DiscardFetch, NetworkError, RedirectEndValue,
-    RedirectStartValue, ReferrerPolicy, ResourceAttribute, ResourceFetchTiming,
-    ResourceFetchTimingContainer, ResourceTimeValue, ResourceTimingType, ServoCipherSuite,
-    ServoNamedGroup, ServoProtocolVersion, SharedCookieVersion, TlsSecurityInfo, TlsSecurityState,
+    CookieAsyncResponse, CookieChange, CookieData, CookieSource, DOCUMENT_ACCEPT_HEADER_VALUE,
+    DiscardFetch, NetworkError, RedirectEndValue, RedirectStartValue, ReferrerPolicy,
+    ResourceAttribute, ResourceFetchTiming, ResourceFetchTimingContainer, ResourceTimeValue,
+    ResourceTimingType, ServoCipherSuite, ServoNamedGroup, ServoProtocolVersion,
+    SharedCookieVersion, TlsSecurityInfo, TlsSecurityState,
 };
 use parking_lot::{Mutex, RwLock};
 use profile_traits::mem::{Report, ReportKind};
@@ -62,8 +64,8 @@ use profile_traits::path;
 use profile_traits::trace_span;
 use rustc_hash::FxHashMap;
 use servo_base::cross_process_instant::CrossProcessInstant;
-use servo_base::generic_channel::GenericSharedMemory;
-use servo_base::id::HistoryStateId;
+use servo_base::generic_channel::{GenericCallback, GenericSharedMemory};
+use servo_base::id::{CookieStoreId, HistoryStateId};
 use servo_config::pref;
 use servo_url::{ImmutableOrigin, ServoUrl};
 use tokio::sync::mpsc::{
@@ -80,7 +82,7 @@ use crate::connector::{
     CertificateErrorOverrideManager, ServoClient, TlsHandshakeInfo, create_tls_config,
 };
 use crate::cookie::{CookieRequestContext, SameSiteContext, ServoCookie};
-use crate::cookie_storage::CookieStorage;
+use crate::cookie_storage::{CookiePushChange, CookieStorage};
 use crate::decoder::Decoder;
 #[cfg(feature = "devtools")]
 use crate::devtools::{
@@ -156,9 +158,39 @@ pub struct HttpState {
     pub host_gates: Mutex<FxHashMap<String, StdArc<HostRequestGate>>>,
     pub config_dir: Option<std::path::PathBuf>,
     pub cookie_persist_scheduled: AtomicBool,
+    pub cookie_listeners:
+        RwLock<FxHashMap<CookieStoreId, (ServoUrl, GenericCallback<CookieAsyncResponse>)>>,
 }
 
 impl HttpState {
+    pub fn notify_cookie_change(&self, change: CookiePushChange) {
+        if change.is_empty() {
+            return;
+        }
+        let listeners = self.cookie_listeners.read();
+        if listeners.is_empty() {
+            return;
+        }
+        for (listener_url, callback) in listeners.values() {
+            let changed: Vec<Serde<cookie::Cookie<'static>>> = change
+                .changed
+                .iter()
+                .filter(|c| c.matches_cookie_store_listener(listener_url))
+                .map(|c| Serde(c.cookie.clone()))
+                .collect();
+            let deleted: Vec<Serde<cookie::Cookie<'static>>> = change
+                .deleted
+                .iter()
+                .filter(|c| c.matches_cookie_store_listener(listener_url))
+                .map(|c| Serde(c.cookie.clone()))
+                .collect();
+            if !changed.is_empty() || !deleted.is_empty() {
+                let _ = callback.send(CookieAsyncResponse {
+                    data: CookieData::Change(CookieChange { changed, deleted }),
+                });
+            }
+        }
+    }
     pub fn persist_cookie_jar_now(&self) {
         let Some(ref config_dir) = self.config_dir else {
             return;
@@ -589,17 +621,16 @@ fn set_cookie_for_url(
     request: &ServoUrl,
     cookie_val: &str,
     cookie_context: &CookieRequestContext,
-) -> bool {
+) -> Option<CookiePushChange> {
     let mut cookie_jar = cookie_jar.write();
     let source = CookieSource::HTTP;
 
     if let Some(cookie) =
         ServoCookie::from_cookie_string_with_context(cookie_val, request, source, cookie_context)
     {
-        cookie_jar.push(cookie, request, source);
-        return true;
+        return Some(cookie_jar.push_with_change(cookie, request, source));
     }
-    false
+    None
 }
 
 fn set_cookies_from_headers(
@@ -607,18 +638,22 @@ fn set_cookies_from_headers(
     headers: &HeaderMap,
     cookie_jar: &RwLock<CookieStorage>,
     cookie_context: &CookieRequestContext,
-) -> bool {
+) -> (bool, CookiePushChange) {
     let mut inserted = false;
+    let mut all_changes = CookiePushChange::default();
     for cookie in headers.get_all(header::SET_COOKIE) {
         let cookie_bytes = cookie.as_bytes();
         if !ServoCookie::is_valid_name_or_value(cookie_bytes) {
             continue;
         }
-        if let Ok(cookie_str) = std::str::from_utf8(cookie_bytes) {
-            inserted |= set_cookie_for_url(cookie_jar, url, cookie_str, cookie_context);
+        if let Ok(cookie_str) = std::str::from_utf8(cookie_bytes) &&
+            let Some(change) = set_cookie_for_url(cookie_jar, url, cookie_str, cookie_context)
+        {
+            inserted = true;
+            all_changes.extend(change);
         }
     }
-    inserted
+    (inserted, all_changes)
 }
 
 fn response_clears_cookies(url: &ServoUrl, headers: &HeaderMap) -> bool {
@@ -3227,13 +3262,15 @@ async fn http_network_fetch(
             context.state.cookie_jar.write().clear_storage(Some(&url));
             cookies_changed = true;
         }
-        if set_cookies_from_headers(
+        let (header_inserted, header_changes) = set_cookies_from_headers(
             &url,
             &response.headers,
             &context.state.cookie_jar,
             &cookie_context,
-        ) {
+        );
+        if header_inserted {
             cookies_changed = true;
+            context.state.notify_cookie_change(header_changes);
         }
         if cookies_changed {
             context.state.cookie_version.bump();

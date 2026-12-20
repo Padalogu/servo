@@ -607,6 +607,9 @@ impl Window {
 
     fn clear_js_runtime_common(&self) {
         self.stop_geolocation_watches();
+        if let Some(document) = self.document.get() {
+            document.release_all_wake_locks_on_teardown();
+        }
         self.as_global_scope()
             .remove_web_messaging_and_dedicated_workers_infra();
         self.current_state.set(WindowState::Zombie);

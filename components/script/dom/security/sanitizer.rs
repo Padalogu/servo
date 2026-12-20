@@ -210,22 +210,23 @@ impl Sanitizer {
 
     /// <https://html.spec.whatwg.org/multipage/#sanitize>
     pub(crate) fn sanitize(&self, cx: &mut JSContext, node: &Node, safe: bool) -> ErrorResult {
-        // Step 1. Let configuration be sanitizer's configuration.
-        {
-            let mut configuration = self.configuration.borrow_mut();
-
+        // Step 1. Let configuration be sanitizer's configuration (cloned when safe=true so the
+        // caller's Sanitizer instance remains immutable).
+        if safe {
+            let mut configuration = self.configuration.borrow().clone();
             // Step 2. Assert: configuration is valid.
             debug_assert!(configuration.is_valid());
-
             // Step 3. If safe is true, then remove unsafe from configuration.
-            if safe {
-                configuration.remove_unsafe();
-            }
+            configuration.remove_unsafe();
+            // Step 4. Run the inner sanitize steps given node and configuration.
+            inner_sanitize_steps(cx, node, &configuration)
+        } else {
+            let configuration = self.configuration.borrow();
+            // Step 2. Assert: configuration is valid.
+            debug_assert!(configuration.is_valid());
+            // Step 4. Run the inner sanitize steps given node and configuration.
+            inner_sanitize_steps(cx, node, &configuration)
         }
-
-        let configuration = self.configuration.borrow();
-        // Step 4. Run the inner sanitize steps given node and configuration.
-        inner_sanitize_steps(cx, node, &configuration)
     }
 }
 

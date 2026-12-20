@@ -25,7 +25,7 @@ use crate::dom::element::attributes::storage::AttrRef;
 use crate::dom::element::{AttributeMutation, Element};
 use crate::dom::node::focus::{FocusOutcome, FocusTrigger};
 use crate::dom::node::virtualmethods::VirtualMethods;
-use crate::dom::node::{Node, NodeTraits};
+use crate::dom::node::{Node, NodeDamage, NodeTraits};
 
 #[dom_struct]
 pub(crate) struct MathMLElement {
@@ -99,15 +99,28 @@ impl VirtualMethods for MathMLElement {
                 },
             }
         }
+        if element.local_name() == &local_name!("mtd") &&
+            matches!(
+                attr.local_name(),
+                &local_name!("columnspan") | &local_name!("rowspan")
+            )
+        {
+            self.upcast::<Node>().dirty(cx.no_gc(), NodeDamage::Other);
+        }
     }
 
     fn attribute_affects_presentational_hints(&self, attr: AttrRef<'_>) -> bool {
-        // TODO(tannal) Add `displaystyle` and `scriptlevel`.
         match attr.local_name() {
             &local_name!("mathcolor") |
             &local_name!("mathbackground") |
             &local_name!("mathsize") |
-            &local_name!("dir") => true,
+            &local_name!("dir") |
+            &local_name!("displaystyle") |
+            &local_name!("scriptlevel") |
+            &local_name!("width") |
+            &local_name!("height") |
+            &local_name!("depth") |
+            &local_name!("lspace") => true,
             _ => self
                 .super_type()
                 .unwrap()
@@ -190,6 +203,167 @@ impl<'dom> LayoutDom<'dom, MathMLElement> {
             longhands::direction::parse_declared,
             push,
         );
+
+        let element = self.upcast::<Element>();
+
+        // https://w3c.github.io/mathml-core/#dfn-displaystyle
+        if let Some(value) = element.get_attr_val_for_layout(&ns!(), &local_name!("displaystyle")) {
+            let css_value = if value.eq_ignore_ascii_case("true") {
+                Some("normal")
+            } else if value.eq_ignore_ascii_case("false") {
+                Some("compact")
+            } else {
+                None
+            };
+            if let Some(css_value) = css_value {
+                Self::parse_css_value(
+                    &parser_context,
+                    css_value,
+                    longhands::math_style::parse_declared,
+                    push,
+                );
+            }
+        }
+
+        // https://w3c.github.io/mathml-core/#dfn-scriptlevel
+        if let Some(value) = element.get_attr_val_for_layout(&ns!(), &local_name!("scriptlevel")) {
+            let trimmed = value.trim();
+            if let Some(rest) = trimmed.strip_prefix('+') {
+                if let Ok(delta) = rest.parse::<i32>() {
+                    Self::parse_css_value(
+                        &parser_context,
+                        &format!("add({delta})"),
+                        longhands::math_depth::parse_declared,
+                        push,
+                    );
+                }
+            } else if let Some(rest) = trimmed.strip_prefix('-') {
+                if let Ok(delta) = rest.parse::<i32>() {
+                    Self::parse_css_value(
+                        &parser_context,
+                        &format!("add(-{delta})"),
+                        longhands::math_depth::parse_declared,
+                        push,
+                    );
+                }
+            } else if let Ok(level) = trimmed.parse::<i32>() {
+                Self::parse_css_value(
+                    &parser_context,
+                    &level.to_string(),
+                    longhands::math_depth::parse_declared,
+                    push,
+                );
+            }
+        }
+
+        // Presentational hints for <mspace> and <mpadded> geometry attributes.
+        // Per MathML Core, percentage lengths on <mspace> / <mpadded> do not resolve against the
+        // CSS containing block, so ignore attributes containing '%'.
+        let local_name = element.local_name();
+        if matches!(local_name, &local_name!("mspace") | &local_name!("mpadded")) {
+            if let Some(w) = element
+                .get_attr_val_for_layout(&ns!(), &local_name!("width"))
+                .filter(|v| !v.contains('%'))
+            {
+                Self::parse_css_value(&parser_context, w, longhands::width::parse_declared, push);
+            }
+            let height_attr = element
+                .get_attr_val_for_layout(&ns!(), &local_name!("height"))
+                .filter(|v| !v.contains('%'));
+            let depth_attr = element
+                .get_attr_val_for_layout(&ns!(), &local_name!("depth"))
+                .filter(|v| !v.contains('%'));
+            match (height_attr, depth_attr) {
+                (Some(h), Some(d)) => {
+                    let combined = format!("calc({} + {})", h.trim(), d.trim());
+                    Self::parse_css_value(
+                        &parser_context,
+                        &combined,
+                        longhands::height::parse_declared,
+                        push,
+                    );
+                },
+                (Some(h), None) => {
+                    Self::parse_css_value(
+                        &parser_context,
+                        h,
+                        longhands::height::parse_declared,
+                        push,
+                    );
+                },
+                (None, Some(d)) => {
+                    Self::parse_css_value(
+                        &parser_context,
+                        d,
+                        longhands::height::parse_declared,
+                        push,
+                    );
+                },
+                (None, None) => {},
+            }
+            if local_name == &local_name!("mpadded") &&
+                let Some(lspace) = element
+                    .get_attr_val_for_layout(&ns!(), &local_name!("lspace"))
+                    .filter(|v| !v.contains('%'))
+            {
+                Self::parse_css_value(
+                    &parser_context,
+                    lspace,
+                    longhands::padding_left::parse_declared,
+                    push,
+                );
+            }
+        }
+    }
+
+    pub(crate) fn get_columnspan(self) -> Option<u32> {
+        let element = self.upcast::<Element>();
+        if element.local_name() != &local_name!("mtd") {
+            return None;
+        }
+        let raw = element.get_attr_val_for_layout(&ns!(), &local_name!("columnspan"))?;
+        let trimmed = raw.trim_matches(|c: char| matches!(c, '\t' | '\n' | '\x0C' | '\r' | ' '));
+        if trimmed.is_empty() || !trimmed.bytes().all(|b| b.is_ascii_digit()) {
+            return None;
+        }
+        let value = trimmed.parse::<u32>().unwrap_or(1000);
+        if value == 0 {
+            return None;
+        }
+        Some(value.clamp(1, 1000))
+    }
+
+    pub(crate) fn get_rowspan(self) -> Option<u32> {
+        let element = self.upcast::<Element>();
+        if element.local_name() != &local_name!("mtd") {
+            return None;
+        }
+        let raw = element.get_attr_val_for_layout(&ns!(), &local_name!("rowspan"))?;
+        let trimmed = raw.trim_matches(|c: char| matches!(c, '\t' | '\n' | '\x0C' | '\r' | ' '));
+        if trimmed.is_empty() || !trimmed.bytes().all(|b| b.is_ascii_digit()) {
+            return None;
+        }
+        let value = trimmed.parse::<u32>().unwrap_or(65534);
+        Some(value.clamp(0, 65534))
+    }
+
+    fn parse_css_value<F>(
+        parser_context: &ParserContext,
+        value: &str,
+        parse: F,
+        push: &mut impl FnMut(PropertyDeclaration),
+    ) where
+        F: for<'i> FnOnce(
+            &ParserContext,
+            &mut cssparser::Parser<'i>,
+        ) -> Result<PropertyDeclaration, style_traits::ParseError>,
+    {
+        let mut parser = cssparser::Parser::new(value);
+        if let Ok(property) =
+            parser.parse_entirely(|parse_input| parse(parser_context, parse_input))
+        {
+            push(property);
+        }
     }
 
     fn parse_mathml_attribute<F>(

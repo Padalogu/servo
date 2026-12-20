@@ -147,6 +147,9 @@ static QUIRKS_MODE_CSS: &[u8] = include_bytes!("./stylesheets/quirks-mode.css");
 /// A CSS file to style documents that use the ISO-8859-8 encoding.
 static ISO_8859_8_CSS: &[u8] = include_bytes!("./stylesheets/iso-8859-8.css");
 
+/// A CSS file to style MathML Core elements when `mathml_core_enabled` is active.
+static MATHML_CSS: &[u8] = include_bytes!("./stylesheets/mathml.css");
+
 /// Information needed by layout.
 pub struct LayoutThread {
     /// The ID of the pipeline that we belong to.
@@ -1557,6 +1560,7 @@ impl LayoutThread {
         document: ServoDangerousStyleDocument<'dom>,
         guards: &StylesheetGuards,
         ua_stylesheets: &UserAgentStylesheets,
+        mathml_stylesheet: Option<DocumentStyleSheet>,
     ) -> StylistStylesheetUpdate {
         let need_user_agent_stylesheet_addition = !self.have_added_user_agent_stylesheets;
         if need_user_agent_stylesheet_addition {
@@ -1589,6 +1593,10 @@ impl LayoutThread {
                     ua_stylesheets.quirks_mode_stylesheet.clone(),
                     guards.ua_or_user,
                 );
+            }
+            if let Some(mathml_stylesheet) = mathml_stylesheet {
+                self.stylist
+                    .append_stylesheet(mathml_stylesheet, guards.ua_or_user);
             }
             self.have_added_user_agent_stylesheets = true;
         }
@@ -1685,11 +1693,14 @@ impl LayoutThread {
                 author: &shared_locks.author.read(),
                 ua_or_user: &shared_locks.ua_or_user.read(),
             };
+            let mathml_stylesheet = pref!(mathml_core_enabled)
+                .then(|| get_mathml_ua_stylesheet(&shared_locks.ua_or_user));
             let stylist_update = self.prepare_stylist_for_reflow(
                 reflow_request,
                 document,
                 &guards,
                 &user_agent_stylesheets,
+                mathml_stylesheet,
             );
             stylist_update
                 .invalidation_set
@@ -2698,6 +2709,33 @@ fn get_ua_stylesheets(shared_lock: &SharedRwLock) -> Rc<UserAgentStylesheets> {
                 })
             })
             .clone()
+    })
+}
+
+/// Returns the lazily-parsed MathML Core user-agent stylesheet (parsed only once
+/// `mathml_core_enabled` and `layout.css.math-properties.enabled` are active).
+fn get_mathml_ua_stylesheet(shared_lock: &SharedRwLock) -> DocumentStyleSheet {
+    thread_local! {
+        static MATHML_UA_STYLESHEET: OnceCell<DocumentStyleSheet> = const { OnceCell::new() };
+    }
+    MATHML_UA_STYLESHEET.with(|cell| {
+        cell.get_or_init(|| {
+            let url = Url::parse("chrome://resources/mathml.css")
+                .expect("Could not parse user stylesheet URL: mathml.css");
+            DocumentStyleSheet::new(ServoArc::new(Stylesheet::from_bytes(
+                MATHML_CSS,
+                url.into(),
+                None,
+                None,
+                Origin::UserAgent,
+                ServoArc::new(shared_lock.wrap(MediaList::empty())),
+                shared_lock.clone(),
+                None,
+                None,
+                QuirksMode::NoQuirks,
+            )))
+        })
+        .clone()
     })
 }
 

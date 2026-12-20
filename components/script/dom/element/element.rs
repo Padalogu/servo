@@ -1787,12 +1787,20 @@ impl<'dom> LayoutDom<'dom, Element> {
         // Don't panic since `display` can cause this to be called on arbitrary elements.
         self.downcast::<HTMLTableCellElement>()
             .and_then(|element| element.get_colspan())
+            .or_else(|| {
+                self.downcast::<MathMLElement>()
+                    .and_then(|element| element.get_columnspan())
+            })
     }
 
     pub(crate) fn get_rowspan(self) -> Option<u32> {
         // Don't panic since `display` can cause this to be called on arbitrary elements.
         self.downcast::<HTMLTableCellElement>()
             .and_then(|element| element.get_rowspan())
+            .or_else(|| {
+                self.downcast::<MathMLElement>()
+                    .and_then(|element| element.get_rowspan())
+            })
     }
 
     #[inline]

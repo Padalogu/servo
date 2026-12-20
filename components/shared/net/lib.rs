@@ -1466,8 +1466,8 @@ pub enum CookieSource {
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
 pub struct CookieChange {
-    changed: Vec<Serde<Cookie<'static>>>,
-    deleted: Vec<Serde<Cookie<'static>>>,
+    pub changed: Vec<Serde<Cookie<'static>>>,
+    pub deleted: Vec<Serde<Cookie<'static>>>,
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize)]

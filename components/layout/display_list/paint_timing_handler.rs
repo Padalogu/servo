@@ -159,7 +159,11 @@ pub(crate) struct PaintTimingHandler {
     previously_reported_paints: PaintTimingReport,
     /// Counter for generating unique LCP candidate UUIDs.
     lcp_next_uuid: u64,
-    /// The LCP candidate, it may be a image or text.
+    /// Persistent size/dimensions of the document's current LCP candidate across frames.
+    current_lcp_size: f32,
+    current_lcp_width: f32,
+    current_lcp_height: f32,
+    /// The new LCP candidate emitted for the current display list build, if any.
     lcp_candidate: Option<LCPCandidate>,
     /// The set of image nodes that have been reported as LCP candidates.
     reported_image_nodes: HashSet<OpaqueNode>,
@@ -191,6 +195,9 @@ impl PaintTimingHandler {
             is_document_contentful: false,
             previously_reported_paints: PaintTimingReport::default(),
             lcp_next_uuid: 0,
+            current_lcp_size: 0.0,
+            current_lcp_width: 0.0,
+            current_lcp_height: 0.0,
             lcp_candidate: None,
             viewport_rect: LayoutRect::from_size(viewport_size),
             reported_image_nodes: HashSet::new(),
@@ -402,10 +409,10 @@ impl PaintTimingHandler {
         // Step 1. Let currentSize be currentCandidate’s size if
         // currentCandidate is not null or 0 otherwise.
         // Step 2. Let largestSize be currentSize.
-        let mut largest_size = self
-            .lcp_candidate
-            .as_ref()
-            .map_or(0.0, |candidate| candidate.area as f32);
+        let current_size = self.current_lcp_size;
+        let mut largest_size = current_size;
+        let mut new_width = 0.0f32;
+        let mut new_height = 0.0f32;
 
         // Step 3. Let newCandidate be null.
         let mut new_candidate = None;
@@ -446,6 +453,8 @@ impl PaintTimingHandler {
 
             // Step 4.7. Set largestSize to result’s size.
             largest_size = result;
+            new_width = intersection_rect.width();
+            new_height = intersection_rect.height();
 
             // Step 4.8. Set newCandidate to be a new largest contentful paint candidate ...
             let uuid = self.lcp_next_uuid;
@@ -504,6 +513,8 @@ impl PaintTimingHandler {
 
             // Step 5.7. Set largestSize to result’s size.
             largest_size = result;
+            new_width = intersection_rect.width();
+            new_height = intersection_rect.height();
 
             // Step 5.8. Set newCandidate to be a new largest contentful paint candidate ...
             let uuid = self.lcp_next_uuid;
@@ -517,10 +528,23 @@ impl PaintTimingHandler {
             ));
         }
 
-        // TODO Step 6. If newCandidate is not null and currentSize is greater than 0:
-        // TODO Step 6.1. If newCandidate’s width minus currentCandidate’s
-        // width is less than or equal to 3, and newCandidate’s height minus
-        // currentCandidate’s height is less than or equal to 3, return null.
+        // Step 6. If newCandidate is not null and currentSize is greater than 0:
+        // Step 6.1. If newCandidate’s width minus currentCandidate’s width is less than or equal
+        // to 3, and newCandidate’s height minus currentCandidate’s height is less than or equal
+        // to 3, return null.
+        if new_candidate.is_some() &&
+            current_size > 0.0 &&
+            (new_width - self.current_lcp_width) <= 3.0 &&
+            (new_height - self.current_lcp_height) <= 3.0
+        {
+            return None;
+        }
+
+        if new_candidate.is_some() {
+            self.current_lcp_size = largest_size;
+            self.current_lcp_width = new_width;
+            self.current_lcp_height = new_height;
+        }
 
         // Step 7. Return newCandidate.
         new_candidate
@@ -537,6 +561,7 @@ impl PaintTimingHandler {
         // Step 2. If either of window’s has dispatched scroll event or has
         // dispatched input event is true, return.
         if halt_lcp {
+            self.lcp_candidate = None;
             return;
         }
 

@@ -518,6 +518,9 @@ pub struct Constellation<STF, SWF> {
     /// only when this transitions 0→1 (acquire) or N→0 (release).
     screen_wake_lock_count: u32,
 
+    /// Per-pipeline screen wake lock counts so exiting/crashing pipelines never leak OS wake locks.
+    screen_wake_locks_by_pipeline: HashMap<PipelineId, u32>,
+
     /// Provider for OS-level screen wake lock acquisition and release.
     wake_lock_provider: Box<dyn WakeLockDelegate>,
 
@@ -773,6 +776,7 @@ where
                     hard_fail,
                     active_media_session: None,
                     screen_wake_lock_count: 0,
+                    screen_wake_locks_by_pipeline: HashMap::new(),
                     wake_lock_provider: state.wake_lock_provider,
                     #[cfg(feature = "multiprocess")]
                     broken_image_icon_data: broken_image_icon_data.clone(),
@@ -2242,6 +2246,10 @@ where
             },
             ScriptToConstellationMessage::AcquireWakeLock(type_) => match type_ {
                 WakeLockType::Screen => {
+                    *self
+                        .screen_wake_locks_by_pipeline
+                        .entry(source_pipeline_id)
+                        .or_insert(0) += 1;
                     self.screen_wake_lock_count += 1;
                     if self.screen_wake_lock_count == 1 &&
                         let Err(e) = self.wake_lock_provider.acquire(type_)
@@ -2252,11 +2260,22 @@ where
             },
             ScriptToConstellationMessage::ReleaseWakeLock(type_) => match type_ {
                 WakeLockType::Screen => {
-                    self.screen_wake_lock_count = self.screen_wake_lock_count.saturating_sub(1);
-                    if self.screen_wake_lock_count == 0 &&
-                        let Err(e) = self.wake_lock_provider.release(type_)
+                    if let Some(count) = self
+                        .screen_wake_locks_by_pipeline
+                        .get_mut(&source_pipeline_id)
                     {
-                        warn!("Failed to release screen wake lock: {e}");
+                        *count = count.saturating_sub(1);
+                        if *count == 0 {
+                            self.screen_wake_locks_by_pipeline
+                                .remove(&source_pipeline_id);
+                        }
+                        self.screen_wake_lock_count =
+                            self.screen_wake_lock_count.saturating_sub(1);
+                        if self.screen_wake_lock_count == 0 &&
+                            let Err(e) = self.wake_lock_provider.release(type_)
+                        {
+                            warn!("Failed to release screen wake lock: {e}");
+                        }
                     }
                 },
             },
@@ -3182,6 +3201,18 @@ where
     fn handle_pipeline_exited(&mut self, pipeline_id: PipelineId, exit_source: PipelineExitSource) {
         debug!("{}: Exited", pipeline_id);
         self.remove_worker_animation_frame_providers_for_pipeline(pipeline_id);
+        if let Some(leaked_locks) = self.screen_wake_locks_by_pipeline.remove(&pipeline_id) &&
+            leaked_locks > 0
+        {
+            let prev = self.screen_wake_lock_count;
+            self.screen_wake_lock_count = self.screen_wake_lock_count.saturating_sub(leaked_locks);
+            if prev > 0 &&
+                self.screen_wake_lock_count == 0 &&
+                let Err(e) = self.wake_lock_provider.release(WakeLockType::Screen)
+            {
+                warn!("Failed to release screen wake lock on pipeline exit: {e}");
+            }
+        }
 
         let Some(pipeline) = self.pipelines.remove(&pipeline_id) else {
             return;

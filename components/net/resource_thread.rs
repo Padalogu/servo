@@ -43,8 +43,8 @@ use rustls_pki_types::CertificateDer;
 use rustls_pki_types::pem::PemObject;
 use serde::{Deserialize, Serialize};
 use servo_base::generic_channel::{
-    self, CallbackSetter, GenericCallback, GenericReceiver, GenericReceiverSet,
-    GenericSelectionResult, GenericSender,
+    self, CallbackSetter, GenericReceiver, GenericReceiverSet, GenericSelectionResult,
+    GenericSender,
 };
 use servo_base::id::CookieStoreId;
 use servo_url::{ImmutableOrigin, ServoUrl};
@@ -212,7 +212,6 @@ pub fn new_core_resource_thread_with_cookie_versions(
                 ca_certificates,
                 ignore_certificate_errors,
                 cancellation_listeners: Default::default(),
-                cookie_listeners: Default::default(),
             };
 
             mem_profiler_chan.run_with_memory_reporting(
@@ -244,7 +243,6 @@ struct ResourceChannelManager {
     ca_certificates: CACertificates<'static>,
     ignore_certificate_errors: bool,
     cancellation_listeners: FxHashMap<RequestId, Weak<CancellationListener>>,
-    cookie_listeners: FxHashMap<CookieStoreId, GenericCallback<CookieAsyncResponse>>,
 }
 
 /// This returns a tuple HttpState and a private HttpState.
@@ -287,6 +285,7 @@ fn create_http_states(
         host_gates: Default::default(),
         config_dir: config_dir.map(Path::to_path_buf),
         cookie_persist_scheduled: Default::default(),
+        cookie_listeners: Default::default(),
     };
 
     let override_manager = CertificateErrorOverrideManager::new();
@@ -308,6 +307,7 @@ fn create_http_states(
         host_gates: Default::default(),
         config_dir: None,
         cookie_persist_scheduled: Default::default(),
+        cookie_listeners: Default::default(),
     };
 
     (Arc::new(http_state), Arc::new(private_http_state))
@@ -454,8 +454,14 @@ impl ResourceChannelManager {
         cancellation_listener
     }
 
-    fn send_cookie_response(&self, store_id: CookieStoreId, data: CookieData) {
-        let Some(sender) = self.cookie_listeners.get(&store_id) else {
+    fn send_cookie_response(
+        &self,
+        http_state: &Arc<HttpState>,
+        store_id: CookieStoreId,
+        data: CookieData,
+    ) {
+        let listeners = http_state.cookie_listeners.read();
+        let Some((_, sender)) = listeners.get(&store_id) else {
             warn!(
                 "Async cookie request made for store id that is non-existent {:?}",
                 store_id
@@ -559,13 +565,21 @@ impl ResourceChannelManager {
                 return true;
             },
             CoreResourceMsg::DeleteCookieAsync(cookie_store_id, url, name) => {
-                http_state
+                let deleted = http_state
                     .cookie_jar
                     .write()
-                    .delete_cookie_with_name(&url, name);
+                    .delete_cookie_with_name_for_source(&url, name, CookieSource::NonHTTP);
                 http_state.cookie_version.bump();
                 http_state.schedule_cookie_jar_persist();
-                self.send_cookie_response(cookie_store_id, CookieData::Delete(Ok(())));
+                http_state.notify_cookie_change(crate::cookie_storage::CookiePushChange {
+                    changed: Vec::new(),
+                    deleted,
+                });
+                self.send_cookie_response(
+                    http_state,
+                    cookie_store_id,
+                    CookieData::Delete(Ok(())),
+                );
             },
             CoreResourceMsg::FetchRedirect(request_builder, res_init, sender) => {
                 let cancellation_listener =
@@ -688,7 +702,7 @@ impl ResourceChannelManager {
                     http_state,
                 );
                 http_state.schedule_cookie_jar_persist();
-                self.send_cookie_response(cookie_store_id, CookieData::Set(Ok(())));
+                self.send_cookie_response(http_state, cookie_store_id, CookieData::Set(Ok(())));
             },
             CoreResourceMsg::GetCookieStringForUrl(url, consumer, source) => {
                 let mut cookie_jar = http_state.cookie_jar.write();
@@ -734,7 +748,8 @@ impl ResourceChannelManager {
                     .into_iter()
                     .map(Serde)
                     .next();
-                self.send_cookie_response(cookie_store_id, CookieData::Get(cookie));
+                drop(cookie_jar);
+                self.send_cookie_response(http_state, cookie_store_id, CookieData::Get(cookie));
             },
             CoreResourceMsg::GetAllCookieDataForUrlAsync(cookie_store_id, url, name) => {
                 let mut cookie_jar = http_state.cookie_jar.write();
@@ -744,7 +759,8 @@ impl ResourceChannelManager {
                     .into_iter()
                     .map(Serde)
                     .collect();
-                self.send_cookie_response(cookie_store_id, CookieData::GetAll(cookies));
+                drop(cookie_jar);
+                self.send_cookie_response(http_state, cookie_store_id, CookieData::GetAll(cookies));
             },
             CoreResourceMsg::EmbedderGetCookiesForUrl(operation_id, url, source) => {
                 let mut cookie_jar = http_state.cookie_jar.write();
@@ -792,12 +808,14 @@ impl ResourceChannelManager {
                         operation_id,
                     ));
             },
-            CoreResourceMsg::NewCookieListener(cookie_store_id, callback, _url) => {
-                // TODO: Use the URL for setting up the actual monitoring
-                self.cookie_listeners.insert(cookie_store_id, callback);
+            CoreResourceMsg::NewCookieListener(cookie_store_id, callback, url) => {
+                http_state
+                    .cookie_listeners
+                    .write()
+                    .insert(cookie_store_id, (url, callback));
             },
             CoreResourceMsg::RemoveCookieListener(cookie_store_id) => {
-                self.cookie_listeners.remove(&cookie_store_id);
+                http_state.cookie_listeners.write().remove(&cookie_store_id);
             },
             CoreResourceMsg::NetworkMediator(mediator_chan, origin) => {
                 self.resource_manager
@@ -984,9 +1002,12 @@ impl CoreResourceManager {
         if let Some(cookie) =
             ServoCookie::new_wrapped_with_context(cookie, request, source, cookie_context)
         {
-            let mut cookie_jar = http_state.cookie_jar.write();
-            cookie_jar.push(cookie, request, source);
+            let change = {
+                let mut cookie_jar = http_state.cookie_jar.write();
+                cookie_jar.push_with_change(cookie, request, source)
+            };
             http_state.cookie_version.bump();
+            http_state.notify_cookie_change(change);
         }
     }
 
