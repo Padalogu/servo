@@ -1369,11 +1369,11 @@ fn test_synthetic_r8_mask_cache_hit_lru_eviction_and_clear() {
             .get_or_create_r8_mask_image_key(999, DeviceIntSize::new(2, 2), &[1, 2, 3])
             .is_none()
     );
-    assert!(cache.get_r8_mask_image_key(100).is_none());
+    assert!(cache.get_r8_mask_image_key(1000).is_none());
 
     // First insert uploads an R8 texture with expected descriptor and bytes.
     let key_100 = cache
-        .get_or_create_r8_mask_image_key(100, DeviceIntSize::new(2, 2), &[10, 20, 30, 40])
+        .get_or_create_r8_mask_image_key(1000, DeviceIntSize::new(2, 2), &[10, 20, 30, 40])
         .expect("Expected synthetic R8 mask key");
     let (uploaded_key, descriptor, uploaded_bytes) = add_receiver
         .recv_timeout(Duration::from_secs(1))
@@ -1386,19 +1386,20 @@ fn test_synthetic_r8_mask_cache_hit_lru_eviction_and_clear() {
     assert_eq!(uploaded_bytes, vec![10, 20, 30, 40]);
 
     // Cache hits via both lookup helpers reuse key_100 without re-uploading.
-    assert_eq!(cache.get_r8_mask_image_key(100), Some(key_100));
+    assert_eq!(cache.get_r8_mask_image_key(1000), Some(key_100));
     assert_eq!(
-        cache.get_or_create_r8_mask_image_key(100, DeviceIntSize::new(2, 2), &[10, 20, 30, 40]),
+        cache.get_or_create_r8_mask_image_key(1000, DeviceIntSize::new(2, 2), &[10, 20, 30, 40]),
         Some(key_100)
     );
     assert!(add_receiver.try_recv().is_err());
 
-    // Fill remaining 63 slots (total 64); no eviction should occur yet.
-    let mut keys = Vec::with_capacity(64);
-    keys.push((100u64, key_100));
-    for i in 1u64..=63 {
+    // Fill remaining 511 slots (total 512); no eviction should occur yet.
+    const SYNTHETIC_MASK_CAP: u64 = 512;
+    let mut keys = Vec::with_capacity(SYNTHETIC_MASK_CAP as usize);
+    keys.push((1000u64, key_100));
+    for i in 1u64..SYNTHETIC_MASK_CAP {
         let key = cache
-            .get_or_create_r8_mask_image_key(i, DeviceIntSize::new(1, 1), &[i as u8])
+            .get_or_create_r8_mask_image_key(i, DeviceIntSize::new(1, 1), &[(i % 256) as u8])
             .expect("Expected synthetic R8 mask key within cap");
         let _ = add_receiver
             .recv_timeout(Duration::from_secs(1))
@@ -1407,12 +1408,16 @@ fn test_synthetic_r8_mask_cache_hit_lru_eviction_and_clear() {
     }
     assert!(delete_receiver.try_recv().is_err());
 
-    // Touch cache_key 100 so cache_key 1 becomes the least-recently-used entry.
-    assert_eq!(cache.get_r8_mask_image_key(100), Some(key_100));
+    // Touch cache_key 1000 so cache_key 1 becomes the least-recently-used entry.
+    assert_eq!(cache.get_r8_mask_image_key(1000), Some(key_100));
 
-    // Inserting entry #65 evicts the oldest entry (cache_key 1).
-    let key_64 = cache
-        .get_or_create_r8_mask_image_key(64, DeviceIntSize::new(1, 1), &[64])
+    // Inserting entry #513 evicts the oldest entry (cache_key 1).
+    let key_overflow = cache
+        .get_or_create_r8_mask_image_key(
+            SYNTHETIC_MASK_CAP,
+            DeviceIntSize::new(1, 1),
+            &[64],
+        )
         .expect("Expected synthetic R8 mask key on eviction");
     let _ = add_receiver
         .recv_timeout(Duration::from_secs(1))
@@ -1424,20 +1429,178 @@ fn test_synthetic_r8_mask_cache_hit_lru_eviction_and_clear() {
     assert_eq!(evicted_key, keys[1].1);
     assert!(delete_receiver.try_recv().is_err());
     assert!(cache.get_r8_mask_image_key(1).is_none());
-    assert_eq!(cache.get_r8_mask_image_key(100), Some(key_100));
-    assert_eq!(cache.get_r8_mask_image_key(64), Some(key_64));
+    assert_eq!(cache.get_r8_mask_image_key(1000), Some(key_100));
+    assert_eq!(
+        cache.get_r8_mask_image_key(SYNTHETIC_MASK_CAP),
+        Some(key_overflow)
+    );
 
-    // clear() deletes all remaining 64 cached entries.
+    // clear() deletes all remaining 512 cached entries.
     cache.clear();
     let mut deleted = Vec::new();
     while let Ok(key) = delete_receiver.recv_timeout(Duration::from_millis(200)) {
         deleted.push(key);
     }
-    assert_eq!(deleted.len(), 64);
+    assert_eq!(deleted.len(), SYNTHETIC_MASK_CAP as usize);
     assert!(deleted.contains(&key_100));
-    assert!(deleted.contains(&key_64));
-    assert!(cache.get_r8_mask_image_key(100).is_none());
-    assert!(cache.get_r8_mask_image_key(64).is_none());
+    assert!(deleted.contains(&key_overflow));
+    assert!(cache.get_r8_mask_image_key(1000).is_none());
+    assert!(cache.get_r8_mask_image_key(SYNTHETIC_MASK_CAP).is_none());
+}
+
+#[test]
+fn test_lru_decoded_byte_cap_preserves_live_referenced_images_until_dropped() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    // test.jpeg is 320x427 RGBA8 = 546,560 bytes; 1,100,000 fits 2 images and overflows on 3rd.
+    let (cache, key_receiver, delete_receiver) = create_test_image_cache_with_cap(1_100_000);
+    let cache_dyn: Arc<dyn ImageCache> = cache.clone();
+    let origin = mock_origin();
+
+    let url1 = ServoUrl::parse("http://example.com/live-1.jpeg").unwrap();
+    let url2 = ServoUrl::parse("http://example.com/unreferenced-2.jpeg").unwrap();
+    let url3 = ServoUrl::parse("http://example.com/live-3.jpeg").unwrap();
+    let url4 = ServoUrl::parse("http://example.com/live-4.jpeg").unwrap();
+    let url5 = ServoUrl::parse("http://example.com/trigger-evict-5.jpeg").unwrap();
+
+    let (single_bytes, key1) = load_jpeg_into_cache(&cache_dyn, &key_receiver, &url1, &origin);
+    // Simulate a live DOM/Layout reference keeping Arc<RasterImage> alive (strong_count > 1).
+    let live_dom_ref_1 = cache
+        .get_image(url1.clone(), origin.clone(), None)
+        .expect("url1 should be cached");
+
+    // Load url2 (unreferenced after load) and touch nothing; url1 is older in LRU order,
+    // so without live-reference protection url1 would be evicted first.
+    let (_bytes2, key2) = load_jpeg_into_cache(&cache_dyn, &key_receiver, &url2, &origin);
+
+    // Loading url3 exceeds cap: url1 MUST be preserved (strong_count > 1), so url2 is evicted.
+    let (_bytes3, _key3) = load_jpeg_into_cache(&cache_dyn, &key_receiver, &url3, &origin);
+    let live_dom_ref_3 = cache
+        .get_image(url3.clone(), origin.clone(), None)
+        .expect("url3 should be cached");
+
+    let deleted_key = delete_receiver
+        .recv_timeout(Duration::from_secs(1))
+        .expect("Expected DeleteImage for unreferenced url2");
+    assert_eq!(deleted_key, key2);
+    assert!(delete_receiver.try_recv().is_err());
+    assert!(cache.get_image(url1.clone(), origin.clone(), None).is_some());
+    assert!(cache.get_image(url2, origin.clone(), None).is_none());
+
+    // Loading url4 while BOTH url1 and url3 are still referenced by the DOM must NOT evict
+    // either live image or emit DeleteImage for them.
+    let (_bytes4, _key4) = load_jpeg_into_cache(&cache_dyn, &key_receiver, &url4, &origin);
+    let live_dom_ref_4 = cache
+        .get_image(url4.clone(), origin.clone(), None)
+        .expect("url4 should be cached");
+    assert!(
+        delete_receiver.try_recv().is_err(),
+        "Live DOM-referenced images must never receive DeleteImage during LRU eviction"
+    );
+    assert_eq!(cache.decoded_bytes(), single_bytes * 3);
+
+    // Once the DOM drops its reference to url1 (strong_count returns to 1), url1 becomes
+    // eligible for LRU eviction again without leaking GPU textures or memory.
+    drop(live_dom_ref_1);
+    let (_bytes5, _key5) = load_jpeg_into_cache(&cache_dyn, &key_receiver, &url5, &origin);
+    let deleted_after_drop = delete_receiver
+        .recv_timeout(Duration::from_secs(1))
+        .expect("Expected DeleteImage for url1 once live DOM reference was dropped");
+    assert_eq!(deleted_after_drop, key1);
+    assert!(delete_receiver.try_recv().is_err());
+    assert!(cache.get_image(url1, origin.clone(), None).is_none());
+    assert!(cache.get_image(url3, origin.clone(), None).is_some());
+    assert!(cache.get_image(url4, origin.clone(), None).is_some());
+    drop(live_dom_ref_3);
+    drop(live_dom_ref_4);
+
+    // Verify the same live-reference preservation for rasterized vector (SVG) images.
+    let (svg_cache, svg_key_rx, svg_del_rx) = create_test_image_cache_with_cap(150_000);
+    let svg_cache_dyn: Arc<dyn ImageCache> = svg_cache.clone();
+    let svg_url = ServoUrl::parse("http://example.com/header-icon.svg").unwrap();
+    let svg_load_id = match svg_cache.get_cached_image_status(svg_url.clone(), &origin, None) {
+        ImageCacheResult::ReadyForRequest(id) => id,
+        _ => panic!("Expected ReadyForRequest for SVG"),
+    };
+    svg_cache.notify_pending_response(
+        svg_load_id,
+        FetchResponseMsg::ProcessResponse(
+            create_request_id(),
+            Ok(create_test_metadata(Some(mime::IMAGE_SVG))),
+        ),
+    );
+    svg_cache.notify_pending_response(
+        svg_load_id,
+        FetchResponseMsg::ProcessResponseChunk(create_request_id(), svg_image_bytes().into()),
+    );
+    svg_cache.notify_pending_response(
+        svg_load_id,
+        FetchResponseMsg::ProcessResponseEOF(create_request_id(), Ok(()), create_timing()),
+    );
+    let vec_img = loop {
+        handle_pending_key_requests(&svg_cache_dyn, &svg_key_rx);
+        std::thread::sleep(Duration::from_millis(10));
+        if let ImageCacheResult::Available(ImageOrMetadataAvailable::ImageAvailable {
+            image: net_traits::image_cache::Image::Vector(vec_img),
+            ..
+        }) = svg_cache.get_cached_image_status(svg_url.clone(), &origin, None)
+        {
+            break vec_img;
+        }
+    };
+
+    let rasterize_svg = |size: webrender_api::units::DeviceIntSize| -> pixels::RasterImage {
+        let notified = Arc::new(AtomicBool::new(false));
+        let notified_clone = notified.clone();
+        assert!(matches!(
+            svg_cache.rasterize_vector_image(vec_img.id, size, None),
+            RasterizationResult::PendingRasterization
+        ));
+        svg_cache.add_rasterization_complete_listener(
+            TEST_PIPELINE_ID,
+            vec_img.id,
+            size,
+            Box::new(move |msg| {
+                if let ImageCacheResponseMessage::VectorImageRasterizationComplete(_) = msg {
+                    notified_clone.store(true, Ordering::SeqCst);
+                }
+            }),
+        );
+        while !notified.load(Ordering::SeqCst) {
+            handle_pending_key_requests(&svg_cache_dyn, &svg_key_rx);
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        match svg_cache.rasterize_vector_image(vec_img.id, size, None) {
+            RasterizationResult::Image(img) => img,
+            other => panic!("Expected RasterizationResult::Image for {size:?}, got {other:?}"),
+        }
+    };
+
+    let size_100 = webrender_api::units::DeviceIntSize::new(100, 100);
+    let size_120 = webrender_api::units::DeviceIntSize::new(120, 120);
+    let size_150 = webrender_api::units::DeviceIntSize::new(150, 150);
+    let size_160 = webrender_api::units::DeviceIntSize::new(160, 160);
+
+    // Hold a live RasterImage reference for 100x100 (oldest entry in LRU order).
+    let live_svg_100 = rasterize_svg(size_100);
+    let key_100 = live_svg_100.id.expect("100x100 key");
+    let key_120 = rasterize_svg(size_120).id.expect("120x120 key");
+
+    // 150x150 overflows 150,000 B: 100x100 is live so 120x120 must be evicted instead.
+    let _live_svg_150 = rasterize_svg(size_150);
+    let deleted_svg_key = svg_del_rx
+        .recv_timeout(Duration::from_secs(1))
+        .expect("Expected DeleteImage for unreferenced 120x120 SVG");
+    assert_eq!(deleted_svg_key, key_120);
+    assert!(svg_del_rx.try_recv().is_err());
+
+    // Dropping live_svg_100 restores its eligibility for LRU eviction on the next overflow.
+    drop(live_svg_100);
+    let _img_160 = rasterize_svg(size_160);
+    let deleted_100_key = svg_del_rx
+        .recv_timeout(Duration::from_secs(1))
+        .expect("Expected DeleteImage for 100x100 SVG after live reference dropped");
+    assert_eq!(deleted_100_key, key_100);
 }
 
 #[test]

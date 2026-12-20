@@ -78,10 +78,10 @@ const FALLBACK_RIPPY: &[u8] = include_bytes!("resources/rippy.png");
 const MAX_SVG_PIXMAP_DIMENSION: u32 = 5000;
 
 /// Maximum total decoded bitmap bytes retained per [`ImageCacheStore`] before LRU eviction.
-const MAX_DECODED_IMAGE_CACHE_BYTES: usize = 128 * 1024 * 1024;
+const MAX_DECODED_IMAGE_CACHE_BYTES: usize = 256 * 1024 * 1024;
 
 /// Maximum number of synthetic `R8` mask textures retained per [`ImageCacheStore`].
-const MAX_SYNTHETIC_R8_MASK_CACHE_ENTRIES: usize = 64;
+const MAX_SYNTHETIC_R8_MASK_CACHE_ENTRIES: usize = 512;
 
 //
 // TODO(gw): Remaining work on image cache:
@@ -1062,7 +1062,9 @@ impl ImageCacheStore {
                     return None;
                 }
                 match &load.image_response {
-                    ImageResponse::Loaded(Image::Raster(image), _) if !image.should_animate() => {
+                    ImageResponse::Loaded(Image::Raster(image), _)
+                        if !image.should_animate() && Arc::strong_count(image) <= 1 =>
+                    {
                         Some((
                             load.last_used_seq,
                             LruEvictionCandidate::Completed(key.clone()),
@@ -1085,11 +1087,9 @@ impl ImageCacheStore {
                         ) {
                             return None;
                         }
-                        if task
-                            .result
-                            .as_ref()
-                            .is_some_and(|image| !image.should_animate())
-                        {
+                        if task.result.as_ref().is_some_and(|image| {
+                            !image.should_animate() && Arc::strong_count(&image.bytes) <= 1
+                        }) {
                             Some((
                                 task.last_used_seq,
                                 LruEvictionCandidate::RasterizedSvg(image_id, size),

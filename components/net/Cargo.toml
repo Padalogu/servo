@@ -112,3 +112,7 @@ workspace = true
 [[test]]
 name = "main"
 path = "tests/main.rs"
+
+[[test]]
+name = "image_cache"
+path = "tests/image_cache_runner.rs"

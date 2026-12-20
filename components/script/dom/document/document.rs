@@ -1258,8 +1258,7 @@ impl Document {
         }
 
         let Some(old_dirty_root) = self.dirty_root.get() else {
-            node.set_flag(NodeFlags::HAS_DIRTY_DESCENDANTS, true);
-            self.set_dirty_root(no_gc, Some(element));
+            self.set_initial_dirty_root(no_gc, element);
             return;
         };
 
@@ -1306,9 +1305,14 @@ impl Document {
         let Some(new_dirty_root) = common_element_ancestor else {
             let new_dirty_root = self.GetDocumentElement();
             if let Some(new_dirty_root) = new_dirty_root.as_ref() {
-                new_dirty_root
-                    .upcast::<Node>()
-                    .set_flag(NodeFlags::HAS_DIRTY_DESCENDANTS, true);
+                let root_node = new_dirty_root.upcast::<Node>();
+                root_node.set_flag(NodeFlags::HAS_DIRTY_DESCENDANTS, true);
+                for ancestor in root_node
+                    .inclusive_ancestors_in_flat_tree_unrooted(no_gc)
+                    .skip(1)
+                {
+                    ancestor.set_flag(NodeFlags::HAS_DIRTY_DESCENDANTS, false);
+                }
             }
             self.set_dirty_root(no_gc, new_dirty_root.as_deref());
             return;
@@ -1350,8 +1354,7 @@ impl Document {
         }
 
         let Some(old_dirty_root) = self.dirty_root.get() else {
-            node.set_flag(NodeFlags::HAS_DIRTY_DESCENDANTS, true);
-            self.set_dirty_root(no_gc, Some(element));
+            self.set_initial_dirty_root(no_gc, element);
             return;
         };
 
@@ -1413,6 +1416,51 @@ impl Document {
     pub(crate) fn note_relative_selector_invalidation(&self) {
         self.has_pending_relative_selector_invalidations.set(true);
         self.add_restyle_reason(RestyleReason::DOMChanged);
+    }
+
+    /// Sets `dirty_root` when no dirty root is currently active, promoting to the highest
+    /// flat-tree ancestor `Element` that already carries `NodeFlags::HAS_DIRTY_DESCENDANTS`
+    /// (for example left behind by `TreeStyleInvalidator` or Shadow DOM slot reassignments),
+    /// marking `element..=chosen_root` dirty, and clearing any residual `HAS_DIRTY_DESCENDANTS`
+    /// flags on all nodes (including `ShadowRoot` and `Document`) strictly above `chosen_root`.
+    fn set_initial_dirty_root(&self, no_gc: &NoGC, element: &Element) {
+        let node = element.upcast::<Node>();
+        let mut chain: Vec<UnrootedDom<'_, Element>> = Vec::new();
+        let mut highest_dirty_idx: Option<usize> = None;
+
+        for ancestor in node.inclusive_ancestors_in_flat_tree_unrooted(no_gc) {
+            if let Some(anc_el) = UnrootedDom::downcast::<Element>(ancestor) {
+                let idx = chain.len();
+                if anc_el
+                    .upcast::<Node>()
+                    .get_flag(NodeFlags::HAS_DIRTY_DESCENDANTS)
+                {
+                    highest_dirty_idx = Some(idx);
+                }
+                chain.push(anc_el);
+            }
+        }
+
+        let chosen_root = if let Some(top_idx) = highest_dirty_idx {
+            for anc in &chain[..=top_idx] {
+                anc.upcast::<Node>()
+                    .set_flag(NodeFlags::HAS_DIRTY_DESCENDANTS, true);
+            }
+            chain[top_idx].clone()
+        } else {
+            node.set_flag(NodeFlags::HAS_DIRTY_DESCENDANTS, true);
+            UnrootedDom::from_ref(element, no_gc)
+        };
+
+        for ancestor in chosen_root
+            .upcast::<Node>()
+            .inclusive_ancestors_in_flat_tree_unrooted(no_gc)
+            .skip(1)
+        {
+            ancestor.set_flag(NodeFlags::HAS_DIRTY_DESCENDANTS, false);
+        }
+
+        self.set_dirty_root(no_gc, Some(&**chosen_root));
     }
 
     fn set_dirty_root(&self, no_gc: &NoGC, new_dirty_root: Option<&Element>) {
