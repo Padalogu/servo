@@ -122,7 +122,9 @@ use url::Position;
 #[cfg(feature = "webgpu")]
 use webgpu_traits::{WebGPUDevice, WebGPUMsg};
 
-use crate::dom::bindings::codegen::Bindings::DocumentBinding::DocumentMethods;
+use crate::dom::bindings::codegen::Bindings::DocumentBinding::{
+    DocumentMethods, DocumentVisibilityState,
+};
 use crate::dom::bindings::codegen::Bindings::NavigatorBinding::NavigatorMethods;
 use crate::dom::bindings::codegen::Bindings::WindowBinding::WindowMethods;
 use crate::dom::bindings::conversions::{
@@ -2050,7 +2052,7 @@ impl ScriptThread {
                 self.handle_set_document_activity_msg(cx, pipeline_id, activity)
             },
             ScriptThreadMessage::SetThrottled(pipeline_id, throttled) => {
-                self.handle_set_throttled_msg(pipeline_id, throttled)
+                self.handle_set_throttled_msg(cx, pipeline_id, throttled)
             },
             ScriptThreadMessage::SetDocumentMuted(pipeline_id, muted) => {
                 self.handle_set_document_muted_msg(pipeline_id, muted)
@@ -3166,11 +3168,25 @@ impl ScriptThread {
         reports_chan.send(ProcessReports::new(reports));
     }
 
-    fn handle_set_throttled_msg(&self, pipeline_id: PipelineId, throttled: bool) {
+    fn handle_set_throttled_msg(
+        &self,
+        cx: &mut JSContext,
+        pipeline_id: PipelineId,
+        throttled: bool,
+    ) {
         let window = self.documents.borrow().find_window(pipeline_id);
         match window {
             Some(window) => {
                 window.set_throttled(throttled);
+                let visibility_state = if throttled {
+                    DocumentVisibilityState::Hidden
+                } else {
+                    DocumentVisibilityState::Visible
+                };
+                let document = window.Document();
+                if !document.window_detached() {
+                    document.update_visibility_state(cx, visibility_state);
+                }
                 return;
             },
             None => {
@@ -4235,6 +4251,7 @@ impl ScriptThread {
 
         if incomplete.throttled {
             window.set_throttled(true);
+            document.update_visibility_state(cx, DocumentVisibilityState::Hidden);
         }
 
         if incomplete.muted {

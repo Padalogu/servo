@@ -7440,7 +7440,7 @@ impl Document {
     }
 
     /// <https://html.spec.whatwg.org/multipage/#visibility-state>
-    fn update_visibility_state(
+    pub(crate) fn update_visibility_state(
         &self,
         cx: &mut JSContext,
         visibility_state: DocumentVisibilityState,
