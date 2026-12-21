@@ -12,7 +12,9 @@ use atomic_refcell::AtomicRefCell;
 use bytes::Bytes;
 use content_security_policy::sandboxing_directive::SandboxingFlagSet;
 use dom_struct::dom_struct;
-use embedder_traits::{MediaPositionState, MediaSessionEvent, MediaSessionPlaybackState};
+use embedder_traits::{
+    MediaPositionState, MediaProtectionMask, MediaSessionEvent, MediaSessionPlaybackState,
+};
 use headers::{ContentLength, ContentRange, HeaderMapExt, Range as RangeHeader};
 use html5ever::{LocalName, Prefix, local_name};
 use http::StatusCode;
@@ -310,6 +312,15 @@ pub(crate) struct HTMLMediaElement {
     shadow_tree: DomRefCell<Option<ShadowTree>>,
     /// Whether this media element was paused automatically due to window throttling.
     paused_by_throttle: Cell<bool>,
+    /// Whether this ambient/muted `<video>` is currently suspended outside the bidirectional
+    /// active band (preserving DOM `paused`, `currentTime`, poster/last frame, and firing no `pause` event).
+    suspended_for_viewport: Cell<bool>,
+    /// Whether the underlying GStreamer player/buffers were released during viewport suspension.
+    viewport_released_player: Cell<bool>,
+    /// Saved `currentTime` captured when suspending outside the active band.
+    viewport_suspended_position: Cell<f64>,
+    /// Pending seek position to apply once a released player finishes reloading on band re-entry.
+    viewport_resume_seek_position: Cell<Option<f64>>,
     /// Whether resource fetching / player creation was deferred due to preload,
     /// throttling, or active player cap enforcement.
     deferred_load: Cell<bool>,
@@ -492,6 +503,10 @@ impl HTMLMediaElement {
             newly_introduced_cues: Default::default(),
             shadow_tree: Default::default(),
             paused_by_throttle: Cell::new(false),
+            suspended_for_viewport: Cell::new(false),
+            viewport_released_player: Cell::new(false),
+            viewport_suspended_position: Cell::new(0.0),
+            viewport_resume_seek_position: Cell::new(None),
             deferred_load: Cell::new(false),
             last_active_seq: Cell::new(0),
             player_paused_or_stopped: Cell::new(false),
@@ -695,6 +710,138 @@ impl HTMLMediaElement {
                 .is_none_or(|tracks| tracks.enabled_index().is_none())
     }
 
+    pub(crate) fn is_suspended_for_viewport(&self) -> bool {
+        self.suspended_for_viewport.get()
+    }
+
+    pub(crate) fn viewport_released_player(&self) -> bool {
+        self.viewport_released_player.get()
+    }
+
+    /// Computes the [`MediaProtectionMask`] guaranteeing immunity from viewport suspension/eviction
+    /// for audible media, Picture-in-Picture sources, active WebAudio, fullscreen, and focus.
+    pub(crate) fn viewport_protection_mask(&self) -> MediaProtectionMask {
+        let mut mask = MediaProtectionMask::NONE;
+        if !self.Paused() && !self.is_muted() && self.volume.get() > 0.0 {
+            mask = mask.union(MediaProtectionMask::AUDIBLE_MEDIA);
+        }
+        if self
+            .upcast::<Element>()
+            .has_attribute(&LocalName::from("data-rovelo-pip-active"))
+        {
+            mask = mask.union(MediaProtectionMask::PICTURE_IN_PICTURE);
+        }
+        let document = self.owner_document();
+        if document.has_active_webaudio() {
+            mask = mask.union(MediaProtectionMask::ACTIVE_WEBAUDIO);
+        }
+        if document.fullscreen_element().is_some_and(|fs| {
+            let fs_node = fs.upcast::<Node>();
+            let self_node = self.upcast::<Node>();
+            fs_node.is_shadow_including_inclusive_ancestor_of(self_node) ||
+                self_node.is_shadow_including_inclusive_ancestor_of(fs_node)
+        }) {
+            mask = mask.union(MediaProtectionMask::FULLSCREEN);
+        }
+        if let Some(focus_el) = document.focus_handler().focused_area().element() {
+            let focus_node = focus_el.upcast::<Node>();
+            let self_node = self.upcast::<Node>();
+            if focus_node.is_shadow_including_inclusive_ancestor_of(self_node) ||
+                self_node.is_shadow_including_inclusive_ancestor_of(focus_node)
+            {
+                mask = mask.union(MediaProtectionMask::FOCUSED);
+            }
+        }
+        mask
+    }
+
+    /// Suspends an unprotected ambient/muted `<video>` outside the bidirectional active band,
+    /// halting/releasing GStreamer decoder buffers while preserving `currentTime`, `paused`,
+    /// poster/last frame, and firing zero spurious `pause` events.
+    pub(crate) fn suspend_for_viewport(&self) -> bool {
+        if self.suspended_for_viewport.get() {
+            return false;
+        }
+        if !matches!(
+            self.media_type_id(),
+            HTMLMediaElementTypeId::HTMLVideoElement
+        ) {
+            return false;
+        }
+        if self.viewport_protection_mask().is_protected() {
+            return false;
+        }
+        if !self.should_pause_when_throttled() {
+            return false;
+        }
+        if self.Paused() && !self.has_player() {
+            return false;
+        }
+        // Never suspend a `<video>` while it is still blocking the document `load` event
+        // (initial metadata / first-frame fetch); wait until `LoadBlocker` is released.
+        if self.delaying_the_load_event_flag.borrow().is_some() {
+            return false;
+        }
+
+        let saved_pos = self.current_playback_position.get();
+        self.viewport_suspended_position.set(saved_pos);
+        self.suspended_for_viewport.set(true);
+
+        let can_release_player = self.attached_media_source.get().is_none() &&
+            self.resource_url.borrow().is_some() &&
+            self.has_player();
+        if can_release_player {
+            self.generation_id.set(self.generation_id.get().wrapping_add(1));
+            if let Some(ref mut current_fetch_context) = *self.current_fetch_context.borrow_mut() {
+                current_fetch_context.cancel(CancelReason::Abort);
+            }
+            let player = self.player.borrow_mut().take();
+            *self.event_handler.borrow_mut() = None;
+            // Preserve `self.video_renderer` last frame and DOM metadata/dimensions/currentTime!
+            if let Some(player) = player {
+                if let Err(error) = player.lock().unwrap().stop() {
+                    warn!("Could not stop player during viewport suspension: {error:?}");
+                }
+            }
+            self.viewport_released_player.set(true);
+        } else if let Some(ref player) = *self.player.borrow() {
+            if let Err(error) = player.lock().unwrap().pause() {
+                warn!("Could not pause player during viewport suspension: {error:?}");
+            }
+            self.viewport_released_player.set(false);
+        }
+        true
+    }
+
+    /// Resumes an ambient/muted `<video>` cleanly when it re-enters the bidirectional preload margin
+    /// or becomes protected (unmuted / PiP / fullscreen / focused).
+    pub(crate) fn resume_from_viewport(&self, cx: &mut JSContext) -> bool {
+        if !self.suspended_for_viewport.replace(false) {
+            return false;
+        }
+        let document = self.owner_document();
+        if !document.is_active() || document.is_prompting_or_unloading() || self.in_error_state() {
+            self.viewport_released_player.set(false);
+            self.viewport_resume_seek_position.set(None);
+            return false;
+        }
+        if self.viewport_released_player.replace(false) {
+            let saved_pos = self.viewport_suspended_position.get();
+            if saved_pos > 0.0 {
+                self.default_playback_start_position.set(saved_pos);
+                self.viewport_resume_seek_position.set(Some(saved_pos));
+            }
+            let url = self.resource_url.borrow().clone();
+            if let Some(url) = url {
+                self.generation_id.set(self.generation_id.get().wrapping_add(1));
+                self.resource_fetch_algorithm(cx, Resource::Url(url), None);
+            }
+        } else {
+            self.update_media_state_internal(true);
+        }
+        true
+    }
+
     pub(crate) fn pause_for_throttle(&self) {
         if self.Paused() || !self.should_pause_when_throttled() {
             return;
@@ -741,6 +888,17 @@ impl HTMLMediaElement {
             .is_some_and(|player| !player.lock().unwrap().paused());
         let needs_reapply = reapply_if_stalled &&
             (!self.playback_position_advanced.get() || self.player_paused_or_stopped.get());
+
+        if self.suspended_for_viewport.get() && !self.viewport_protection_mask().is_protected() {
+            if is_playing &&
+                let Some(ref player) = *self.player.borrow() &&
+                let Err(error) = player.lock().unwrap().pause()
+            {
+                error!("Could not pause viewport-suspended player: {error:?}");
+            }
+            self.update_keep_alive();
+            return;
+        }
 
         if self.is_potentially_playing() && (!is_playing || needs_reapply) {
             self.touch_media_activity();
@@ -813,6 +971,9 @@ impl HTMLMediaElement {
         self.generation_id.set(self.generation_id.get().wrapping_add(1));
         self.paused.set(true);
         self.paused_by_throttle.set(false);
+        self.suspended_for_viewport.set(false);
+        self.viewport_released_player.set(false);
+        self.viewport_resume_seek_position.set(None);
         self.deferred_load.set(false);
         self.seeking.set(false);
         self.current_seek_position.set(f64::NAN);
@@ -3273,6 +3434,12 @@ impl HTMLMediaElement {
                         .clone()
                         .unwrap_or(window.get_url().into_string()),
                 );
+                if let Some(seek_pos) = self.viewport_resume_seek_position.take() {
+                    if let Some(ref player) = *self.player.borrow() {
+                        let _ = player.lock().unwrap().seek(seek_pos);
+                    }
+                    self.update_media_state_internal(true);
+                }
                 if self.paused_by_throttle.get() && !self.should_pause_when_throttled() {
                     self.paused_by_throttle.set(false);
                     if self.Paused() {
@@ -4019,7 +4186,7 @@ impl HTMLMediaElementMethods<crate::DomTypeHolder> for HTMLMediaElement {
     }
 
     /// <https://html.spec.whatwg.org/multipage/#dom-media-muted>
-    fn SetMuted(&self, _cx: &mut JSContext, value: bool) {
+    fn SetMuted(&self, cx: &mut JSContext, value: bool) {
         // > The muted setter steps are to set the muted state of this to the given value.
         // https://html.spec.whatwg.org/multipage/#set-the-muted-state
         let idl_value_changed = self.Muted() != value;
@@ -4063,6 +4230,10 @@ impl HTMLMediaElementMethods<crate::DomTypeHolder> for HTMLMediaElement {
             self.pause_for_throttle();
         } else if !value && self.paused_by_throttle.get() && !self.should_pause_when_throttled() {
             self.paused_by_throttle.set(false);
+        }
+        if !value && self.suspended_for_viewport.get() && self.viewport_protection_mask().is_protected()
+        {
+            self.resume_from_viewport(cx);
         }
     }
 
@@ -4161,6 +4332,9 @@ impl HTMLMediaElementMethods<crate::DomTypeHolder> for HTMLMediaElement {
 
     /// <https://html.spec.whatwg.org/multipage/#dom-media-pause>
     fn Pause(&self, cx: &mut JSContext) {
+        self.suspended_for_viewport.set(false);
+        self.viewport_released_player.set(false);
+        self.viewport_resume_seek_position.set(None);
         // Step 1. If the media element's networkState attribute has the value NETWORK_EMPTY, invoke
         // the media element's resource selection algorithm.
         if self.network_state.get() == NetworkState::Empty {
@@ -4389,7 +4563,7 @@ impl HTMLMediaElementMethods<crate::DomTypeHolder> for HTMLMediaElement {
     }
 
     /// <https://html.spec.whatwg.org/multipage/#dom-media-volume>
-    fn SetVolume(&self, _cx: &mut JSContext, value: Finite<f64>) -> ErrorResult {
+    fn SetVolume(&self, cx: &mut JSContext, value: Finite<f64>) -> ErrorResult {
         // If the new value is outside the range 0.0 to 1.0 inclusive, then, on setting, an
         // "IndexSizeError" DOMException must be thrown instead.
         let minimum_volume = 0.0;
@@ -4420,6 +4594,11 @@ impl HTMLMediaElementMethods<crate::DomTypeHolder> for HTMLMediaElement {
         // pause steps for the media element.
         if !self.is_allowed_to_play() {
             self.internal_pause_steps();
+        } else if *value > 0.0 &&
+            self.suspended_for_viewport.get() &&
+            self.viewport_protection_mask().is_protected()
+        {
+            self.resume_from_viewport(cx);
         }
 
         Ok(())

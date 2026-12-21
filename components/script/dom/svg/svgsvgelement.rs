@@ -74,7 +74,7 @@ use crate::dom::element::{AttributeMutation, CustomElementCreationMode, Element,
 use crate::dom::iterators::ShadowIncluding;
 use crate::dom::node::virtualmethods::VirtualMethods;
 use crate::dom::node::{
-    ChildrenMutation, CloneChildrenFlag, Node, NodeDamage, NodeTraits, UnbindContext,
+    BindContext, ChildrenMutation, CloneChildrenFlag, Node, NodeDamage, NodeTraits, UnbindContext,
 };
 use crate::dom::svg::svggeometryelement::{SVGGeometryElement, parse_svg_path_length_attr};
 use crate::dom::svg::svggraphicselement::{SVGGraphicsElement, parse_view_box};
@@ -117,6 +117,8 @@ pub(crate) struct SVGSVGElement {
     needs_reserialization: Cell<bool>,
     skip_layout_requeue: AtomicBool,
     current_scale: Cell<f32>,
+    /// Whether visual re-rasterization of this `<svg>` is paused outside the bidirectional active band.
+    viewport_paused: Cell<bool>,
 }
 
 impl SVGSVGElement {
@@ -133,6 +135,7 @@ impl SVGSVGElement {
             needs_reserialization: Cell::new(true),
             skip_layout_requeue: AtomicBool::new(false),
             current_scale: Cell::new(1.0),
+            viewport_paused: Cell::new(false),
         }
     }
 
@@ -160,8 +163,25 @@ impl SVGSVGElement {
         self.needs_reserialization.get()
     }
 
+    pub(crate) fn is_viewport_paused(&self) -> bool {
+        self.viewport_paused.get()
+    }
+
+    pub(crate) fn set_viewport_paused(&self, paused: bool, no_gc: &NoGC) -> bool {
+        let was_paused = self.viewport_paused.replace(paused);
+        if was_paused && !paused && self.needs_reserialization.get() {
+            self.force_dirty_for_reserialization(no_gc);
+            return true;
+        }
+        was_paused != paused
+    }
+
     pub(crate) fn mark_subtree_dirty(&self, no_gc: &NoGC) {
         self.skip_layout_requeue.store(false, Ordering::Release);
+        if self.viewport_paused.get() {
+            self.needs_reserialization.set(true);
+            return;
+        }
         if !self.needs_reserialization.replace(true) {
             self.upcast::<Node>().dirty(no_gc, NodeDamage::Other);
         }
@@ -170,6 +190,9 @@ impl SVGSVGElement {
     pub(crate) fn force_dirty_for_reserialization(&self, no_gc: &NoGC) {
         self.skip_layout_requeue.store(false, Ordering::Release);
         self.needs_reserialization.set(true);
+        if self.viewport_paused.get() {
+            return;
+        }
         self.upcast::<Node>().dirty(no_gc, NodeDamage::Other);
     }
 
@@ -764,11 +787,22 @@ impl VirtualMethods for SVGSVGElement {
         }
     }
 
+    fn bind_to_tree(&self, cx: &mut js::context::JSContext, context: &BindContext) {
+        if let Some(s) = self.super_type() {
+            s.bind_to_tree(cx, context);
+        }
+        if context.tree_connected && self.is_outermost_svg_element() {
+            self.owner_document().register_svg_element(self);
+        }
+    }
+
     fn unbind_from_tree(&self, cx: &mut js::context::JSContext, context: &UnbindContext<'_>) {
         if let Some(s) = self.super_type() {
             s.unbind_from_tree(cx, context);
         }
 
+        self.viewport_paused.set(false);
+        self.owner_document().unregister_svg_element(self);
         self.invalidate_cached_serialized_subtree_and_rasterization_result(cx.no_gc());
     }
 }

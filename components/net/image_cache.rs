@@ -558,6 +558,23 @@ enum CacheResult<'a> {
     Miss(Option<(LoadKey, &'a mut PendingLoad)>),
 }
 
+/// Compressed image source retained across viewport-driven RGBA bitmap eviction so
+/// re-entering the bidirectional preload band re-decodes asynchronously without network fetch.
+#[derive(Clone, MallocSizeOf)]
+struct CompressedImageSource {
+    #[conditional_malloc_size_of]
+    bytes: Arc<Vec<u8>>,
+    cors_status: CorsStatus,
+    #[ignore_malloc_size_of = "Mime is small heap string"]
+    content_type: Option<Mime>,
+    final_url: ServoUrl,
+    response_end: Option<CrossProcessInstant>,
+    metadata: ImageMetadata,
+}
+
+/// Maximum compressed source size retained per image for zero-network viewport re-decoding.
+const MAX_RETAINED_COMPRESSED_SOURCE_BYTES: usize = 16 * 1024 * 1024;
+
 /// Represents an image that has completed loading.
 /// Images that fail to load (due to network or decode
 /// failure) are still stored here, so that they aren't
@@ -568,6 +585,7 @@ struct CompletedLoad {
     id: PendingImageId,
     decoded_bytes: usize,
     last_used_seq: u64,
+    compressed_source: Option<CompressedImageSource>,
 }
 
 impl CompletedLoad {
@@ -576,12 +594,14 @@ impl CompletedLoad {
         id: PendingImageId,
         decoded_bytes: usize,
         last_used_seq: u64,
+        compressed_source: Option<CompressedImageSource>,
     ) -> CompletedLoad {
         CompletedLoad {
             image_response,
             id,
             decoded_bytes,
             last_used_seq,
+            compressed_source,
         }
     }
 }
@@ -1200,6 +1220,25 @@ impl ImageCacheStore {
             Some(load) => load,
             None => return,
         };
+        let compressed_source = match (&load_result, &pending_load.bytes, &pending_load.final_url) {
+            (
+                LoadResult::LoadedRasterImage(raster_image),
+                ImageBytes::Complete(bytes),
+                Some(final_url),
+            ) if !raster_image.should_animate() &&
+                bytes.len() <= MAX_RETAINED_COMPRESSED_SOURCE_BYTES =>
+            {
+                Some(CompressedImageSource {
+                    bytes: bytes.clone(),
+                    cors_status: pending_load.cors_status,
+                    content_type: pending_load.content_type.clone(),
+                    final_url: final_url.clone(),
+                    response_end: pending_load.response_end,
+                    metadata: raster_image.metadata,
+                })
+            },
+            _ => None,
+        };
         let url = pending_load.final_url;
         let image_response = match load_result {
             LoadResult::LoadedRasterImage(mut raster_image) => {
@@ -1248,7 +1287,8 @@ impl ImageCacheStore {
 
         let decoded_bytes = completed_load_decoded_bytes(&image_response);
         let seq = self.next_lru_seq();
-        let completed_load = CompletedLoad::new(image_response.clone(), key, decoded_bytes, seq);
+        let completed_load =
+            CompletedLoad::new(image_response.clone(), key, decoded_bytes, seq, compressed_source);
         let cache_key = (
             pending_load.url,
             pending_load.load_origin,
@@ -1401,6 +1441,11 @@ impl ImageCacheStore {
         cors_setting: Option<CorsSettings>,
     ) -> Option<Result<(Image, ServoUrl), bool>> {
         let completed_load = self.completed_loads.get_mut(&(url, origin, cors_setting))?;
+        if matches!(completed_load.image_response, ImageResponse::MetadataLoaded(_)) &&
+            completed_load.compressed_source.is_some()
+        {
+            return None;
+        }
         self.lru_seq_counter = self.lru_seq_counter.wrapping_add(1);
         completed_load.last_used_seq = self.lru_seq_counter;
         Some(match &completed_load.image_response {
@@ -1408,6 +1453,58 @@ impl ImageCacheStore {
             ImageResponse::BlockedByFilter => Err(true),
             ImageResponse::FailedToLoadOrDecode | ImageResponse::MetadataLoaded(_) => Err(false),
         })
+    }
+
+    fn take_evicted_compressed_source(
+        &mut self,
+        url: &ServoUrl,
+        origin: &ImmutableOrigin,
+        cors_setting: Option<CorsSettings>,
+    ) -> Option<CompressedImageSource> {
+        let key = (url.clone(), origin.clone(), cors_setting);
+        let is_evicted = self.completed_loads.get(&key).is_some_and(|load| {
+            matches!(load.image_response, ImageResponse::MetadataLoaded(_)) &&
+                load.compressed_source.is_some()
+        });
+        if !is_evicted {
+            return None;
+        }
+        self.completed_loads
+            .remove(&key)
+            .and_then(|load| load.compressed_source)
+    }
+
+    fn evict_decoded_bitmap_for_viewport(
+        &mut self,
+        url: &ServoUrl,
+        origin: &ImmutableOrigin,
+        cors_setting: &Option<CorsSettings>,
+    ) -> u64 {
+        let key = (url.clone(), origin.clone(), *cors_setting);
+        let Some(load) = self.completed_loads.get_mut(&key) else {
+            return 0;
+        };
+        if load.compressed_source.is_none() {
+            return 0;
+        }
+        let (wr_key, metadata) = match &load.image_response {
+            ImageResponse::Loaded(Image::Raster(image), _) if !image.should_animate() => {
+                (image.id, image.metadata)
+            },
+            _ => return 0,
+        };
+        let reclaimed = load.decoded_bytes;
+        load.image_response = ImageResponse::MetadataLoaded(metadata);
+        load.decoded_bytes = 0;
+        self.total_decoded_bytes = self.total_decoded_bytes.saturating_sub(reclaimed);
+        if let Some(wr_key) = wr_key {
+            self.paint_api.update_images(
+                self.webview_id.into(),
+                vec![ImageUpdate::DeleteImage(wr_key)].into(),
+            );
+            self.delete_mask_images_for_source(wr_key);
+        }
+        reclaimed as u64
     }
 
     /// Handle a message from one of the decoder worker threads or from a sync
@@ -1750,6 +1847,21 @@ impl ImageCache for ImageCacheImpl {
                     return ImageCacheResult::FailedToLoadOrDecode;
                 },
             }
+        }
+
+        if let Some(source) = store.take_evicted_compressed_source(&url, origin, cors_setting) {
+            let metadata = source.metadata;
+            let key = self.spawn_redecode_from_source(
+                &mut store,
+                url,
+                origin,
+                cors_setting,
+                source,
+                None,
+            );
+            return ImageCacheResult::Available(ImageOrMetadataAvailable::MetadataAvailable(
+                metadata, key,
+            ));
         }
 
         let result = store
@@ -2320,6 +2432,77 @@ impl ImageCache for ImageCacheImpl {
         self.store.lock().purge_inactive_decoded_memory();
     }
 
+    fn evict_decoded_bitmap_for_viewport(
+        &self,
+        url: &ServoUrl,
+        origin: &ImmutableOrigin,
+        cors_setting: &Option<CorsSettings>,
+    ) -> u64 {
+        self.store
+            .lock()
+            .evict_decoded_bitmap_for_viewport(url, origin, cors_setting)
+    }
+
+    fn request_priority_redecode_for_viewport(
+        &self,
+        url: ServoUrl,
+        origin: ImmutableOrigin,
+        cors_setting: Option<CorsSettings>,
+        pipeline_id: PipelineId,
+        callback: ImageCacheResponseCallback,
+    ) -> Option<Image> {
+        let mut store = self.store.lock();
+        if let Some(Ok((image, _))) =
+            store.get_completed_image_if_available(url.clone(), origin.clone(), cors_setting)
+        {
+            return Some(image);
+        }
+        if let Some(source) = store.take_evicted_compressed_source(&url, &origin, cors_setting) {
+            let _ = self.spawn_redecode_from_source(
+                &mut store,
+                url,
+                &origin,
+                cors_setting,
+                source,
+                Some((pipeline_id, callback)),
+            );
+            return None;
+        }
+        let existing_key = store
+            .pending_loads
+            .url_to_load_key
+            .get(&(url, origin, cors_setting))
+            .copied();
+        if let Some(key) = existing_key &&
+            let Some(pending_load) = store.pending_loads.get_by_key_mut(&key)
+        {
+            pending_load.add_listener(ImageLoadListener::new(callback, pipeline_id, key));
+        }
+        None
+    }
+
+    fn decode_evicted_raster_sync(
+        &self,
+        url: &ServoUrl,
+        origin: &ImmutableOrigin,
+        cors_setting: &Option<CorsSettings>,
+    ) -> Option<Arc<RasterImage>> {
+        let source = {
+            let mut store = self.store.lock();
+            if let Some(Ok((Image::Raster(image), _))) =
+                store.get_completed_image_if_available(url.clone(), origin.clone(), *cors_setting)
+            {
+                return Some(image);
+            }
+            let key = (url.clone(), origin.clone(), *cors_setting);
+            store
+                .completed_loads
+                .get(&key)
+                .and_then(|load| load.compressed_source.clone())?
+        };
+        load_from_memory(&source.bytes, source.cors_status).map(Arc::new)
+    }
+
     fn get_broken_image_icon(&self) -> Option<Arc<RasterImage>> {
         let store = self.store.lock();
         store
@@ -2591,6 +2774,52 @@ impl ImageCacheImpl {
 }
 
 impl ImageCacheImpl {
+    /// Starts an asynchronous decode task on `self.thread_pool` from a retained
+    /// [`CompressedImageSource`] without touching the network.
+    fn spawn_redecode_from_source(
+        &self,
+        store: &mut ImageCacheStore,
+        url: ServoUrl,
+        origin: &ImmutableOrigin,
+        cors_setting: Option<CorsSettings>,
+        source: CompressedImageSource,
+        listener: Option<(PipelineId, ImageCacheResponseCallback)>,
+    ) -> LoadKey {
+        let bytes = source.bytes.clone();
+        let cors_status = source.cors_status;
+        let content_type = source.content_type.clone();
+        let key = match store.pending_loads.get_cached(url, origin, cors_setting) {
+            CacheResult::Hit(key, pending_load) => {
+                if let Some((pipeline_id, callback)) = listener {
+                    pending_load.add_listener(ImageLoadListener::new(callback, pipeline_id, key));
+                }
+                return key;
+            },
+            CacheResult::Miss(Some((key, pending_load))) => {
+                pending_load.bytes = ImageBytes::Complete(source.bytes);
+                pending_load.metadata = Some(source.metadata);
+                pending_load.result = Some(Ok(()));
+                pending_load.response_end = source.response_end;
+                pending_load.cors_status = source.cors_status;
+                pending_load.final_url = Some(source.final_url);
+                pending_load.content_type = source.content_type;
+                if let Some((pipeline_id, callback)) = listener {
+                    pending_load.add_listener(ImageLoadListener::new(callback, pipeline_id, key));
+                }
+                key
+            },
+            CacheResult::Miss(None) => unreachable!(),
+        };
+
+        let local_store = self.store.clone();
+        let usvg_options = self.usvg_options.clone();
+        self.thread_pool.spawn(move || {
+            let msg = decode_bytes_sync(key, &bytes, cors_status, content_type, usvg_options);
+            local_store.lock().handle_decoder(msg);
+        });
+        key
+    }
+
     /// Require self.store.lock() before calling.
     fn add_listener_with_store(&self, store: &mut ImageCacheStore, listener: ImageLoadListener) {
         let id = listener.id;

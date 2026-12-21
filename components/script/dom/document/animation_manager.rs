@@ -290,6 +290,7 @@ impl AnimationManager {
         &self,
         no_gc: &NoGC,
         current_timeline_value: f64,
+        viewport_paused_nodes: &FxHashSet<OpaqueNode>,
     ) -> bool {
         let forced_restyles = std::mem::take(&mut *self.nodes_needing_restyle.borrow_mut());
         if current_timeline_value <= self.timeline_value_at_last_dirty.get()
@@ -313,14 +314,17 @@ impl AnimationManager {
                 .downcast::<Element>()
                 .is_some_and(|e| e.is::<SVGElement>() && !is_outermost_svg_element(e));
             let forced = forced_restyles.contains(&NoTrace(key.node));
-            let can_skip = !is_svg_descendant
-                && !test_mode
-                && !forced
-                && set.needs_animation_ticks()
-                && !set.dirty
-                && !set.animations.iter().any(|a| a.is_new)
-                && !set.transitions.iter().any(|t| t.is_new)
-                && is_node_compositor_active(pipeline_id, key);
+            let paused_off_band =
+                !test_mode && !forced && viewport_paused_nodes.contains(&key.node);
+            let can_skip = paused_off_band
+                || (!is_svg_descendant
+                    && !test_mode
+                    && !forced
+                    && set.needs_animation_ticks()
+                    && !set.dirty
+                    && !set.animations.iter().any(|a| a.is_new)
+                    && !set.transitions.iter().any(|t| t.is_new)
+                    && is_node_compositor_active(pipeline_id, key));
             if !can_skip {
                 node.dirty(no_gc, NodeDamage::Style);
                 invalidate_enclosing_svg_if_svg(node, no_gc);
@@ -337,6 +341,15 @@ impl AnimationManager {
         }
 
         true
+    }
+
+    /// Returns a rooted snapshot of all nodes currently hosting active CSS animations/transitions.
+    pub(crate) fn rooted_animating_nodes_snapshot(&self) -> Vec<(OpaqueNode, DomRoot<Node>)> {
+        self.rooted_animation_nodes
+            .borrow()
+            .iter()
+            .map(|(opaque, node)| (opaque.0, DomRoot::from_ref(&**node)))
+            .collect()
     }
 
     pub(crate) fn update_for_new_timeline_value(

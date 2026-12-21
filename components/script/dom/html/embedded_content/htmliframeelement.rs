@@ -113,9 +113,34 @@ pub(crate) struct HTMLIFrameElement {
     frozen_name: DomRefCell<Option<String>>,
     /// Tracks whether this `<iframe>` was auto-collapsed due to an explicit NetFilter block.
     collapsed_by_filter: Cell<bool>,
+    /// Tracks whether this `<iframe>` pipeline is currently throttled outside the bidirectional active band.
+    viewport_throttled: Cell<bool>,
 }
 
 impl HTMLIFrameElement {
+    pub(crate) fn is_viewport_throttled(&self) -> bool {
+        self.viewport_throttled.get()
+    }
+
+    pub(crate) fn has_load_blocker(&self) -> bool {
+        self.load_blocker.borrow().is_some()
+    }
+
+    pub(crate) fn set_viewport_throttled(&self, throttled: bool) -> bool {
+        if self.viewport_throttled.get() == throttled {
+            return false;
+        }
+        let Some(child_pipeline_id) = self.pipeline_id.get() else {
+            self.viewport_throttled.set(false);
+            return false;
+        };
+        self.viewport_throttled.set(throttled);
+        self.owner_window().send_to_constellation(
+            ScriptToConstellationMessage::SetIFrameViewportThrottled(child_pipeline_id, throttled),
+        );
+        true
+    }
+
     /// <https://html.spec.whatwg.org/multipage/#shared-attribute-processing-steps-for-iframe-and-frame-elements>,
     fn shared_attribute_processing_steps_for_iframe_and_frame_elements(
         &self,
@@ -699,6 +724,7 @@ impl HTMLIFrameElement {
             pending_navigation: Default::default(),
             frozen_name: Default::default(),
             collapsed_by_filter: Cell::new(false),
+            viewport_throttled: Cell::new(false),
         }
     }
 

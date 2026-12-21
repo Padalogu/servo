@@ -12,7 +12,7 @@ use std::default::Default;
 use std::ops::Deref;
 use std::rc::Rc;
 use std::str::FromStr;
-use std::sync::{Arc as StdArc, LazyLock};
+use std::sync::{Arc as StdArc, LazyLock, Mutex as StdMutex, Weak as StdWeak};
 use std::time::{Duration, Instant};
 
 use atomic_refcell::{AtomicRef, AtomicRefCell};
@@ -27,7 +27,7 @@ use devtools_traits::ScriptToDevtoolsControlMsg;
 use dom_struct::dom_struct;
 use embedder_traits::{
     AllowOrDeny, AnimationState, CustomHandlersAutomationMode, EmbedderMsg, Image, LoadStatus,
-    Theme,
+    Theme, ViewportActiveBand, ViewportBandConfig, ViewportOptimizationMetrics,
 };
 use encoding_rs::{Encoding, UTF_8};
 use html5ever::{LocalName, QualName, local_name, ns};
@@ -80,6 +80,9 @@ use servo_config::pref;
 use servo_constellation_traits::{
     NavigationHistoryBehavior, PaintMetricEvent, ScriptToConstellationMessage,
 };
+use servo_media::audio::context::{
+    AudioContext as MediaAudioContext, ProcessingState as AudioProcessingState,
+};
 use servo_media::{ClientContextId, ServoMedia};
 use servo_url::{ImmutableOrigin, MutableOrigin, ServoUrl};
 use style::animation::{AnimationSetKey, AnimationState as StyleAnimationState, KeyframesIterationState};
@@ -88,6 +91,7 @@ use style::context::QuirksMode;
 use style::dom::OpaqueNode;
 use style::invalidation::element::restyle_hints::RestyleHint;
 use style::properties::PropertyId;
+use style::values::computed::ContentVisibility;
 use style::properties::longhands::animation_direction::computed_value::single_value::T as StyleAnimationDirection;
 use style::properties::longhands::animation_fill_mode::computed_value::single_value::T as StyleAnimationFillMode;
 use style::selector_parser::{PseudoElement, Snapshot};
@@ -882,6 +886,33 @@ pub(crate) struct Document {
     /// All media elements associated with this document, tracked weakly for
     /// player cap enforcement and throttle pause/resume.
     media_elements: MediaElementTracker,
+    /// Weak handles to live WebAudio `AudioContext` backends to detect running WebAudio
+    /// for `MediaProtectionMask::ACTIVE_WEBAUDIO`.
+    #[no_trace]
+    tracked_audio_contexts: RefCell<Vec<StdWeak<StdMutex<MediaAudioContext>>>>,
+    /// Number of active in-flight WebAuthn ceremonies in this document (grants iframe throttle immunity).
+    active_webauthn_ceremonies: Cell<u32>,
+    /// Outermost `<svg>` elements connected to this document, tracked for Layer 3 viewport pause/resync.
+    tracked_svg_elements: DomRefCell<Vec<Dom<SVGSVGElement>>>,
+    /// Dirty `<canvas>` elements deferred while outside the bidirectional active band.
+    viewport_paused_canvases: DomRefCell<Vec<Dom<HTMLCanvasElement>>>,
+    /// Nodes whose CSS/WAAPI visual animation ticks are currently paused outside the active band.
+    #[no_trace]
+    viewport_paused_animation_nodes: RefCell<FxHashSet<OpaqueNode>>,
+    /// Last scroll offset `(x, y)` observed by the modular viewport optimizer for directional bias.
+    viewport_last_scroll: Cell<(f32, f32)>,
+    /// Last non-zero scroll direction `(dir_x, dir_y)` in `-1..=1`.
+    viewport_scroll_dir: Cell<(i8, i8)>,
+    /// Cumulative number of viewport-evicted images re-decoded on re-entry.
+    viewport_redecoded_images: Cell<u64>,
+    /// Latest bidirectional viewport active band computed for this document.
+    #[no_trace]
+    viewport_active_band: Cell<Option<ViewportActiveBand>>,
+    /// Latest telemetry snapshot reported to the embedder (used to deduplicate IPC messages).
+    #[no_trace]
+    last_reported_viewport_metrics: Cell<ViewportOptimizationMetrics>,
+    /// Forces a fresh viewport optimization pass on the next rendering update.
+    viewport_optimization_dirty: Cell<bool>,
     /// Monotonic sequence counter for media element LRU ordering.
     media_activity_seq: Cell<u64>,
     /// Whether this document's audio output is muted at the WebView level by the embedder.
@@ -1120,13 +1151,23 @@ impl Document {
             .media_elements
             .snapshot()
             .into_iter()
-            .filter(|element| !std::ptr::eq(&**element, requester) && element.has_player())
+            .filter(|element| {
+                !std::ptr::eq(&**element, requester) &&
+                    element.has_player() &&
+                    !element.viewport_protection_mask().is_protected()
+            })
             .collect();
 
         let victim = candidates
             .iter()
-            .filter(|element| element.is_idle_for_cap())
+            .filter(|element| element.is_suspended_for_viewport())
             .min_by_key(|element| element.last_active_seq())
+            .or_else(|| {
+                candidates
+                    .iter()
+                    .filter(|element| element.is_idle_for_cap())
+                    .min_by_key(|element| element.last_active_seq())
+            })
             .or_else(|| {
                 candidates
                     .iter()
@@ -1149,6 +1190,663 @@ impl Document {
             true
         } else {
             false
+        }
+    }
+
+    pub(crate) fn track_audio_context(&self, ctx: &crate::dom::audio::baseaudiocontext::BaseAudioContext) {
+        let impl_arc = ctx.audio_context_impl();
+        let mut contexts = self.tracked_audio_contexts.borrow_mut();
+        contexts.retain(|weak| weak.strong_count() > 0);
+        if !contexts
+            .iter()
+            .any(|weak| weak.upgrade().is_some_and(|existing| StdArc::ptr_eq(&existing, &impl_arc)))
+        {
+            contexts.push(StdArc::downgrade(&impl_arc));
+        }
+    }
+
+    pub(crate) fn has_active_webaudio(&self) -> bool {
+        let mut contexts = self.tracked_audio_contexts.borrow_mut();
+        let mut active = false;
+        contexts.retain(|weak| {
+            let Some(arc) = weak.upgrade() else {
+                return false;
+            };
+            if arc.lock().unwrap().state() == AudioProcessingState::Running {
+                active = true;
+            }
+            true
+        });
+        active
+    }
+
+    pub(crate) fn begin_webauthn_ceremony(&self) {
+        self.active_webauthn_ceremonies
+            .set(self.active_webauthn_ceremonies.get().saturating_add(1));
+    }
+
+    pub(crate) fn end_webauthn_ceremony(&self) {
+        self.active_webauthn_ceremonies
+            .set(self.active_webauthn_ceremonies.get().saturating_sub(1));
+    }
+
+    pub(crate) fn has_active_webauthn_ceremony(&self) -> bool {
+        self.active_webauthn_ceremonies.get() > 0
+    }
+
+    /// Returns `true` if this document (typically inside an `<iframe>`) has active audible media,
+    /// PiP, running WebAudio, fullscreen, focus, or an active WebAuthn ceremony and must NEVER be
+    /// viewport-throttled.
+    pub(crate) fn has_viewport_throttle_immunity(&self) -> bool {
+        if self.has_active_webaudio() ||
+            self.has_active_webauthn_ceremony() ||
+            self.fullscreen_element().is_some()
+        {
+            return true;
+        }
+        if self.focus_handler().focused_area().element().is_some() {
+            return true;
+        }
+        self.media_elements
+            .snapshot()
+            .into_iter()
+            .any(|m| m.viewport_protection_mask().is_protected())
+    }
+
+    pub(crate) fn register_svg_element(&self, svg: &SVGSVGElement) {
+        let mut svgs = self.tracked_svg_elements.borrow_mut();
+        if !svgs.iter().any(|existing| **existing == *svg) {
+            svgs.push(Dom::from_ref(svg));
+        }
+    }
+
+    pub(crate) fn unregister_svg_element(&self, svg: &SVGSVGElement) {
+        self.tracked_svg_elements
+            .borrow_mut()
+            .retain(|existing| **existing != *svg);
+    }
+
+    pub(crate) fn record_viewport_image_redecoded(&self) {
+        self.viewport_redecoded_images
+            .set(self.viewport_redecoded_images.get().saturating_add(1));
+        self.viewport_optimization_dirty.set(true);
+        self.add_rendering_update_reason(
+            RenderingUpdateReason::IntersectionObserverStartedObservingTarget,
+        );
+    }
+
+    pub(crate) fn mark_viewport_optimization_dirty(&self) {
+        self.viewport_optimization_dirty.set(true);
+    }
+
+    fn is_node_protected_by_focus_or_fullscreen(&self, node: &Node) -> bool {
+        if let Some(fs) = self.fullscreen_element() {
+            let fs_node = fs.upcast::<Node>();
+            if fs_node.is_shadow_including_inclusive_ancestor_of(node) ||
+                node.is_shadow_including_inclusive_ancestor_of(fs_node)
+            {
+                return true;
+            }
+        }
+        if let Some(focus_el) = self.focus_handler().focused_area().element() {
+            let focus_node = focus_el.upcast::<Node>();
+            if focus_node.is_shadow_including_inclusive_ancestor_of(node) ||
+                node.is_shadow_including_inclusive_ancestor_of(focus_node)
+            {
+                return true;
+            }
+        }
+        false
+    }
+
+    fn is_canvas_paused_outside_band(&self, canvas: &HTMLCanvasElement) -> bool {
+        if !pref!(viewport_optimization_enabled) {
+            return false;
+        }
+        let Some(band) = self.viewport_active_band.get() else {
+            return false;
+        };
+        let node = canvas.upcast::<Node>();
+        if self.is_node_protected_by_focus_or_fullscreen(node) {
+            return false;
+        }
+        let Some(rect) = node.border_box_without_reflow() else {
+            return false;
+        };
+        let min_x = rect.origin.x.to_f32_px();
+        let min_y = rect.origin.y.to_f32_px();
+        let max_x = min_x + rect.size.width.to_f32_px();
+        let max_y = min_y + rect.size.height.to_f32_px();
+        !band.intersects_exit_viewport_rect(min_x, min_y, max_x, max_y)
+    }
+
+    /// Runs Rovelo's bidirectional Modular Viewport Optimizer across Layers 1–5
+    /// (images, ambient `<video>`, CSS/WAAPI animations + `<svg>` + `<canvas>`,
+    /// `content-visibility: auto` + display list spatial culling, and `<iframe>` throttling)
+    /// while strictly honoring `MediaProtectionMask` and reporting live telemetry.
+    pub(crate) fn update_viewport_optimization_steps(&self, cx: &mut JSContext) {
+        if !self.is_fully_active() || self.ready_state.get() != DocumentReadyState::Complete {
+            return;
+        }
+        let viewport = self.window().viewport_details().size;
+        if viewport.width <= 0.0 || viewport.height <= 0.0 {
+            return;
+        }
+
+        let enabled = pref!(viewport_optimization_enabled);
+        let config = ViewportBandConfig {
+            enabled,
+            preload_margin_factor: pref!(viewport_optimization_preload_margin) as f32,
+            directional_bias_factor: pref!(viewport_optimization_directional_bias) as f32,
+            exit_hysteresis_factor: pref!(viewport_optimization_exit_hysteresis) as f32,
+        };
+
+        let scroll = self.window().scroll_offset();
+        let (prev_x, prev_y) = self.viewport_last_scroll.get();
+        let dx = scroll.x - prev_x;
+        let dy = scroll.y - prev_y;
+        let (mut dir_x, mut dir_y) = self.viewport_scroll_dir.get();
+        if dx.abs() >= 1.0 {
+            dir_x = if dx > 0.0 { 1 } else { -1 };
+        }
+        if dy.abs() >= 1.0 {
+            dir_y = if dy > 0.0 { 1 } else { -1 };
+        }
+        self.viewport_last_scroll.set((scroll.x, scroll.y));
+        self.viewport_scroll_dir.set((dir_x, dir_y));
+
+        let band = ViewportActiveBand::compute(
+            scroll.x,
+            scroll.y,
+            viewport.width,
+            viewport.height,
+            dir_x,
+            dir_y,
+            config,
+        );
+        self.viewport_active_band.set(Some(band));
+
+        let is_child_iframe = self
+            .window()
+            .window_proxy()
+            .parent()
+            .is_some();
+
+        // Layer 4B: Update display list spatial culling band on Layout.
+        self.window()
+            .layout()
+            .set_viewport_active_band(if enabled && !is_child_iframe {
+                Some(band)
+            } else {
+                None
+            });
+
+        self.viewport_optimization_dirty.set(false);
+        let mut metrics = ViewportOptimizationMetrics::default();
+        metrics.redecoded_images = self.viewport_redecoded_images.get();
+
+        // Layer 4A: Standard CSS `content-visibility: auto` relevance evaluation (always active per CSS spec).
+        if self.window().layout().has_content_visibility_auto() {
+            let no_gc = cx.no_gc();
+            let auto_elements: Vec<DomRoot<Element>> = self
+                .upcast::<Node>()
+                .traverse_preorder(ShadowIncluding::Yes)
+                .filter_map(DomRoot::downcast::<Element>)
+                .filter(|el| {
+                    self.window()
+                        .resolve_style_without_reflow(el)
+                        .is_some_and(|st| {
+                            st.get_box().content_visibility == ContentVisibility::Auto
+                        })
+                })
+                .collect();
+            for el in auto_elements {
+                let node = el.upcast::<Node>();
+                let currently_skipped =
+                    node.get_flag(NodeFlags::CONTENT_VISIBILITY_AUTO_SKIPPED);
+                let protected = self.is_node_protected_by_focus_or_fullscreen(node) ||
+                    node.get_flag(NodeFlags::OVERLAPS_DOCUMENT_SELECTION);
+                let rect = node.border_box_without_reflow();
+                let should_skip = if protected {
+                    false
+                } else if let Some(r) = rect {
+                    let min_x = r.origin.x.to_f32_px();
+                    let min_y = r.origin.y.to_f32_px();
+                    let max_x = min_x + r.size.width.to_f32_px();
+                    let max_y = min_y + r.size.height.to_f32_px();
+                    if currently_skipped {
+                        !band.intersects_preload_viewport_rect(min_x, min_y, max_x, max_y)
+                    } else {
+                        !band.intersects_exit_viewport_rect(min_x, min_y, max_x, max_y)
+                    }
+                } else {
+                    currently_skipped
+                };
+                if should_skip != currently_skipped {
+                    node.set_flag(NodeFlags::CONTENT_VISIBILITY_AUTO_SKIPPED, should_skip);
+                    node.dirty(no_gc, NodeDamage::ContentOrHeritage);
+                }
+                if should_skip {
+                    metrics.skipped_content_visibility_subtrees = metrics
+                        .skipped_content_visibility_subtrees
+                        .saturating_add(1);
+                }
+            }
+        }
+
+        if !enabled {
+            // Restore all viewport-suspended/evicted/paused/throttled resources cleanly when disabled.
+            let images: Vec<DomRoot<HTMLImageElement>> = self
+                .responsive_images
+                .borrow()
+                .iter()
+                .map(|img| DomRoot::from_ref(&**img))
+                .collect();
+            for img in images {
+                if img.is_evicted_for_viewport() {
+                    let _ = img.restore_bitmap_for_viewport(cx);
+                }
+                if img.is_evicted_for_viewport() {
+                    metrics.evicted_images = metrics.evicted_images.saturating_add(1);
+                } else if img.has_decoded_raster_bitmap() {
+                    metrics.active_images = metrics.active_images.saturating_add(1);
+                }
+            }
+            metrics.redecoded_images = self.viewport_redecoded_images.get();
+            for media in self.media_elements.snapshot() {
+                if media.viewport_protection_mask().is_protected() {
+                    metrics.protected_media_count =
+                        metrics.protected_media_count.saturating_add(1);
+                }
+                if media.is_suspended_for_viewport() {
+                    let _ = media.resume_from_viewport(cx);
+                }
+            }
+            let prev_paused = std::mem::take(&mut *self.viewport_paused_animation_nodes.borrow_mut());
+            if !prev_paused.is_empty() {
+                for (opaque, node) in self.animation_manager.rooted_animating_nodes_snapshot() {
+                    if prev_paused.contains(&opaque) {
+                        node.dirty(cx.no_gc(), NodeDamage::Style);
+                    }
+                }
+                for anim in self.web_animations.borrow().iter() {
+                    if let Some(effect) = anim.effect_ref() &&
+                        let Some(kf) = effect.downcast::<KeyframeEffect>() &&
+                        let Some(target) = kf.target_element()
+                    {
+                        let node = target.upcast::<Node>();
+                        if prev_paused.contains(&node.to_opaque()) {
+                            node.dirty(cx.no_gc(), NodeDamage::Style);
+                        }
+                    }
+                }
+            }
+            let svgs: Vec<DomRoot<SVGSVGElement>> = self
+                .tracked_svg_elements
+                .borrow()
+                .iter()
+                .map(|s| DomRoot::from_ref(&**s))
+                .collect();
+            for svg in svgs {
+                let _ = svg.set_viewport_paused(false, cx.no_gc());
+            }
+            let paused_canvases: Vec<Dom<HTMLCanvasElement>> =
+                self.viewport_paused_canvases.borrow_mut().drain(..).collect();
+            for canvas in paused_canvases {
+                self.mark_canvas_as_dirty(&canvas);
+            }
+            for iframe in self.iframes().snapshot_elements() {
+                if iframe.is_viewport_throttled() {
+                    let _ = iframe.set_viewport_throttled(false);
+                }
+            }
+            if self.has_active_webaudio() && metrics.protected_media_count == 0 {
+                metrics.protected_media_count = 1;
+            }
+            self.report_viewport_optimization_metrics(metrics);
+            return;
+        }
+
+        // Layer 1: On-demand image eviction & priority async re-decode.
+        let images: Vec<DomRoot<HTMLImageElement>> = self
+            .responsive_images
+            .borrow()
+            .iter()
+            .map(|img| DomRoot::from_ref(&**img))
+            .collect();
+        // Track image URLs that are currently visible/in-band (or protected) in at least one
+        // live `<img>` node so we never delete a shared WebRender texture/cache entry still in use.
+        let mut in_band_image_urls: FxHashSet<ServoUrl> = FxHashSet::default();
+        for img in &images {
+            let node = img.upcast::<Node>();
+            if !node.is_in_a_document_tree() {
+                continue;
+            }
+            let protected = self.is_node_protected_by_focus_or_fullscreen(node);
+            let rect = node.border_box_without_reflow();
+            let in_band = protected ||
+                rect.is_none_or(|r| {
+                    let min_x = r.origin.x.to_f32_px();
+                    let min_y = r.origin.y.to_f32_px();
+                    let max_x = min_x + r.size.width.to_f32_px();
+                    let max_y = min_y + r.size.height.to_f32_px();
+                    if img.is_evicted_for_viewport() {
+                        band.intersects_preload_viewport_rect(min_x, min_y, max_x, max_y)
+                    } else {
+                        band.intersects_exit_viewport_rect(min_x, min_y, max_x, max_y)
+                    }
+                });
+            if in_band && let Some(url) = img.current_parsed_url() {
+                in_band_image_urls.insert(url);
+            }
+        }
+        for img in images {
+            let node = img.upcast::<Node>();
+            if !node.is_in_a_document_tree() {
+                continue;
+            }
+            let protected = self.is_node_protected_by_focus_or_fullscreen(node);
+            let rect = node.border_box_without_reflow();
+            if img.is_evicted_for_viewport() {
+                let should_restore = protected ||
+                    rect.is_some_and(|r| {
+                        let min_x = r.origin.x.to_f32_px();
+                        let min_y = r.origin.y.to_f32_px();
+                        let max_x = min_x + r.size.width.to_f32_px();
+                        let max_y = min_y + r.size.height.to_f32_px();
+                        band.intersects_preload_viewport_rect(min_x, min_y, max_x, max_y)
+                    });
+                if should_restore {
+                    let _ = img.restore_bitmap_for_viewport(cx);
+                    if !img.is_evicted_for_viewport() {
+                        metrics.active_images = metrics.active_images.saturating_add(1);
+                    } else {
+                        metrics.evicted_images = metrics.evicted_images.saturating_add(1);
+                        metrics.estimated_ram_saved_bytes = metrics
+                            .estimated_ram_saved_bytes
+                            .saturating_add(img.evicted_bitmap_bytes());
+                    }
+                } else {
+                    metrics.evicted_images = metrics.evicted_images.saturating_add(1);
+                    metrics.estimated_ram_saved_bytes = metrics
+                        .estimated_ram_saved_bytes
+                        .saturating_add(img.evicted_bitmap_bytes());
+                }
+            } else if img.has_decoded_raster_bitmap() {
+                let outside_exit = !protected &&
+                    rect.is_some_and(|r| {
+                        let min_x = r.origin.x.to_f32_px();
+                        let min_y = r.origin.y.to_f32_px();
+                        let max_x = min_x + r.size.width.to_f32_px();
+                        let max_y = min_y + r.size.height.to_f32_px();
+                        !band.intersects_exit_viewport_rect(min_x, min_y, max_x, max_y)
+                    });
+                let can_evict_cache = img
+                    .current_parsed_url()
+                    .is_some_and(|url| !in_band_image_urls.contains(&url));
+                if outside_exit && img.evict_bitmap_for_viewport(cx.no_gc(), can_evict_cache) {
+                    metrics.evicted_images = metrics.evicted_images.saturating_add(1);
+                    metrics.estimated_ram_saved_bytes = metrics
+                        .estimated_ram_saved_bytes
+                        .saturating_add(img.evicted_bitmap_bytes());
+                } else {
+                    metrics.active_images = metrics.active_images.saturating_add(1);
+                }
+            }
+        }
+        metrics.redecoded_images = self.viewport_redecoded_images.get();
+
+        // Layer 2: Modular suspension of ambient/muted `<video>` with strict `MediaProtectionMask`.
+        for media in self.media_elements.snapshot() {
+            let mask = media.viewport_protection_mask();
+            if mask.is_protected() {
+                metrics.protected_media_count = metrics.protected_media_count.saturating_add(1);
+                if media.is_suspended_for_viewport() {
+                    let _ = media.resume_from_viewport(cx);
+                }
+                continue;
+            }
+            let node = media.upcast::<Node>();
+            let rect = node.border_box_without_reflow();
+            if media.is_suspended_for_viewport() {
+                let in_preload = rect.is_some_and(|r| {
+                    let min_x = r.origin.x.to_f32_px();
+                    let min_y = r.origin.y.to_f32_px();
+                    let max_x = min_x + r.size.width.to_f32_px();
+                    let max_y = min_y + r.size.height.to_f32_px();
+                    band.intersects_preload_viewport_rect(min_x, min_y, max_x, max_y)
+                });
+                if in_preload {
+                    let _ = media.resume_from_viewport(cx);
+                } else {
+                    metrics.paused_ambient_videos =
+                        metrics.paused_ambient_videos.saturating_add(1);
+                    let est = if media.viewport_released_player() {
+                        12 * 1024 * 1024
+                    } else {
+                        4 * 1024 * 1024
+                    };
+                    metrics.estimated_ram_saved_bytes =
+                        metrics.estimated_ram_saved_bytes.saturating_add(est);
+                }
+            } else if let Some(r) = rect {
+                let min_x = r.origin.x.to_f32_px();
+                let min_y = r.origin.y.to_f32_px();
+                let max_x = min_x + r.size.width.to_f32_px();
+                let max_y = min_y + r.size.height.to_f32_px();
+                if !band.intersects_exit_viewport_rect(min_x, min_y, max_x, max_y) &&
+                    media.suspend_for_viewport()
+                {
+                    metrics.paused_ambient_videos =
+                        metrics.paused_ambient_videos.saturating_add(1);
+                    let est = if media.viewport_released_player() {
+                        12 * 1024 * 1024
+                    } else {
+                        4 * 1024 * 1024
+                    };
+                    metrics.estimated_ram_saved_bytes =
+                        metrics.estimated_ram_saved_bytes.saturating_add(est);
+                }
+            }
+        }
+        if self.has_active_webaudio() && metrics.protected_media_count == 0 {
+            metrics.protected_media_count = 1;
+        }
+
+        // Layer 3A: Visual pause & resync of CSS/WAAPI animations outside the bidirectional band.
+        if !self.layout_animations_test_enabled {
+            let old_paused = self.viewport_paused_animation_nodes.borrow().clone();
+            let mut next_paused = FxHashSet::default();
+            let mut animating_nodes: Vec<(OpaqueNode, DomRoot<Node>)> =
+                self.animation_manager.rooted_animating_nodes_snapshot();
+            for anim in self.web_animations.borrow().iter() {
+                if (anim.is_relevant() || anim.is_pending()) &&
+                    let Some(effect) = anim.effect_ref() &&
+                    let Some(kf) = effect.downcast::<KeyframeEffect>() &&
+                    let Some(target) = kf.target_element()
+                {
+                    let node = DomRoot::from_ref(target.upcast::<Node>());
+                    let opaque = node.to_opaque();
+                    if !animating_nodes.iter().any(|(o, _)| *o == opaque) {
+                        animating_nodes.push((opaque, node));
+                    }
+                }
+            }
+
+            let no_gc = cx.no_gc();
+            for (opaque, node) in &animating_nodes {
+                let was_paused = old_paused.contains(opaque);
+                let protected = self.is_node_protected_by_focus_or_fullscreen(node);
+                let rect = node.border_box_without_reflow().or_else(|| {
+                    node.downcast::<crate::dom::svg::svggraphicselement::SVGGraphicsElement>()
+                        .and_then(|svg| svg.enclosing_svg_element())
+                        .and_then(|root| root.upcast::<Node>().border_box_without_reflow())
+                });
+                let should_pause = if protected {
+                    false
+                } else if let Some(r) = rect {
+                    let min_x = r.origin.x.to_f32_px();
+                    let min_y = r.origin.y.to_f32_px();
+                    let max_x = min_x + r.size.width.to_f32_px();
+                    let max_y = min_y + r.size.height.to_f32_px();
+                    if was_paused {
+                        !band.intersects_preload_viewport_rect(min_x, min_y, max_x, max_y)
+                    } else {
+                        !band.intersects_exit_viewport_rect(min_x, min_y, max_x, max_y)
+                    }
+                } else {
+                    was_paused
+                };
+                if should_pause {
+                    next_paused.insert(*opaque);
+                } else if was_paused {
+                    // Resync immediately to the real animation timeline value upon re-entering preload margin.
+                    node.dirty(no_gc, NodeDamage::Style);
+                    if let Some(svg_el) = node.downcast::<SVGElement>() {
+                        svg_el.force_invalidate_enclosing_svgs(no_gc);
+                    }
+                }
+            }
+            metrics.paused_animations = next_paused.len() as u64;
+            *self.viewport_paused_animation_nodes.borrow_mut() = next_paused;
+        }
+
+        // Layer 3B: Visual pause & resync of animated/mutated `<svg>` elements outside the band.
+        let svgs: Vec<DomRoot<SVGSVGElement>> = self
+            .tracked_svg_elements
+            .borrow()
+            .iter()
+            .map(|s| DomRoot::from_ref(&**s))
+            .collect();
+        for svg in svgs {
+            let node = svg.upcast::<Node>();
+            if !node.is_in_a_document_tree() {
+                continue;
+            }
+            let was_paused = svg.is_viewport_paused();
+            let protected = self.is_node_protected_by_focus_or_fullscreen(node);
+            let rect = node.border_box_without_reflow();
+            let should_pause = if protected {
+                false
+            } else if let Some(r) = rect {
+                let min_x = r.origin.x.to_f32_px();
+                let min_y = r.origin.y.to_f32_px();
+                let max_x = min_x + r.size.width.to_f32_px();
+                let max_y = min_y + r.size.height.to_f32_px();
+                if was_paused {
+                    !band.intersects_preload_viewport_rect(min_x, min_y, max_x, max_y)
+                } else {
+                    !band.intersects_exit_viewport_rect(min_x, min_y, max_x, max_y)
+                }
+            } else {
+                was_paused
+            };
+            let _ = svg.set_viewport_paused(should_pause, cx.no_gc());
+            if should_pause {
+                metrics.paused_svgs = metrics.paused_svgs.saturating_add(1);
+            }
+        }
+
+        // Layer 3C: Resume any deferred off-band `<canvas>` updates that re-entered preload margin.
+        let mut resumed_canvases = Vec::new();
+        self.viewport_paused_canvases.borrow_mut().retain(|canvas| {
+            let node = canvas.upcast::<Node>();
+            if !node.is_in_a_document_tree() {
+                return false;
+            }
+            let protected = self.is_node_protected_by_focus_or_fullscreen(node);
+            let in_preload = protected ||
+                node.border_box_without_reflow().is_some_and(|r| {
+                    let min_x = r.origin.x.to_f32_px();
+                    let min_y = r.origin.y.to_f32_px();
+                    let max_x = min_x + r.size.width.to_f32_px();
+                    let max_y = min_y + r.size.height.to_f32_px();
+                    band.intersects_preload_viewport_rect(min_x, min_y, max_x, max_y)
+                });
+            if in_preload {
+                resumed_canvases.push(canvas.clone());
+                false
+            } else {
+                true
+            }
+        });
+        for canvas in resumed_canvases {
+            self.mark_canvas_as_dirty(&canvas);
+        }
+        metrics.paused_canvases = self.viewport_paused_canvases.borrow().len() as u64;
+
+        // Layer 4B: Collect display list spatial culling count.
+        metrics.culled_display_items = self.window().layout().culled_display_items_count();
+        metrics.estimated_ram_saved_bytes = metrics
+            .estimated_ram_saved_bytes
+            .saturating_add(metrics.culled_display_items.saturating_mul(256));
+
+        // Layer 5: Bidirectional `<iframe>` throttling (respecting MediaProtectionMask, focus, WebAuthn).
+        for iframe in self.iframes().snapshot_elements() {
+            let node = iframe.upcast::<Node>();
+            if !node.is_in_a_document_tree() || iframe.has_load_blocker() {
+                continue;
+            }
+            let protected = self.is_node_protected_by_focus_or_fullscreen(node) ||
+                iframe
+                    .GetContentDocument()
+                    .is_some_and(|child_doc| child_doc.has_viewport_throttle_immunity());
+            let was_throttled = iframe.is_viewport_throttled();
+            let rect = node.border_box_without_reflow();
+            let should_throttle = if protected {
+                false
+            } else if let Some(r) = rect {
+                let min_x = r.origin.x.to_f32_px();
+                let min_y = r.origin.y.to_f32_px();
+                let max_x = min_x + r.size.width.to_f32_px();
+                let max_y = min_y + r.size.height.to_f32_px();
+                if was_throttled {
+                    !band.intersects_preload_viewport_rect(min_x, min_y, max_x, max_y)
+                } else {
+                    !band.intersects_exit_viewport_rect(min_x, min_y, max_x, max_y)
+                }
+            } else {
+                was_throttled
+            };
+            let _ = iframe.set_viewport_throttled(should_throttle);
+            if iframe.is_viewport_throttled() {
+                metrics.throttled_iframes = metrics.throttled_iframes.saturating_add(1);
+            }
+        }
+
+        self.report_viewport_optimization_metrics(metrics);
+    }
+
+    /// Lightweight post-display-list telemetry update to pick up the freshly built
+    /// display list's spatially culled item count without re-running the full DOM pass.
+    pub(crate) fn refresh_viewport_culled_metrics(&self) {
+        if !self.is_fully_active() || self.ready_state.get() != DocumentReadyState::Complete {
+            return;
+        }
+        let mut metrics = self.last_reported_viewport_metrics.get();
+        let culled = self.window().layout().culled_display_items_count();
+        if culled == metrics.culled_display_items {
+            return;
+        }
+        let prev_bytes = metrics.culled_display_items.saturating_mul(256);
+        let next_bytes = culled.saturating_mul(256);
+        metrics.culled_display_items = culled;
+        metrics.estimated_ram_saved_bytes = metrics
+            .estimated_ram_saved_bytes
+            .saturating_sub(prev_bytes)
+            .saturating_add(next_bytes);
+        self.report_viewport_optimization_metrics(metrics);
+    }
+
+    fn report_viewport_optimization_metrics(&self, metrics: ViewportOptimizationMetrics) {
+        if self.last_reported_viewport_metrics.get() != metrics {
+            self.last_reported_viewport_metrics.set(metrics);
+            self.window()
+                .send_to_embedder(EmbedderMsg::ViewportOptimizationMetrics(
+                    self.webview_id(),
+                    self.window().pipeline_id(),
+                    metrics,
+                ));
         }
     }
 
@@ -2212,6 +2910,10 @@ impl Document {
                 // This isn't part of the specification, but it's useful to have it here to
                 // avoid code duplication.
                 self.notify_embedder_of_load_completion();
+                self.mark_viewport_optimization_dirty();
+                self.add_rendering_update_reason(
+                    RenderingUpdateReason::IntersectionObserverStartedObservingTarget,
+                );
 
                 // Step 3.2: If readinessValue is "complete", and document's load timing info's
                 // DOM complete time is 0, then set document's load timing info's DOM complete
@@ -4164,13 +4866,26 @@ impl Document {
             .set(self.current_rendering_epoch.get().next());
         let current_rendering_epoch = self.current_rendering_epoch.get();
 
-        // All dirty canvases are flushed before updating the rendering.
-        let image_keys: Vec<_> = self
-            .dirty_canvases
-            .borrow_mut()
-            .drain(..)
-            .filter_map(|canvas| canvas.update_rendering(current_rendering_epoch))
-            .collect();
+        // All dirty canvases inside the active band are flushed before updating the rendering;
+        // off-band canvases are deferred until they re-enter the bidirectional preload margin.
+        let mut paused_canvases = Vec::new();
+        let drained_canvases: Vec<_> = self.dirty_canvases.borrow_mut().drain(..).collect();
+        let mut image_keys = Vec::new();
+        for canvas in drained_canvases {
+            if self.is_canvas_paused_outside_band(&canvas) {
+                paused_canvases.push(canvas);
+            } else if let Some(key) = canvas.update_rendering(current_rendering_epoch) {
+                image_keys.push(key);
+            }
+        }
+        if !paused_canvases.is_empty() {
+            let mut deferred = self.viewport_paused_canvases.borrow_mut();
+            for canvas in paused_canvases {
+                if !deferred.iter().any(|existing| existing == &canvas) {
+                    deferred.push(canvas);
+                }
+            }
+        }
 
         // The renderer should wait to display the frame until all canvas images are
         // uploaded. This allows canvas image uploading to happen asynchronously.
@@ -5167,6 +5882,17 @@ impl Document {
             websockets: DOMTracker::new(),
             active_media_elements: Default::default(),
             media_elements: Default::default(),
+            tracked_audio_contexts: Default::default(),
+            active_webauthn_ceremonies: Cell::new(0),
+            tracked_svg_elements: Default::default(),
+            viewport_paused_canvases: Default::default(),
+            viewport_paused_animation_nodes: Default::default(),
+            viewport_last_scroll: Cell::new((0.0, 0.0)),
+            viewport_scroll_dir: Cell::new((0, 0)),
+            viewport_redecoded_images: Cell::new(0),
+            viewport_active_band: Cell::new(None),
+            last_reported_viewport_metrics: Cell::new(ViewportOptimizationMetrics::default()),
+            viewport_optimization_dirty: Cell::new(true),
             media_activity_seq: Cell::new(0),
             muted: Cell::new(false),
             details_name_groups: Default::default(),
@@ -6271,15 +6997,25 @@ impl Document {
     pub(crate) fn maybe_mark_animating_nodes_as_dirty(&self, no_gc: &NoGC) {
         self.flush_pending_svg_dirty_nodes(no_gc);
         let current_timeline_value = self.current_animation_timeline_value();
-        self.animation_manager
-            .mark_animating_nodes_as_dirty(no_gc, current_timeline_value);
+        let paused_nodes = self.viewport_paused_animation_nodes.borrow();
+        self.animation_manager.mark_animating_nodes_as_dirty(
+            no_gc,
+            current_timeline_value,
+            &paused_nodes,
+        );
         for anim in self.web_animations.borrow().iter() {
             if (anim.is_relevant() || anim.is_pending())
                 && let Some(effect) = anim.effect_ref()
                 && let Some(kf) = effect.downcast::<KeyframeEffect>()
                 && let Some(target) = kf.target_element()
             {
-                target.upcast::<Node>().dirty(no_gc, NodeDamage::Style);
+                let target_node = target.upcast::<Node>();
+                if !self.layout_animations_test_enabled &&
+                    paused_nodes.contains(&target_node.to_opaque())
+                {
+                    continue;
+                }
+                target_node.dirty(no_gc, NodeDamage::Style);
                 if let Some(svg_el) = target.downcast::<SVGElement>() {
                     svg_el.force_invalidate_enclosing_svgs(no_gc);
                 }

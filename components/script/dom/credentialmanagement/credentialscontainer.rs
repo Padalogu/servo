@@ -153,6 +153,8 @@ impl CredentialsContainer {
             .task_manager()
             .dom_manipulation_task_source()
             .to_sendable();
+        let doc_for_webauthn = self.global().as_window().Document();
+        doc_for_webauthn.begin_webauthn_ceremony();
         let Ok(callback) = GenericCallback::new(move |result| {
             let Some(trusted_promise) = trusted_promise.take() else {
                 return;
@@ -162,6 +164,7 @@ impl CredentialsContainer {
             task_source.queue(task!(webauthn_get_response: move |cx| {
                 let promise = trusted_promise.root(cx);
                 let global = trusted_global.root();
+                global.as_window().Document().end_webauthn_ceremony();
                 if !promise.is_pending() {
                     return;
                 }
@@ -180,6 +183,7 @@ impl CredentialsContainer {
                 }
             }));
         }) else {
+            doc_for_webauthn.end_webauthn_ceremony();
             promise.reject_error(cx, Error::Operation(None));
             return Ok(promise);
         };
@@ -353,6 +357,8 @@ impl CredentialsContainer {
             .task_manager()
             .dom_manipulation_task_source()
             .to_sendable();
+        let doc_for_webauthn = self.global().as_window().Document();
+        doc_for_webauthn.begin_webauthn_ceremony();
         let Ok(callback) = GenericCallback::new(move |result| {
             let Some(trusted_promise) = trusted_promise.take() else {
                 return;
@@ -362,6 +368,7 @@ impl CredentialsContainer {
             task_source.queue(task!(webauthn_create_response: move |cx| {
                 let promise = trusted_promise.root(cx);
                 let global = trusted_global.root();
+                global.as_window().Document().end_webauthn_ceremony();
                 if !promise.is_pending() {
                     return;
                 }
@@ -385,6 +392,7 @@ impl CredentialsContainer {
                 }
             }));
         }) else {
+            doc_for_webauthn.end_webauthn_ceremony();
             promise.reject_error(cx, Error::Operation(None));
             return Ok(promise);
         };

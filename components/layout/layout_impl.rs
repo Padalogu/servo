@@ -297,6 +297,21 @@ pub struct LayoutThread {
     /// Single-entry cache for `getComputedStyle()` queries on unstyled (`display: none`) nodes,
     /// avoiding repeated full Stylo selector cascades when JS reads many properties of the same node.
     last_unstyled_resolved_style: RefCell<Option<(TrustedNodeAddress, u64, ServoArc<ComputedValues>)>>,
+
+    /// Last-remembered `(inline_size, block_size)` for `content-visibility: auto` elements.
+    remembered_intrinsic_sizes: Arc<parking_lot::RwLock<FxHashMap<OpaqueNode, (Au, Au)>>>,
+
+    /// Bidirectional active band used for display list spatial culling (None when disabled).
+    viewport_active_band: Cell<Option<embedder_traits::ViewportActiveBand>>,
+
+    /// Active band snapshot that was used when constructing the latest display list.
+    last_display_list_cull_band: Cell<Option<embedder_traits::ViewportActiveBand>>,
+
+    /// Number of display items culled during the most recent display list construction.
+    culled_display_items_count: Cell<u64>,
+
+    /// Whether any laid-out element in this document uses `content-visibility: auto`.
+    has_content_visibility_auto: Cell<bool>,
 }
 
 pub struct LayoutFactoryImpl();
@@ -1117,6 +1132,37 @@ impl Layout for LayoutThread {
     fn font_context(&self) -> &Arc<FontContext> {
         &self.font_context
     }
+
+    fn set_viewport_active_band(&self, band: Option<embedder_traits::ViewportActiveBand>) {
+        self.viewport_active_band.set(band);
+        let last = self.last_display_list_cull_band.get();
+        let needs_rebuild = match (band, last) {
+            (None, None) => false,
+            (Some(_), None) | (None, Some(_)) => true,
+            (Some(cur), Some(prev)) => {
+                let (px0, py0, px1, py1) = prev.exit_doc_bounds();
+                let safety_x = cur.viewport_w * 0.35;
+                let safety_y = cur.viewport_h * 0.35;
+                cur.scroll_x < px0 + safety_x ||
+                    cur.scroll_x + cur.viewport_w > px1 - safety_x ||
+                    cur.scroll_y < py0 + safety_y ||
+                    cur.scroll_y + cur.viewport_h > py1 - safety_y ||
+                    (cur.margin_up - prev.margin_up).abs() > cur.viewport_h * 0.25 ||
+                    (cur.margin_down - prev.margin_down).abs() > cur.viewport_h * 0.25
+            },
+        };
+        if needs_rebuild {
+            self.need_new_display_list.set(true);
+        }
+    }
+
+    fn culled_display_items_count(&self) -> u64 {
+        self.culled_display_items_count.get()
+    }
+
+    fn has_content_visibility_auto(&self) -> bool {
+        self.has_content_visibility_auto.get()
+    }
 }
 
 impl LayoutThread {
@@ -1200,6 +1246,11 @@ impl LayoutThread {
             has_scroll_driven_animations: Cell::new(false),
             scroll_driven_update_pending: Cell::new(false),
             last_unstyled_resolved_style: RefCell::new(None),
+            remembered_intrinsic_sizes: Arc::new(parking_lot::RwLock::new(FxHashMap::default())),
+            viewport_active_band: Cell::new(None),
+            last_display_list_cull_band: Cell::new(None),
+            culled_display_items_count: Cell::new(0),
+            has_content_visibility_auto: Cell::new(false),
         }
     }
 
@@ -1767,6 +1818,8 @@ impl LayoutThread {
                 parallelism_job_size_minimum: pref!(layout_parallelism_job_size_minimum) as usize,
                 device_size: reflow_request.viewport_details.device_size.cast_unit(),
                 has_size_containers: std::sync::atomic::AtomicBool::new(false),
+                has_content_visibility_auto: std::sync::atomic::AtomicBool::new(false),
+                remembered_intrinsic_sizes: self.remembered_intrinsic_sizes.clone(),
             };
 
             let mut dirty_root = dangerous_root_element.as_node();
@@ -1974,6 +2027,12 @@ impl LayoutThread {
                     rayon_pool,
                     accessibility_damage.as_mut().map(|map| &mut **map),
                 );
+                if layout_context
+                    .has_content_visibility_auto
+                    .load(Ordering::Relaxed)
+                {
+                    self.has_content_visibility_auto.set(true);
+                }
                 if !ran_layout {
                     (Some(ReflowPhasesRun::empty()), IFrameSizes::default())
                 } else {
@@ -2044,6 +2103,8 @@ impl LayoutThread {
                         as usize,
                     device_size: reflow_request.viewport_details.device_size.cast_unit(),
                     has_size_containers: std::sync::atomic::AtomicBool::new(false),
+                    has_content_visibility_auto: std::sync::atomic::AtomicBool::new(false),
+                    remembered_intrinsic_sizes: self.remembered_intrinsic_sizes.clone(),
                 };
 
                 let pass_dirty_root = {
@@ -2177,6 +2238,8 @@ impl LayoutThread {
             parallelism_job_size_minimum: pref!(layout_parallelism_job_size_minimum) as usize,
             device_size: reflow_request.viewport_details.device_size.cast_unit(),
             has_size_containers: std::sync::atomic::AtomicBool::new(false),
+            has_content_visibility_auto: std::sync::atomic::AtomicBool::new(false),
+            remembered_intrinsic_sizes: self.remembered_intrinsic_sizes.clone(),
         };
 
         let pass_dirty_root = {
@@ -2455,6 +2518,8 @@ impl LayoutThread {
             },
         };
 
+        let active_band = self.viewport_active_band.get();
+        let mut culled_display_items = 0u64;
         let built_display_list = DisplayListBuilder::build(
             stacking_context_tree,
             fragment_tree,
@@ -2466,7 +2531,11 @@ impl LayoutThread {
             reflow_statistics,
             reflow_request.frame_focused,
             self.is_iframe,
+            active_band,
+            &mut culled_display_items,
         );
+        self.last_display_list_cull_band.set(active_band);
+        self.culled_display_items_count.set(culled_display_items);
 
         stacking_context_tree.paint_info.paint_timing_info = reflow_request.paint_timing_info;
         stacking_context_tree.paint_info.paint_timing_report = paint_timing_handler

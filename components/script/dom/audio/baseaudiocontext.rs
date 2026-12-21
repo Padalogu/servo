@@ -252,6 +252,9 @@ impl BaseAudioContext {
     /// Set audio context state
     pub(crate) fn set_state_attribute(&self, state: AudioContextState) {
         self.state.set(state);
+        if state == AudioContextState::Running {
+            self.global().as_window().Document().track_audio_context(self);
+        }
     }
 
     pub(crate) fn resume(&self) {
@@ -266,7 +269,7 @@ impl BaseAudioContext {
                         let this = this.root();
                         this.fulfill_in_flight_resume_promises(cx, || {
                             if this.state.get() != AudioContextState::Running {
-                                this.state.set(AudioContextState::Running);
+                                this.set_state_attribute(AudioContextState::Running);
                                 this.global().task_manager().dom_manipulation_task_source().queue_simple_event(
                                     this.upcast(),
                                     atom!("statechange"),

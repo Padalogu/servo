@@ -2650,6 +2650,11 @@ impl Window {
         // as the associated element, if there is one, or null otherwise, and the scroll
         // behavior being the value of the behavior dictionary member of options.
         self.perform_a_scroll_with_intent(cx, x, y, scroll_id, behavior, None, intent);
+        let doc = self.Document();
+        doc.mark_viewport_optimization_dirty();
+        doc.add_rendering_update_reason(
+            RenderingUpdateReason::IntersectionObserverStartedObservingTarget,
+        );
     }
 
     /// <https://drafts.csswg.org/cssom-view/#perform-a-scroll>
@@ -3990,11 +3995,25 @@ impl Window {
 
     /// Set whether to use less resources by running timers at a heavily limited rate.
     pub(crate) fn set_throttled(&self, throttled: bool) {
-        if self.throttled.get() == throttled {
+        let is_child_iframe = self
+            .window_proxy
+            .get()
+            .is_some_and(|wp| wp.parent().is_some());
+        let effective_throttled = if throttled &&
+            is_child_iframe &&
+            self.document
+                .get()
+                .is_some_and(|doc| doc.has_viewport_throttle_immunity())
+        {
+            false
+        } else {
+            throttled
+        };
+        if self.throttled.get() == effective_throttled {
             return;
         }
-        self.throttled.set(throttled);
-        if throttled {
+        self.throttled.set(effective_throttled);
+        if effective_throttled {
             self.as_global_scope().slow_down_timers();
             self.image_cache().purge_inactive_decoded_memory();
             if let Some(document) = self.document.get() {
@@ -4264,6 +4283,9 @@ impl Window {
             }
             let node = unsafe { from_untrusted_node_address(node) };
             let svg = node.downcast::<SVGSVGElement>().unwrap();
+            if svg.is_viewport_paused() {
+                continue;
+            }
             if is_update_rendering {
                 if svg.serialize_and_cache_subtree(cx) {
                     svg.set_skip_layout_requeue(true);

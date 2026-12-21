@@ -971,6 +971,9 @@ pub enum ScriptToConstellationMessage {
     /// aggregate lock count and notify the provider only when the count transitions from N to 0.
     /// <https://w3c.github.io/screen-wake-lock/#dfn-release-wake-lock>
     ReleaseWakeLock(WakeLockType),
+    /// Notify the constellation that a child `<iframe>` pipeline is outside/inside the parent's
+    /// bidirectional active viewport band and should be throttled/unthrottled accordingly.
+    SetIFrameViewportThrottled(PipelineId, bool),
 }
 
 impl fmt::Debug for ScriptToConstellationMessage {

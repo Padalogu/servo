@@ -349,6 +349,12 @@ impl<'dom> LayoutNode<'dom> for ServoLayoutNode<'dom> {
     fn is_root_of_user_agent_widget(&self) -> bool {
         self.node.is_root_of_user_agent_widget()
     }
+
+    #[expect(unsafe_code)]
+    fn is_content_visibility_auto_skipped(&self) -> bool {
+        self.pseudo_element_chain.is_empty() &&
+            unsafe { self.node.get_flag(NodeFlags::CONTENT_VISIBILITY_AUTO_SKIPPED) }
+    }
 }
 
 impl NodeInfo for ServoLayoutNode<'_> {

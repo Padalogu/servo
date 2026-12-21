@@ -240,6 +240,10 @@ impl From<ServoLayoutNode<'_>> for BaseFragmentInfo {
             }
         };
 
+        if node.is_content_visibility_auto_skipped() {
+            flags.insert(FragmentFlags::CONTENT_VISIBILITY_AUTO_SKIPPED);
+        }
+
         Self {
             tag: Some(node.into()),
             flags,
@@ -250,7 +254,7 @@ impl From<ServoLayoutNode<'_>> for BaseFragmentInfo {
 bitflags! {
     /// Flags used to track various information about a DOM node during layout.
     #[derive(Clone, Copy, Debug)]
-    pub(crate) struct FragmentFlags: u16 {
+    pub(crate) struct FragmentFlags: u32 {
         /// Whether or not the node that created this fragment is a `<body>` element on an HTML document.
         const IS_BODY_ELEMENT_OF_HTML_ELEMENT_ROOT = 1 << 0;
         /// Whether or not the node that created this Fragment is a `<br>` element, or a `::before`
@@ -299,6 +303,8 @@ bitflags! {
         /// `containertimingignore` attribute, so that it and its descendants do not
         /// contribute to any enclosing container root.
         const IS_CONTAINER_TIMING_IGNORE = 1 << 15;
+        /// Whether this node has `content-visibility: auto` and is currently skipped (off-band).
+        const CONTENT_VISIBILITY_AUTO_SKIPPED = 1 << 16;
     }
 }
 

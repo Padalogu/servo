@@ -352,4 +352,42 @@ pub trait ImageCache: Sync + Send {
     /// Purge expendable decoded/mask/unreferenced image memory when a tab becomes hidden/throttled
     /// without breaking images still held by live DOM elements.
     fn purge_inactive_decoded_memory(&self) {}
+
+    /// Releases the decompressed RGBA bitmap and WebRender texture for a completed raster image
+    /// when outside the bidirectional viewport active band (if no other live DOM holder retains it),
+    /// while preserving intrinsic metadata and compressed source bytes for fast async re-decode.
+    /// Returns the number of decoded bitmap bytes reclaimed (`0` if still in use or already evicted).
+    fn evict_decoded_bitmap_for_viewport(
+        &self,
+        _url: &ServoUrl,
+        _origin: &ImmutableOrigin,
+        _cors_setting: &Option<CorsSettings>,
+    ) -> u64 {
+        0
+    }
+
+    /// Ensures a previously viewport-evicted image is decoded again at high priority.
+    /// Returns `Some(image)` immediately if already resident in the cache; otherwise schedules
+    /// async re-decoding on the decoder thread pool and notifies `callback` upon completion.
+    fn request_priority_redecode_for_viewport(
+        &self,
+        _url: ServoUrl,
+        _origin: ImmutableOrigin,
+        _cors_setting: Option<CorsSettings>,
+        _pipeline_id: PipelineId,
+        _callback: ImageCacheResponseCallback,
+    ) -> Option<Image> {
+        None
+    }
+
+    /// Synchronously decodes a viewport-evicted raster image from its retained compressed bytes
+    /// (used when synchronous JS APIs like `CanvasRenderingContext2D.drawImage` access an off-band `<img>`).
+    fn decode_evicted_raster_sync(
+        &self,
+        _url: &ServoUrl,
+        _origin: &ImmutableOrigin,
+        _cors_setting: &Option<CorsSettings>,
+    ) -> Option<Arc<RasterImage>> {
+        None
+    }
 }

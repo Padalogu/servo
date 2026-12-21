@@ -1380,6 +1380,7 @@ impl ScriptThread {
                 // TODO(stevennovaryo): The time attribute should be relative to the time origin of the global object
                 document.update_intersection_observer_steps(cx, CrossProcessInstant::now());
                 document.update_lazy_images_steps(cx);
+                document.update_viewport_optimization_steps(cx);
             }
 
             // See <https://github.com/whatwg/html/issues/12704>.
@@ -1397,6 +1398,9 @@ impl ScriptThread {
             // > doc and its node navigable to reflect the current state.
             if document.update_the_rendering(cx).0.needs_frame() {
                 painters_generating_frames.insert(document.webview_id().into());
+                if !document.window().throttled() {
+                    document.refresh_viewport_culled_metrics();
+                }
             }
 
             // TODO: Process top layer removals according to
@@ -2222,10 +2226,23 @@ impl ScriptThread {
             },
             ScriptThreadMessage::PreferencesUpdated(updates) => {
                 let mut current_preferences = prefs::get().clone();
+                let mut viewport_opt_changed = false;
                 for (name, value) in updates {
+                    if name.starts_with("viewport_optimization_") {
+                        viewport_opt_changed = true;
+                    }
                     current_preferences.set_value(&name, value);
                 }
                 prefs::set(current_preferences);
+                if viewport_opt_changed {
+                    for (_, doc) in self.documents.borrow().iter() {
+                        doc.mark_viewport_optimization_dirty();
+                        doc.add_rendering_update_reason(
+                            RenderingUpdateReason::IntersectionObserverStartedObservingTarget,
+                        );
+                    }
+                    self.set_needs_rendering_update();
+                }
             },
             ScriptThreadMessage::ForwardKeyboardScroll(pipeline_id, scroll) => {
                 if let Some(document) = self.documents.borrow().find_document(pipeline_id) {
@@ -2312,6 +2329,13 @@ impl ScriptThread {
             doc.add_rendering_update_reason(
                 RenderingUpdateReason::IntersectionObserverStartedObservingTarget,
             );
+        }
+        if !scroll_states.offsets.is_empty() {
+            doc.mark_viewport_optimization_dirty();
+            doc.add_rendering_update_reason(
+                RenderingUpdateReason::IntersectionObserverStartedObservingTarget,
+            );
+            self.set_needs_rendering_update();
         }
     }
 

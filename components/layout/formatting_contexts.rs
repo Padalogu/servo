@@ -13,6 +13,7 @@ use style::context::SharedStyleContext;
 use style::logical_geometry::LogicalAxis;
 use style::properties::ComputedValues;
 use style::selector_parser::PseudoElement;
+use style::values::computed::ContentVisibility;
 
 use crate::context::LayoutContext;
 use crate::dom::{LayoutBox, NodeExt, WeakLayoutBox};
@@ -300,9 +301,17 @@ impl IndependentFormattingContext {
             .style()
             .contains_inline_size(self.base.base_fragment_info.flags)
         {
-            let size = self
-                .style()
-                .contain_intrinsic_inline_size()
+            let remembered = if self.style().has_contain_intrinsic_inline_auto() {
+                self.base
+                    .base_fragment_info
+                    .tag
+                    .and_then(|tag| layout_context.remembered_intrinsic_size(tag.node))
+                    .map(|(inline, _)| inline)
+            } else {
+                None
+            };
+            let size = remembered
+                .or_else(|| self.style().contain_intrinsic_inline_size())
                 .unwrap_or_default();
             return InlineContentSizesResult {
                 sizes: ContentSizes::from(size),
@@ -574,14 +583,31 @@ impl IndependentFormattingContext {
                 containing_block,
             ),
         };
-        if self
-            .style()
-            .contains_block_size(self.base.base_fragment_info.flags)
-        {
-            result.content_block_size = self
-                .style()
-                .contain_intrinsic_block_size()
+        let flags = self.base.base_fragment_info.flags;
+        if self.style().contains_block_size(flags) {
+            let remembered = if self.style().has_contain_intrinsic_block_auto() {
+                self.base
+                    .base_fragment_info
+                    .tag
+                    .and_then(|tag| layout_context.remembered_intrinsic_size(tag.node))
+                    .map(|(_, block)| block)
+            } else {
+                None
+            };
+            result.content_block_size = remembered
+                .or_else(|| self.style().contain_intrinsic_block_size())
                 .unwrap_or_default();
+        } else if self.style().get_box().content_visibility == ContentVisibility::Auto &&
+            !flags.contains(FragmentFlags::CONTENT_VISIBILITY_AUTO_SKIPPED)
+        {
+            if let Some(tag) = self.base.base_fragment_info.tag {
+                let inline_sz = containing_block_for_children.size.inline;
+                layout_context.record_remembered_intrinsic_size(
+                    tag.node,
+                    inline_sz,
+                    result.content_block_size,
+                );
+            }
         }
         result
     }

@@ -94,6 +94,10 @@ pub struct Pipeline {
     /// no active document, the [`Pipeline`] will never be unthrottled. Throttled pipelines do
     /// not update animations and their timers are slowed.
     has_active_document: bool,
+
+    /// Whether this child `<iframe>` pipeline is currently throttled by its parent's
+    /// bidirectional viewport active band.
+    pub(crate) viewport_throttled: bool,
 }
 
 impl Pipeline {
@@ -206,6 +210,7 @@ impl Pipeline {
             focus_sequence: FocusSequenceNumber::default(),
             // Assume that every new Pipeline has an active document until told otherwise.
             has_active_document: true,
+            viewport_throttled: false,
         };
 
         if webview_hidden {

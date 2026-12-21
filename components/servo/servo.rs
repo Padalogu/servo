@@ -298,6 +298,8 @@ struct ServoInner {
     geolocation_watches: RefCell<FxHashMap<PipelineId, Vec<GeolocationWatchId>>>,
     /// Tracks whether `LostConnectionWithBackend` has already been reported to the delegate.
     reported_backend_disconnect: Cell<bool>,
+    /// Latest per-pipeline modular viewport optimization metrics reported by script threads.
+    viewport_metrics: RefCell<FxHashMap<(WebViewId, PipelineId), ViewportOptimizationMetrics>>,
 }
 
 impl ServoInner {
@@ -910,6 +912,11 @@ impl ServoInner {
                         .request_webauthn_is_uvpaa(webview, request);
                 }
             },
+            EmbedderMsg::ViewportOptimizationMetrics(webview_id, pipeline_id, metrics) => {
+                self.viewport_metrics
+                    .borrow_mut()
+                    .insert((webview_id, pipeline_id), metrics);
+            },
         }
     }
 
@@ -939,6 +946,9 @@ impl ServoInner {
                 }
             },
             ConstellationToEmbedderMsg::WebViewClosed(webview_id) => {
+                self.viewport_metrics
+                    .borrow_mut()
+                    .retain(|(wv, _), _| *wv != webview_id);
                 if let Some(webview) = self.get_webview_handle(webview_id) {
                     webview.delegate().notify_closed(webview);
                 }
@@ -993,6 +1003,9 @@ impl ServoInner {
                 }
             },
             ConstellationToEmbedderMsg::PipelineExited(pipeline_id) => {
+                self.viewport_metrics
+                    .borrow_mut()
+                    .retain(|(_, pid), _| *pid != pipeline_id);
                 let orphaned = self
                     .geolocation_watches
                     .borrow()
@@ -1212,6 +1225,7 @@ impl Servo {
             event_loop_waker,
             geolocation_watches: Default::default(),
             reported_backend_disconnect: Cell::new(false),
+            viewport_metrics: Default::default(),
         }))
     }
 
@@ -1304,6 +1318,61 @@ impl Servo {
         let mut preferences = prefs::get().clone();
         preferences.set_value(name, value);
         prefs::set(preferences);
+    }
+
+    pub fn set_viewport_optimization_preferences(
+        &self,
+        enabled: bool,
+        preload_margin: f64,
+        directional_bias: f64,
+        exit_hysteresis: f64,
+    ) {
+        let mut preferences = prefs::get().clone();
+        preferences.viewport_optimization_enabled = enabled;
+        preferences.viewport_optimization_preload_margin = preload_margin;
+        preferences.viewport_optimization_directional_bias = directional_bias;
+        preferences.viewport_optimization_exit_hysteresis = exit_hysteresis;
+        prefs::set(preferences);
+        if !opts::get().multiprocess {
+            self.0.constellation_proxy.send(
+                EmbedderToConstellationMessage::PreferencesUpdated(vec![
+                    ("viewport_optimization_enabled", PrefValue::Bool(enabled)),
+                    (
+                        "viewport_optimization_preload_margin",
+                        PrefValue::Float(preload_margin),
+                    ),
+                    (
+                        "viewport_optimization_directional_bias",
+                        PrefValue::Float(directional_bias),
+                    ),
+                    (
+                        "viewport_optimization_exit_hysteresis",
+                        PrefValue::Float(exit_hysteresis),
+                    ),
+                ]),
+            );
+        }
+    }
+
+    pub fn viewport_optimization_metrics(&self) -> ViewportOptimizationMetrics {
+        let mut total = ViewportOptimizationMetrics::default();
+        for metrics in self.0.viewport_metrics.borrow().values() {
+            total.accumulate(metrics);
+        }
+        total
+    }
+
+    pub fn viewport_optimization_metrics_for_webview(
+        &self,
+        webview_id: WebViewId,
+    ) -> ViewportOptimizationMetrics {
+        let mut total = ViewportOptimizationMetrics::default();
+        for ((wv, _), metrics) in self.0.viewport_metrics.borrow().iter() {
+            if *wv == webview_id {
+                total.accumulate(metrics);
+            }
+        }
+        total
     }
 
     pub fn network_manager<'a>(&'a self) -> Ref<'a, NetworkManager> {

@@ -255,6 +255,11 @@ pub trait LayoutNode<'dom>: Copy + Debug + NodeInfo + Send + Sync {
     /// Set whether or not this node has an active pseudo-element style with a `content`
     /// attribute that uses `attr`.
     fn set_uses_content_attribute_with_attr(&self, _uses_content_attribute_with_attr: bool);
+
+    /// Whether this node has `content-visibility: auto` and is currently skipped (off-band).
+    fn is_content_visibility_auto_skipped(&self) -> bool {
+        false
+    }
 }
 
 /// A node that can be passed to `stylo` and `selectors` that allows accessing the

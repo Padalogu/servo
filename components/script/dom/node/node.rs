@@ -211,7 +211,9 @@ bitflags! {
         /// deferred by a previous style-only reflow.
         const HAS_DIRTY_LAYOUT_DESCENDANTS = 1 << 4;
 
-        // There is one free bit here.
+        /// Whether this node has `content-visibility: auto` and is currently outside the
+        /// bidirectional active band (not relevant to the user), so its contents are skipped.
+        const CONTENT_VISIBILITY_AUTO_SKIPPED = 1 << 5;
 
         /// Specifies whether the parser has set an associated form owner for
         /// this element. Only applicable for form-associatable elements.

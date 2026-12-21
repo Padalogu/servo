@@ -14,6 +14,7 @@ use servo_arc::Arc as ServoArc;
 use style::dom::NodeInfo;
 use style::properties::ComputedValues;
 use style::selector_parser::PseudoElement;
+use style::values::computed::ContentVisibility;
 use style::values::generics::counters::{Content, ContentItem};
 use style::values::specified::Quotes;
 
@@ -150,6 +151,19 @@ fn traverse_children_of<'dom>(
     parent_element_info
         .node
         .set_uses_content_attribute_with_attr(false);
+
+    match parent_element_info.style.get_box().content_visibility {
+        ContentVisibility::Hidden => return,
+        ContentVisibility::Auto => {
+            context
+                .has_content_visibility_auto
+                .store(true, std::sync::atomic::Ordering::Relaxed);
+            if parent_element_info.node.is_content_visibility_auto_skipped() {
+                return;
+            }
+        },
+        _ => {},
+    }
 
     let is_element = parent_element_info.pseudo_element_chain().is_empty();
     if is_element {

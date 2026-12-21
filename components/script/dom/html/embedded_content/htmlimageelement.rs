@@ -139,6 +139,12 @@ pub(crate) struct HTMLImageElement {
     /// Deferred image request when `loading="lazy"` postpones network fetch until near viewport.
     #[no_trace]
     deferred_lazy_request: DomRefCell<Option<(ServoUrl, USVString, f64)>>,
+    /// Whether this image's decoded RGBA bitmap was evicted while outside the bidirectional active band.
+    evicted_for_viewport: Cell<bool>,
+    /// Whether a priority async re-decode is currently in flight after re-entering the active band.
+    redecoding_for_viewport: Cell<bool>,
+    /// Decoded bitmap bytes last reclaimed when this image was evicted off-band.
+    evicted_bitmap_bytes: Cell<u64>,
 }
 
 impl HTMLImageElement {
@@ -169,11 +175,169 @@ impl HTMLImageElement {
 
     /// Gets the copy of the raster image data.
     pub(crate) fn get_raster_image_data(&self) -> Option<Snapshot> {
-        let Some(raster_image) = self.image_data()?.as_raster_image() else {
-            warn!("Vector image is not supported as raster image source");
-            return None;
+        if let Some(raster_image) = self.image_data().and_then(|img| img.as_raster_image()) {
+            return Some(raster_image.as_snapshot());
+        }
+        if self.evicted_for_viewport.get() {
+            let parsed_url = self.current_request.borrow().parsed_url.clone()?;
+            let window = self.owner_window();
+            let raster = window.image_cache().decode_evicted_raster_sync(
+                &parsed_url,
+                window.origin().immutable(),
+                &cors_setting_for_element(self.upcast()),
+            )?;
+            return Some(raster.as_snapshot());
+        }
+        warn!("Vector image is not supported as raster image source");
+        None
+    }
+
+    pub(crate) fn is_evicted_for_viewport(&self) -> bool {
+        self.evicted_for_viewport.get()
+    }
+
+    pub(crate) fn evicted_bitmap_bytes(&self) -> u64 {
+        self.evicted_bitmap_bytes.get()
+    }
+
+    pub(crate) fn has_decoded_raster_bitmap(&self) -> bool {
+        matches!(
+            self.current_request.borrow().image,
+            Some(Image::Raster(_))
+        )
+    }
+
+    pub(crate) fn current_parsed_url(&self) -> Option<ServoUrl> {
+        self.current_request.borrow().parsed_url.clone()
+    }
+
+    /// Releases this image's decompressed RGBA bitmap & WebRender texture when outside the
+    /// bidirectional active band + exit hysteresis, preserving intrinsic `metadata` (`width x height`),
+    /// `State::CompletelyAvailable`, and compressed bytes so `scrollHeight` and DOM properties
+    /// (`naturalWidth`, `naturalHeight`, `complete`) remain 100% invariant.
+    pub(crate) fn evict_bitmap_for_viewport(&self, no_gc: &NoGC, evict_cache: bool) -> bool {
+        if self.evicted_for_viewport.get() ||
+            !matches!(self.image_request.get(), ImageRequestPhase::Current)
+        {
+            return false;
+        }
+        let parsed_url = {
+            let mut req = self.current_request.safe_borrow_mut(no_gc);
+            if !matches!(req.state, State::CompletelyAvailable) {
+                return false;
+            }
+            let Some(url) = req.parsed_url.clone() else {
+                return false;
+            };
+            let Some(Image::Raster(ref raster)) = req.image else {
+                return false;
+            };
+            if raster.should_animate() || req.metadata.is_none() {
+                return false;
+            }
+            // Drop this element's Arc<RasterImage> reference while preserving metadata & state.
+            req.image = None;
+            url
         };
-        Some(raster_image.as_snapshot())
+
+        let reclaimed = if evict_cache {
+            let window = self.owner_window();
+            window.image_cache().evict_decoded_bitmap_for_viewport(
+                &parsed_url,
+                window.origin().immutable(),
+                &cors_setting_for_element(self.upcast()),
+            )
+        } else {
+            0
+        };
+        // Mark dirty so Layout replaces ReplacedContents's Arc<RasterImage> with metadata-only sizing
+        // (same intrinsic width/height, zero layout jump) and drops the last CPU RGBA reference.
+        self.upcast::<Node>().dirty(no_gc, NodeDamage::Other);
+        self.evicted_for_viewport.set(true);
+        self.redecoding_for_viewport.set(false);
+        self.evicted_bitmap_bytes.set(reclaimed);
+        true
+    }
+
+    /// Triggers priority async re-decode when an evicted image re-enters the bidirectional preload band.
+    /// Does not fire spurious DOM `load` / `loadend` events.
+    pub(crate) fn restore_bitmap_for_viewport(&self, cx: &mut JSContext) -> bool {
+        if !self.evicted_for_viewport.get() || self.redecoding_for_viewport.get() {
+            return false;
+        }
+        let Some(parsed_url) = self.current_request.borrow().parsed_url.clone() else {
+            self.evicted_for_viewport.set(false);
+            self.evicted_bitmap_bytes.set(0);
+            return false;
+        };
+
+        let window = self.owner_window();
+        let origin = window.origin().immutable().clone();
+        let cors_setting = cors_setting_for_element(self.upcast());
+        let pipeline_id = window.pipeline_id();
+        let generation = self.generation_id();
+        let trusted_node = Trusted::new(self);
+        let task_source = window
+            .as_global_scope()
+            .task_manager()
+            .networking_task_source()
+            .to_sendable();
+
+        let callback = Box::new(move |msg: net_traits::image_cache::ImageCacheResponseMessage| {
+            let net_traits::image_cache::ImageCacheResponseMessage::NotifyPendingImageLoadStatus(
+                pending,
+            ) = msg
+            else {
+                return;
+            };
+            let trusted = trusted_node.clone();
+            let _ = task_source.queue(task!(restore_viewport_image_bitmap: move |cx| {
+                let element = trusted.root();
+                if generation != element.generation_id() {
+                    return;
+                }
+                element.redecoding_for_viewport.set(false);
+                if !element.evicted_for_viewport.get() {
+                    return;
+                }
+                if let ImageResponse::Loaded(image, _) = pending.response {
+                    {
+                        let mut req = element.current_request.safe_borrow_mut(cx.no_gc());
+                        if matches!(req.state, State::CompletelyAvailable) {
+                            req.image = Some(image);
+                        }
+                    }
+                    element.evicted_for_viewport.set(false);
+                    element.evicted_bitmap_bytes.set(0);
+                    element.owner_document().record_viewport_image_redecoded();
+                    element.upcast::<Node>().dirty(cx.no_gc(), NodeDamage::Other);
+                }
+            }));
+        });
+
+        if let Some(image) = window.image_cache().request_priority_redecode_for_viewport(
+            parsed_url,
+            origin,
+            cors_setting,
+            pipeline_id,
+            callback,
+        ) {
+            {
+                let mut req = self.current_request.safe_borrow_mut(cx.no_gc());
+                if matches!(req.state, State::CompletelyAvailable) {
+                    req.image = Some(image);
+                }
+            }
+            self.evicted_for_viewport.set(false);
+            self.redecoding_for_viewport.set(false);
+            self.evicted_bitmap_bytes.set(0);
+            self.owner_document().record_viewport_image_redecoded();
+            self.upcast::<Node>().dirty(cx.no_gc(), NodeDamage::Other);
+            return true;
+        }
+
+        self.redecoding_for_viewport.set(true);
+        true
     }
 
     pub(crate) fn is_lazy_loading(&self) -> bool {
@@ -659,6 +823,9 @@ impl HTMLImageElement {
         match request {
             ImageRequestPhase::Current => {
                 LoadBlocker::terminate(cx, &self.current_request.borrow().blocker);
+                self.evicted_for_viewport.set(false);
+                self.redecoding_for_viewport.set(false);
+                self.evicted_bitmap_bytes.set(0);
 
                 let mut request = self.current_request.safe_borrow_mut(cx);
                 request.state = state;
@@ -689,6 +856,9 @@ impl HTMLImageElement {
         url: &ServoUrl,
         src: &USVString,
     ) {
+        self.evicted_for_viewport.set(false);
+        self.redecoding_for_viewport.set(false);
+        self.evicted_bitmap_bytes.set(0);
         {
             let mut request = request.safe_borrow_mut(cx.no_gc());
             request.parsed_url = Some(url.clone());
@@ -1439,6 +1609,9 @@ impl HTMLImageElement {
             image_decode_promises: DomRefCell::new(vec![]),
             line_number: creator.return_line_number(),
             deferred_lazy_request: DomRefCell::new(None),
+            evicted_for_viewport: Cell::new(false),
+            redecoding_for_viewport: Cell::new(false),
+            evicted_bitmap_bytes: Cell::new(0),
         }
     }
 

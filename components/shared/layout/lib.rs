@@ -33,7 +33,9 @@ use app_units::Au;
 use background_hang_monitor_api::BackgroundHangMonitorRegister;
 use bitflags::bitflags;
 pub use container_timing_record::ContainerTimingRecord;
-use embedder_traits::{Cursor, ScriptToEmbedderChan, Theme, UntrustedNodeAddress, ViewportDetails};
+use embedder_traits::{
+    Cursor, ScriptToEmbedderChan, Theme, UntrustedNodeAddress, ViewportActiveBand, ViewportDetails,
+};
 use euclid::{Point2D, Rect, SideOffsets2D};
 use fonts::{FontContext, WebFontDocumentContext, WebFontSetDifference};
 pub use largest_contentful_paint_candidate::LCPCandidate;
@@ -516,6 +518,19 @@ pub trait Layout {
     fn handle_accessibility_action(&self, action_request: ActionRequest);
 
     fn font_context(&self) -> &Arc<FontContext>;
+
+    /// Updates the bidirectional active band used for display list spatial culling.
+    fn set_viewport_active_band(&self, _band: Option<ViewportActiveBand>) {}
+
+    /// Returns the number of display items spatially culled during the last display list build.
+    fn culled_display_items_count(&self) -> u64 {
+        0
+    }
+
+    /// Returns whether any laid-out element in this document uses `content-visibility: auto`.
+    fn has_content_visibility_auto(&self) -> bool {
+        false
+    }
 }
 
 /// The granularity of the text boundaries to find.

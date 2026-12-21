@@ -115,6 +115,15 @@ impl IFrameCollection {
             .nth(index)
     }
 
+    /// Returns a rooted snapshot of all connected `<iframe>` elements in DOM order.
+    pub(crate) fn snapshot_elements(&self) -> Vec<DomRoot<HTMLIFrameElement>> {
+        self.iframes
+            .borrow()
+            .iter()
+            .map(|iframe| DomRoot::from_ref(&*iframe.element))
+            .collect()
+    }
+
     /// Get a count of the iframes in this [`IframeCollection`] that have active browsing
     /// contexts.
     pub(crate) fn active_iframe_count(&self) -> usize {

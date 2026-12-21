@@ -9,6 +9,7 @@ use std::sync::{Arc, LazyLock};
 use app_units::{AU_PER_PX, Au};
 use clip::Clip;
 pub(crate) use clip::ClipId;
+use embedder_traits::ViewportActiveBand;
 use euclid::{Box2D, Point2D, Rect, Scale, SideOffsets2D, Size2D, UnknownUnit, Vector2D};
 use fonts::{FontMetrics, ShapedTextSlice};
 use gradient::WebRenderGradient;
@@ -29,6 +30,7 @@ use style::computed_values::border_image_outset::T as BorderImageOutset;
 use style::computed_values::isolation::T as ComputedIsolation;
 use style::computed_values::mix_blend_mode::T as ComputedMixBlendMode;
 use style::computed_values::overflow_x::T as ComputedOverflow;
+use style::computed_values::position::T as ComputedPosition;
 use style::computed_values::text_decoration_style::T as ComputedTextDecorationStyle;
 use style::computed_values::text_decoration_thickness::T as TextDecorationThickness;
 use style::dom::OpaqueNode;
@@ -162,6 +164,13 @@ pub(crate) struct DisplayListBuilder<'a> {
     /// Glyphs of the text fragment being built, reused across fragments to avoid
     /// an allocation per fragment.
     glyph_buffer: Vec<GlyphInstance>,
+
+    /// Expanded bidirectional active band used to spatially cull non-fixed/non-sticky
+    /// display items far outside the viewport (`None` when viewport optimization is disabled).
+    viewport_active_band: Option<ViewportActiveBand>,
+
+    /// Number of display items spatially culled during this display list build.
+    culled_display_items: u64,
 }
 
 struct InspectorHighlight {
@@ -215,6 +224,8 @@ impl DisplayListBuilder<'_> {
         reflow_statistics: &mut ReflowStatistics,
         frame_focused: bool,
         is_iframe: bool,
+        viewport_active_band: Option<ViewportActiveBand>,
+        culled_display_items_out: &mut u64,
     ) -> BuiltDisplayList {
         // Build the rest of the display list which inclues all of the WebRender primitives.
         let paint_info = &mut stacking_context_tree.paint_info;
@@ -262,6 +273,8 @@ impl DisplayListBuilder<'_> {
             frame_focused,
             is_iframe,
             glyph_buffer: Vec::new(),
+            viewport_active_band,
+            culled_display_items: 0,
         };
 
         // Clear any caret color from previous display list constructions.
@@ -288,6 +301,7 @@ impl DisplayListBuilder<'_> {
 
         PaintTraversal::traverse(&stacking_context_tree.root_stacking_context, &mut builder);
         builder.paint_dom_inspector_highlight();
+        *culled_display_items_out = builder.culled_display_items;
         drop(builder);
 
         report_compositor_active_nodes(pipeline_id, &stacking_context_tree.compositor_active_nodes);
@@ -313,6 +327,40 @@ impl DisplayListBuilder<'_> {
 
     fn spatial_id(&self, id: ScrollTreeNodeId) -> SpatialId {
         self.paint_info.scroll_tree.webrender_id(id)
+    }
+
+    /// Returns `true` if a display item in root document scroll space lies completely outside
+    /// the expanded bidirectional active band and can safely be omitted from the display list.
+    /// Fixed, sticky, transformed, nested-scroll, and iframe-document items are never culled.
+    fn should_cull_doc_rect(
+        &mut self,
+        state: &TraversalState,
+        style: &ComputedValues,
+        min_x: f32,
+        min_y: f32,
+        max_x: f32,
+        max_y: f32,
+    ) -> bool {
+        if self.is_iframe {
+            return false;
+        }
+        let Some(band) = self.viewport_active_band else {
+            return false;
+        };
+        if state.spatial_id != self.paint_info.root_scroll_node_id {
+            return false;
+        }
+        if matches!(
+            style.get_box().position,
+            ComputedPosition::Fixed | ComputedPosition::Sticky
+        ) {
+            return false;
+        }
+        if !band.intersects_exit_doc_rect(min_x, min_y, max_x, max_y) {
+            self.culled_display_items = self.culled_display_items.saturating_add(1);
+            return true;
+        }
+        false
     }
 
     fn clip_chain_id(&self, id: ClipId) -> ClipChainId {
@@ -958,6 +1006,24 @@ impl PaintTraversalHandler for DisplayListBuilder<'_> {
             return;
         };
 
+        if !fragment.base.flags.intersects(
+            FragmentFlags::IS_ROOT_ELEMENT | FragmentFlags::IS_BODY_ELEMENT_OF_HTML_ELEMENT_ROOT,
+        ) {
+            let rect = fragment.border_rect().translate(state.origin.to_vector());
+            let min = rect.min();
+            let max = rect.max();
+            if self.should_cull_doc_rect(
+                state,
+                fragment.style(),
+                min.x.to_f32_px(),
+                min.y.to_f32_px(),
+                max.x.to_f32_px(),
+                max.y.to_f32_px(),
+            ) {
+                return;
+            }
+        }
+
         BuilderForBoxFragment::new(fragment, state.origin).build(self, state)
     }
 
@@ -970,6 +1036,18 @@ impl PaintTraversalHandler for DisplayListBuilder<'_> {
         }
 
         let rect = fragment.base.rect().translate(state.origin.to_vector());
+        let min = rect.min();
+        let max = rect.max();
+        if self.should_cull_doc_rect(
+            state,
+            &style,
+            min.x.to_f32_px(),
+            min.y.to_f32_px(),
+            max.x.to_f32_px(),
+            max.y.to_f32_px(),
+        ) {
+            return;
+        }
         let common = self.common_properties(state, rect.to_webrender(), &style);
         self.wr().push_iframe(
             rect.to_webrender(),
@@ -1009,6 +1087,10 @@ impl PaintTraversalHandler for DisplayListBuilder<'_> {
             .rect()
             .translate(containing_block.origin.to_vector())
             .to_webrender();
+        if self.should_cull_doc_rect(state, &style, rect.min.x, rect.min.y, rect.max.x, rect.max.y)
+        {
+            return;
+        }
         let clip = fragment
             .clip
             .translate(containing_block.origin.to_vector())
@@ -1099,6 +1181,19 @@ impl PaintTraversalHandler for DisplayListBuilder<'_> {
 
         let style = fragment.style();
         if style.get_inherited_box().visibility != Visibility::Visible {
+            return;
+        }
+        let rect = fragment.base.rect().translate(line_box_rect.origin.to_vector());
+        let min = rect.min();
+        let max = rect.max();
+        if self.should_cull_doc_rect(
+            state,
+            &style,
+            min.x.to_f32_px(),
+            min.y.to_f32_px(),
+            max.x.to_f32_px(),
+            max.y.to_f32_px(),
+        ) {
             return;
         }
         Fragment::build_display_list_for_text_fragment(fragment, self, state, &line_box_rect);

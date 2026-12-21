@@ -6,9 +6,11 @@ use std::collections::HashMap;
 use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
 
+use app_units::Au;
 use embedder_traits::UntrustedNodeAddress;
 use euclid::Size2D;
 use fonts::FontContext;
+use rustc_hash::FxHashMap;
 use layout_api::{
     AnimatingImages, IFrameSizes, LayoutImageDestination, LayoutNode, PendingImage,
     PendingImageState, PendingRasterizationImage,
@@ -68,9 +70,30 @@ pub(crate) struct LayoutContext<'a> {
     /// Set during `RecalcStyle` if any traversed element carries
     /// `SELF_OR_ANCESTOR_HAS_SIZE_CONTAINER_TYPE`.
     pub has_size_containers: AtomicBool,
+
+    /// Set during box traversal if any element uses `content-visibility: auto`.
+    pub has_content_visibility_auto: AtomicBool,
+
+    /// Last-remembered `(inline_size, block_size)` for elements with `content-visibility: auto`
+    /// so skipping off-band subtrees preserves exact `scrollHeight` and zero layout jump.
+    pub remembered_intrinsic_sizes: Arc<RwLock<FxHashMap<OpaqueNode, (Au, Au)>>>,
 }
 
 impl LayoutContext<'_> {
+    pub(crate) fn remembered_intrinsic_size(&self, node: OpaqueNode) -> Option<(Au, Au)> {
+        self.remembered_intrinsic_sizes.read().get(&node).copied()
+    }
+
+    pub(crate) fn record_remembered_intrinsic_size(
+        &self,
+        node: OpaqueNode,
+        inline_size: Au,
+        block_size: Au,
+    ) {
+        self.remembered_intrinsic_sizes
+            .write()
+            .insert(node, (inline_size, block_size));
+    }
     pub(crate) fn should_parallelize(&self, number_of_jobs: usize) -> bool {
         self.allow_parallel_layout && number_of_jobs >= self.parallelism_job_count_minimum
     }

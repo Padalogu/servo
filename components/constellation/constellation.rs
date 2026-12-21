@@ -2340,6 +2340,21 @@ where
                     }
                 },
             },
+            ScriptToConstellationMessage::SetIFrameViewportThrottled(
+                child_pipeline_id,
+                viewport_throttled,
+            ) => {
+                let webview_hidden = self
+                    .webviews
+                    .get(&webview_id)
+                    .is_none_or(|webview| webview.hidden());
+                if let Some(pipeline) = self.pipelines.get_mut(&child_pipeline_id) {
+                    if pipeline.viewport_throttled != viewport_throttled {
+                        pipeline.viewport_throttled = viewport_throttled;
+                        pipeline.send_throttle_messages(webview_hidden || viewport_throttled);
+                    }
+                }
+            },
         }
     }
 
@@ -5463,7 +5478,7 @@ where
                 .webviews
                 .get(&webview_id)
                 .is_none_or(|webview| webview.hidden());
-            new_pipeline.send_throttle_messages(webview_hidden);
+            new_pipeline.send_throttle_messages(webview_hidden || new_pipeline.viewport_throttled);
 
             self.notify_focus_state(new_pipeline_id);
         }
@@ -6019,7 +6034,7 @@ where
 
         for pipeline in self.pipelines.values() {
             if pipeline.webview_id == webview_id {
-                pipeline.send_throttle_messages(hidden);
+                pipeline.send_throttle_messages(hidden || pipeline.viewport_throttled);
             }
         }
     }

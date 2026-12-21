@@ -429,6 +429,14 @@ pub struct Preferences {
     pub user_agent: String,
     /// Whether or not the viewport meta tag is enabled.
     pub viewport_meta_enabled: bool,
+    /// Whether the modular bidirectional viewport optimizer is enabled.
+    pub viewport_optimization_enabled: bool,
+    /// Bidirectional preload margin multiplier relative to viewport size (Strict 1.0, Balanced 1.5, Responsive 2.5).
+    pub viewport_optimization_preload_margin: f64,
+    /// Extra preload bias multiplier in the active scroll direction (Strict 0.5, Balanced 0.75, Responsive 1.0).
+    pub viewport_optimization_directional_bias: f64,
+    /// Extra exit hysteresis multiplier beyond preload margin before evicting/pausing (default 0.35).
+    pub viewport_optimization_exit_hysteresis: f64,
     pub log_filter: String,
     /// Whether the accessibility code is enabled.
     pub accessibility_enabled: bool,
@@ -631,6 +639,10 @@ impl Preferences {
             webgl_testing_context_creation_error: false,
             user_agent: String::new(),
             viewport_meta_enabled: false,
+            viewport_optimization_enabled: false,
+            viewport_optimization_preload_margin: 1.5,
+            viewport_optimization_directional_bias: 0.75,
+            viewport_optimization_exit_hysteresis: 0.35,
             expose_servointernals_globally: false,
         }
     }

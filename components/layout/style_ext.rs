@@ -26,8 +26,9 @@ use style::values::CSSFloat;
 use style::values::computed::basic_shape::ClipPath;
 use style::values::computed::image::Image as ComputedImageLayer;
 use style::values::computed::{
-    BorderSideWidth, BorderStyle, Color, ContainIntrinsicSize, ContainerType, Inset, ItemPlacement,
-    LengthPercentage, Margin, SelfAlignment, TextWrapMode, ViewTransitionName, WhiteSpaceCollapse,
+    BorderSideWidth, BorderStyle, Color, ContainIntrinsicSize, ContainerType, ContentVisibility,
+    Inset, ItemPlacement, LengthPercentage, Margin, SelfAlignment, TextWrapMode,
+    ViewTransitionName, WhiteSpaceCollapse,
 };
 use style::values::generics::box_::Perspective;
 use style::values::generics::position::{GenericAspectRatio, PreferredRatio};
@@ -375,6 +376,9 @@ pub(crate) trait ComputedValuesExt {
     fn contains_block_size(&self, fragment_flags: FragmentFlags) -> bool;
     fn contain_intrinsic_inline_size(&self) -> Option<Au>;
     fn contain_intrinsic_block_size(&self) -> Option<Au>;
+    fn has_contain_intrinsic_inline_auto(&self) -> bool;
+    fn has_contain_intrinsic_block_auto(&self) -> bool;
+    fn skips_contents(&self, fragment_flags: FragmentFlags) -> bool;
     fn establishes_block_formatting_context(&self, fragment_flags: FragmentFlags) -> bool;
     fn establishes_stacking_context(&self, fragment_flags: FragmentFlags) -> bool;
     fn establishes_scroll_container(&self, fragment_flags: FragmentFlags) -> bool;
@@ -755,6 +759,7 @@ impl ComputedValuesExt for ComputedValues {
             self.get_svg().clip_path != ClipPath::None ||
             self.has_mask_image() ||
             self.get_box().isolation == ComputedIsolation::Isolate ||
+            self.get_box().content_visibility != ContentVisibility::Visible ||
             effects.mix_blend_mode != ComputedMixBlendMode::Normal
         {
             return ComputedTransformStyle::Flat;
@@ -764,18 +769,56 @@ impl ComputedValuesExt for ComputedValues {
         box_style.transform_style
     }
 
+    fn skips_contents(&self, fragment_flags: FragmentFlags) -> bool {
+        match self.get_box().content_visibility {
+            ContentVisibility::Visible => false,
+            ContentVisibility::Hidden => true,
+            ContentVisibility::Auto => {
+                fragment_flags.contains(FragmentFlags::CONTENT_VISIBILITY_AUTO_SKIPPED)
+            },
+        }
+    }
+
     fn contains_inline_size(&self, fragment_flags: FragmentFlags) -> bool {
         let box_style = self.get_box();
-        box_style.get_container_type().is_size_container_type() &&
-            is_display_eligible_for_size_containment(box_style.display, fragment_flags)
+        let size_contained = box_style.get_container_type().is_size_container_type() ||
+            self.skips_contents(fragment_flags);
+        size_contained && is_display_eligible_for_size_containment(box_style.display, fragment_flags)
     }
 
     fn contains_block_size(&self, fragment_flags: FragmentFlags) -> bool {
         let box_style = self.get_box();
-        box_style
+        let size_contained = box_style
             .get_container_type()
-            .intersects(ContainerType::SIZE) &&
-            is_display_eligible_for_size_containment(box_style.display, fragment_flags)
+            .intersects(ContainerType::SIZE) ||
+            self.skips_contents(fragment_flags);
+        size_contained && is_display_eligible_for_size_containment(box_style.display, fragment_flags)
+    }
+
+    fn has_contain_intrinsic_inline_auto(&self) -> bool {
+        let pos = self.get_position();
+        let value = if self.writing_mode.is_horizontal() {
+            pos.get_contain_intrinsic_width()
+        } else {
+            pos.get_contain_intrinsic_height()
+        };
+        matches!(
+            *value,
+            ContainIntrinsicSize::AutoNone | ContainIntrinsicSize::AutoLength(_)
+        )
+    }
+
+    fn has_contain_intrinsic_block_auto(&self) -> bool {
+        let pos = self.get_position();
+        let value = if self.writing_mode.is_horizontal() {
+            pos.get_contain_intrinsic_height()
+        } else {
+            pos.get_contain_intrinsic_width()
+        };
+        matches!(
+            *value,
+            ContainIntrinsicSize::AutoNone | ContainIntrinsicSize::AutoLength(_)
+        )
     }
 
     fn contain_intrinsic_inline_size(&self) -> Option<Au> {
@@ -837,6 +880,10 @@ impl ComputedValuesExt for ComputedValues {
         }
 
         if self.get_box().get_container_type().is_size_container_type() {
+            return true;
+        }
+
+        if self.get_box().content_visibility != ContentVisibility::Visible {
             return true;
         }
 
@@ -981,6 +1028,10 @@ impl ComputedValuesExt for ComputedValues {
             return true;
         }
 
+        if self.get_box().content_visibility != ContentVisibility::Visible {
+            return true;
+        }
+
         // TODO: We need to handle CSS Contain here.
         false
     }
@@ -1066,6 +1117,7 @@ impl ComputedValuesExt for ComputedValues {
         if !fragment_flags.contains(FragmentFlags::IS_ROOT_ELEMENT) &&
             (!self.get_effects().filter.0.is_empty() ||
                 !self.get_effects().backdrop_filter.0.is_empty() ||
+                self.get_box().content_visibility != ContentVisibility::Visible ||
                 will_change_bits.intersects(WillChangeBits::FIXPOS_CB_NON_SVG))
         {
             return true;

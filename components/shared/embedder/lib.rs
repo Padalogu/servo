@@ -579,6 +579,221 @@ pub enum EmbedderMsg {
     ),
     /// Query whether a user-verifying platform authenticator is available.
     WebAuthnIsUvpaa(WebViewId, GenericCallback<bool>),
+    /// Report per-pipeline modular viewport optimization metrics to the embedder.
+    ViewportOptimizationMetrics(WebViewId, PipelineId, ViewportOptimizationMetrics),
+}
+
+/// Configuration parameters for computing a bidirectional [`ViewportActiveBand`].
+#[derive(Clone, Copy, Debug, Deserialize, MallocSizeOf, PartialEq, Serialize)]
+pub struct ViewportBandConfig {
+    /// Whether modular viewport optimization is active.
+    pub enabled: bool,
+    /// Symmetric preload margin multiplier relative to viewport size (`1.0`, `1.5`, `2.5`).
+    pub preload_margin_factor: f32,
+    /// Additional preload bias in the current scroll direction (`0.5`, `0.75`, `1.0`).
+    pub directional_bias_factor: f32,
+    /// Extra margin beyond preload margin before evicting/pausing (`0.35`) to prevent thrashing.
+    pub exit_hysteresis_factor: f32,
+}
+
+impl Default for ViewportBandConfig {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            preload_margin_factor: 1.5,
+            directional_bias_factor: 0.75,
+            exit_hysteresis_factor: 0.35,
+        }
+    }
+}
+
+/// Bidirectional active band around a document viewport, supporting both document-space
+/// and viewport-relative CSS-pixel intersection queries with exit hysteresis.
+#[derive(Clone, Copy, Debug, Default, Deserialize, MallocSizeOf, PartialEq, Serialize)]
+pub struct ViewportActiveBand {
+    pub scroll_x: f32,
+    pub scroll_y: f32,
+    pub viewport_w: f32,
+    pub viewport_h: f32,
+    pub margin_left: f32,
+    pub margin_right: f32,
+    pub margin_up: f32,
+    pub margin_down: f32,
+    pub exit_hysteresis_x: f32,
+    pub exit_hysteresis_y: f32,
+}
+
+impl ViewportActiveBand {
+    /// Computes the bidirectional preload and hysteresis bands for the current scroll root.
+    pub fn compute(
+        scroll_x: f32,
+        scroll_y: f32,
+        viewport_w: f32,
+        viewport_h: f32,
+        scroll_dir_x: i8,
+        scroll_dir_y: i8,
+        config: ViewportBandConfig,
+    ) -> Self {
+        let vw = viewport_w.max(1.0);
+        let vh = viewport_h.max(1.0);
+        let base = config.preload_margin_factor.clamp(0.25, 8.0);
+        let bias = config.directional_bias_factor.clamp(0.0, 4.0);
+        let hyst = config.exit_hysteresis_factor.clamp(0.0, 2.0);
+
+        let margin_up = vh * (base + if scroll_dir_y < 0 { bias } else { 0.0 });
+        let margin_down = vh * (base + if scroll_dir_y > 0 { bias } else { 0.0 });
+        let margin_left = vw * (base + if scroll_dir_x < 0 { bias } else { 0.0 });
+        let margin_right = vw * (base + if scroll_dir_x > 0 { bias } else { 0.0 });
+
+        Self {
+            scroll_x,
+            scroll_y,
+            viewport_w: vw,
+            viewport_h: vh,
+            margin_left,
+            margin_right,
+            margin_up,
+            margin_down,
+            exit_hysteresis_x: vw * hyst,
+            exit_hysteresis_y: vh * hyst,
+        }
+    }
+
+    /// Document-space preload band `[min_x, min_y, max_x, max_y]`.
+    pub fn preload_doc_bounds(&self) -> (f32, f32, f32, f32) {
+        (
+            self.scroll_x - self.margin_left,
+            self.scroll_y - self.margin_up,
+            self.scroll_x + self.viewport_w + self.margin_right,
+            self.scroll_y + self.viewport_h + self.margin_down,
+        )
+    }
+
+    /// Document-space exit band (preload + hysteresis) `[min_x, min_y, max_x, max_y]`.
+    pub fn exit_doc_bounds(&self) -> (f32, f32, f32, f32) {
+        (
+            self.scroll_x - self.margin_left - self.exit_hysteresis_x,
+            self.scroll_y - self.margin_up - self.exit_hysteresis_y,
+            self.scroll_x + self.viewport_w + self.margin_right + self.exit_hysteresis_x,
+            self.scroll_y + self.viewport_h + self.margin_down + self.exit_hysteresis_y,
+        )
+    }
+
+    /// Returns `true` if a viewport-relative rect `[min_x, min_y, max_x, max_y]` intersects
+    /// the bidirectional preload band.
+    pub fn intersects_preload_viewport_rect(
+        &self,
+        min_x: f32,
+        min_y: f32,
+        max_x: f32,
+        max_y: f32,
+    ) -> bool {
+        max_x >= -self.margin_left &&
+            min_x <= self.viewport_w + self.margin_right &&
+            max_y >= -self.margin_up &&
+            min_y <= self.viewport_h + self.margin_down
+    }
+
+    /// Returns `true` if a viewport-relative rect `[min_x, min_y, max_x, max_y]` intersects
+    /// the exit band (preload band expanded by exit hysteresis).
+    pub fn intersects_exit_viewport_rect(
+        &self,
+        min_x: f32,
+        min_y: f32,
+        max_x: f32,
+        max_y: f32,
+    ) -> bool {
+        max_x >= -(self.margin_left + self.exit_hysteresis_x) &&
+            min_x <= self.viewport_w + self.margin_right + self.exit_hysteresis_x &&
+            max_y >= -(self.margin_up + self.exit_hysteresis_y) &&
+            min_y <= self.viewport_h + self.margin_down + self.exit_hysteresis_y
+    }
+
+    /// Returns `true` if a document-space rect `[min_x, min_y, max_x, max_y]` intersects
+    /// the exit band (used for display list spatial culling).
+    pub fn intersects_exit_doc_rect(
+        &self,
+        min_x: f32,
+        min_y: f32,
+        max_x: f32,
+        max_y: f32,
+    ) -> bool {
+        let (bx0, by0, bx1, by1) = self.exit_doc_bounds();
+        max_x >= bx0 && min_x <= bx1 && max_y >= by0 && min_y <= by1
+    }
+}
+
+/// Bitmask protecting media, audio, fullscreen, PiP, and focused elements from ever being
+/// suspended, evicted, or throttled by modular viewport optimization.
+#[derive(Clone, Copy, Debug, Default, Deserialize, Eq, Hash, MallocSizeOf, PartialEq, Serialize)]
+pub struct MediaProtectionMask(pub u8);
+
+impl MediaProtectionMask {
+    pub const NONE: Self = Self(0);
+    pub const AUDIBLE_MEDIA: Self = Self(1 << 0);
+    pub const PICTURE_IN_PICTURE: Self = Self(1 << 1);
+    pub const ACTIVE_WEBAUDIO: Self = Self(1 << 2);
+    pub const FULLSCREEN: Self = Self(1 << 3);
+    pub const FOCUSED: Self = Self(1 << 4);
+
+    #[inline]
+    pub const fn is_protected(self) -> bool {
+        self.0 != 0
+    }
+
+    #[inline]
+    pub const fn union(self, other: Self) -> Self {
+        Self(self.0 | other.0)
+    }
+
+    #[inline]
+    pub const fn contains(self, other: Self) -> bool {
+        (self.0 & other.0) == other.0
+    }
+}
+
+/// Per-pipeline live telemetry emitted by the modular viewport optimizer.
+#[derive(Clone, Copy, Debug, Default, Deserialize, Eq, MallocSizeOf, PartialEq, Serialize)]
+pub struct ViewportOptimizationMetrics {
+    pub active_images: u64,
+    pub evicted_images: u64,
+    pub redecoded_images: u64,
+    pub paused_ambient_videos: u64,
+    pub protected_media_count: u64,
+    pub paused_animations: u64,
+    pub paused_svgs: u64,
+    pub paused_canvases: u64,
+    pub skipped_content_visibility_subtrees: u64,
+    pub culled_display_items: u64,
+    pub throttled_iframes: u64,
+    pub estimated_ram_saved_bytes: u64,
+}
+
+impl ViewportOptimizationMetrics {
+    pub fn accumulate(&mut self, other: &Self) {
+        self.active_images = self.active_images.saturating_add(other.active_images);
+        self.evicted_images = self.evicted_images.saturating_add(other.evicted_images);
+        self.redecoded_images = self.redecoded_images.saturating_add(other.redecoded_images);
+        self.paused_ambient_videos = self
+            .paused_ambient_videos
+            .saturating_add(other.paused_ambient_videos);
+        self.protected_media_count = self
+            .protected_media_count
+            .saturating_add(other.protected_media_count);
+        self.paused_animations = self.paused_animations.saturating_add(other.paused_animations);
+        self.paused_svgs = self.paused_svgs.saturating_add(other.paused_svgs);
+        self.paused_canvases = self.paused_canvases.saturating_add(other.paused_canvases);
+        self.skipped_content_visibility_subtrees = self
+            .skipped_content_visibility_subtrees
+            .saturating_add(other.skipped_content_visibility_subtrees);
+        self.culled_display_items = self
+            .culled_display_items
+            .saturating_add(other.culled_display_items);
+        self.throttled_iframes = self.throttled_iframes.saturating_add(other.throttled_iframes);
+        self.estimated_ram_saved_bytes = self
+            .estimated_ram_saved_bytes
+            .saturating_add(other.estimated_ram_saved_bytes);
+    }
 }
 
 impl Debug for EmbedderMsg {
