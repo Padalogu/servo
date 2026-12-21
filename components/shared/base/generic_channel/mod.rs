@@ -33,6 +33,12 @@ pub use generic_channelset::{GenericReceiverSet, GenericSelectionResult};
 mod buffered;
 pub use buffered::GenericBufferedSender;
 
+/// Conservative ceiling on OS file descriptors (shared-memory handles, IPC channels)
+/// carried by a single IPC message. Unix `ipc-channel` enforces `MAX_FDS_IN_CMSG = 64`
+/// and large payloads may require extra FDs for fragmentation, so keeping each IPC send
+/// at or below 32 FDs leaves safe headroom.
+pub const SAFE_MAX_IPC_FDS: usize = 32;
+
 /// Cache for being in Ipc Mode
 #[cfg(feature = "multiprocess")]
 static USE_IPC: OnceLock<bool> = OnceLock::new();

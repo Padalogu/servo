@@ -135,6 +135,7 @@ impl<DrawTarget: GenericDrawTarget> CanvasData<DrawTarget> {
         composition_options: CompositionOptions,
         transform: Transform2D<f64>,
     ) {
+        self.draw_target.cache_fonts(&text_runs);
         let bounds = text_bounds.cast::<f32>().inflate(4.0, 4.0);
         self.draw_styled(
             bounds,
@@ -158,6 +159,7 @@ impl<DrawTarget: GenericDrawTarget> CanvasData<DrawTarget> {
         composition_options: CompositionOptions,
         transform: Transform2D<f64>,
     ) {
+        self.draw_target.cache_fonts(&text_runs);
         let pad = stroke_shadow_margin(&line_options) + 2.0;
         let bounds = text_bounds.cast::<f32>().inflate(pad, pad);
         self.draw_styled(

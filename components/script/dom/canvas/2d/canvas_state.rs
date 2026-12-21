@@ -23,6 +23,7 @@ use js::context::{JSContext, NoGC};
 use net_traits::image_cache::{ImageCache, ImageResponse};
 use net_traits::request::CorsSettings;
 use pixels::{Snapshot, SnapshotAlphaMode, SnapshotColorSpace, SnapshotPixelFormat};
+use rustc_hash::FxHashSet;
 use script_bindings::cell::DomRefCell;
 use servo_arc::Arc as ServoArc;
 use servo_base::generic_channel::GenericBufferedSender;
@@ -31,7 +32,7 @@ use servo_canvas_traits::canvas::{
     CanvasCommand, CanvasFont, CanvasId, CanvasMsg, CompositionOptions, CompositionOrBlending,
     FillOrStrokeStyle, FillRule, GlyphAndPosition, LineCapStyle, LineJoinStyle, LineOptions,
     LinearGradientStyle, Path, RadialGradientStyle, RangeError, RepetitionStyle, RoundRectRadius,
-    ShadowOptions, TextRun,
+    SAFE_MAX_IPC_FDS, ShadowOptions, TextRun,
 };
 use servo_constellation_traits::ScriptToConstellationMessage;
 use servo_url::{ImmutableOrigin, ServoUrl};
@@ -254,6 +255,14 @@ pub(super) struct CanvasState {
     /// Buffered sender for batching canvas commands.
     #[no_trace]
     pub(super) buffered_sender: GenericBufferedSender<CanvasMsg, CanvasCommand>,
+    /// Web/ArrayBuffer font identifiers whose font bytes have already been flushed to
+    /// `CanvasPaintThread` and cached in its thread-local `SHARED_FONT_CACHE`.
+    #[no_trace]
+    sent_web_fonts: DomRefCell<FxHashSet<FontIdentifier>>,
+    /// Web/ArrayBuffer font identifiers whose font bytes are currently queued inside
+    /// `buffered_sender`. Moved into `sent_web_fonts` on flush and cleared on discard.
+    #[no_trace]
+    buffered_web_fonts: DomRefCell<FxHashSet<FontIdentifier>>,
 }
 
 /// Part of step 5 of <https://html.spec.whatwg.org/multipage/#dom-context-2d-roundrect>
@@ -348,7 +357,13 @@ impl CanvasState {
                 canvas_thread_sender,
                 Box::new(move |cmds| (canvas_id, CanvasCommand::ProcessBatchMessages(cmds))),
                 servo_config::pref!(dom_canvas_msg_buffer_size) as usize,
+            )
+            .with_weight_limit(
+                SAFE_MAX_IPC_FDS,
+                Box::new(CanvasCommand::estimated_ipc_fds),
             ),
+            sent_web_fonts: DomRefCell::new(FxHashSet::default()),
+            buffered_web_fonts: DomRefCell::new(FxHashSet::default()),
         })
     }
 
@@ -373,22 +388,107 @@ impl CanvasState {
         !self.size.get().is_empty()
     }
 
-    pub(super) fn send_canvas_command(&self, msg: CanvasCommand) {
+    fn mark_buffered_fonts_flushed(&self) {
+        let mut buffered = self.buffered_web_fonts.borrow_mut();
+        if !buffered.is_empty() {
+            self.sent_web_fonts.borrow_mut().extend(buffered.drain());
+        }
+    }
+
+    fn flush_buffered_commands(&self) {
+        self.buffered_sender.flush().unwrap();
+        self.mark_buffered_fonts_flushed();
+    }
+
+    fn discard_buffered_commands(&self) {
+        self.buffered_sender.discard();
+        self.buffered_web_fonts.borrow_mut().clear();
+    }
+
+    fn deduplicate_command_web_fonts(&self, msg: &mut CanvasCommand) {
+        let text_runs = match msg {
+            CanvasCommand::FillText(_, runs, ..) | CanvasCommand::StrokeText(_, runs, ..) => runs,
+            _ => return,
+        };
+        let sent = self.sent_web_fonts.borrow();
+        let buffered = self.buffered_web_fonts.borrow();
+        let mut seen_in_cmd = FxHashSet::default();
+        for run in text_runs.iter_mut() {
+            if run.font.data.is_some() &&
+                (sent.contains(&run.font.identifier) ||
+                    buffered.contains(&run.font.identifier) ||
+                    !seen_in_cmd.insert(run.font.identifier.clone()))
+            {
+                run.font.data = None;
+            }
+        }
+    }
+
+    fn collect_command_web_fonts(msg: &CanvasCommand) -> Vec<FontIdentifier> {
+        let text_runs = match msg {
+            CanvasCommand::FillText(_, runs, ..) | CanvasCommand::StrokeText(_, runs, ..) => runs,
+            _ => return Vec::new(),
+        };
+        text_runs
+            .iter()
+            .filter(|run| run.font.data.is_some())
+            .map(|run| run.font.identifier.clone())
+            .collect()
+    }
+
+    fn send_buffered_chunk(&self, chunk: CanvasCommand) {
+        let chunk_fonts = Self::collect_command_web_fonts(&chunk);
+        let prev_len = self.buffered_sender.len();
+        self.buffered_sender.send(chunk).unwrap();
+        if self.buffered_sender.is_empty() {
+            self.mark_buffered_fonts_flushed();
+            if !chunk_fonts.is_empty() {
+                self.sent_web_fonts.borrow_mut().extend(chunk_fonts);
+            }
+        } else if self.buffered_sender.len() <= prev_len {
+            self.mark_buffered_fonts_flushed();
+            if !chunk_fonts.is_empty() {
+                self.buffered_web_fonts.borrow_mut().extend(chunk_fonts);
+            }
+        } else if !chunk_fonts.is_empty() {
+            self.buffered_web_fonts.borrow_mut().extend(chunk_fonts);
+        }
+    }
+
+    pub(super) fn send_canvas_command(&self, mut msg: CanvasCommand) {
         if !self.is_paintable() {
             return;
         }
-        self.buffered_sender.send(msg).unwrap();
+        self.deduplicate_command_web_fonts(&mut msg);
+        for chunk in msg.split_for_ipc_fd_budget(SAFE_MAX_IPC_FDS) {
+            self.send_buffered_chunk(chunk);
+        }
     }
 
     /// Send a canvas command immediately.
     /// If there are buffered commands, they are combined with this message
-    /// into a single `ProcessBatchMessages` to preserve ordering and avoid
-    /// two separate sends.
-    pub(super) fn send_canvas_command_immediate(&self, msg: CanvasCommand) {
+    /// into a single `ProcessBatchMessages` when doing so stays within
+    /// `SAFE_MAX_IPC_FDS`; otherwise the buffer is flushed first to preserve
+    /// ordering without exceeding the IPC file-descriptor budget.
+    pub(super) fn send_canvas_command_immediate(&self, mut msg: CanvasCommand) {
         if !self.is_paintable() {
-            self.buffered_sender.flush().unwrap();
+            self.flush_buffered_commands();
         } else {
-            self.buffered_sender.send_immediate(msg).unwrap();
+            self.deduplicate_command_web_fonts(&mut msg);
+            let chunks = msg.split_for_ipc_fd_budget(SAFE_MAX_IPC_FDS);
+            let chunk_count = chunks.len();
+            for (idx, chunk) in chunks.into_iter().enumerate() {
+                if idx + 1 == chunk_count {
+                    let chunk_fonts = Self::collect_command_web_fonts(&chunk);
+                    self.buffered_sender.send_immediate(chunk).unwrap();
+                    self.mark_buffered_fonts_flushed();
+                    if !chunk_fonts.is_empty() {
+                        self.sent_web_fonts.borrow_mut().extend(chunk_fonts);
+                    }
+                } else {
+                    self.send_buffered_chunk(chunk);
+                }
+            }
         }
     }
 
@@ -410,7 +510,7 @@ impl CanvasState {
         // Step 2. Resize the output bitmap to the new width and height.
         self.size.replace(adjust_canvas_size(size));
         // Discard buffered commands targeting the old canvas.
-        self.buffered_sender.discard();
+        self.discard_buffered_commands();
         // Flushing is not required for correctness, but optimization heuristics for heavy command.
         self.send_canvas_command_immediate(CanvasCommand::Recreate(Some(self.size.get())));
     }
@@ -425,7 +525,7 @@ impl CanvasState {
 
         // Step 1. Clear canvas's bitmap to transparent black.
         // Discard buffered commands targeting the old canvas.
-        self.buffered_sender.discard();
+        self.discard_buffered_commands();
         // Flushing is not required for correctness, but optimization heuristics for heavy command.
         self.send_canvas_command_immediate(CanvasCommand::Recreate(None));
     }
@@ -782,7 +882,7 @@ impl CanvasState {
         if let Some(context) = canvas.context() {
             match *context {
                 OffscreenRenderingContext::Context2d(ref context) => {
-                    self.buffered_sender.flush().unwrap();
+                    self.flush_buffered_commands();
                     let src_cs = context.color_space();
                     if src_cs != self.color_space {
                         let Some(mut snapshot) = context.get_image_data() else {
@@ -914,7 +1014,7 @@ impl CanvasState {
         if let Some(context) = canvas.context() {
             match *context {
                 RenderingContext::Context2d(ref context) => {
-                    self.buffered_sender.flush().unwrap();
+                    self.flush_buffered_commands();
                     let src_cs = context.color_space();
                     if src_cs != self.color_space {
                         let Some(mut snapshot) = context.get_image_data() else {
@@ -964,7 +1064,7 @@ impl CanvasState {
                     };
                     match *context {
                         OffscreenRenderingContext::Context2d(ref context) => {
-                            self.buffered_sender.flush().unwrap();
+                            self.flush_buffered_commands();
                             let src_cs = context.color_space();
                             if src_cs != self.color_space {
                                 let Some(mut snapshot) = context.get_image_data() else {
@@ -3064,7 +3164,7 @@ fn resolve_offscreen_font(value: &str) -> Option<ServoArc<Font>> {
 impl Drop for CanvasState {
     fn drop(&mut self) {
         // Discard buffered commands before closing the canvas.
-        self.buffered_sender.discard();
+        self.discard_buffered_commands();
         if let Err(err) = self.buffered_sender.send_immediate(CanvasCommand::Destroy) {
             warn!("Could not close canvas: {}", err)
         }

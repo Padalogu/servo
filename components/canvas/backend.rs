@@ -63,6 +63,9 @@ pub(crate) trait GenericDrawTarget {
         composition_options: CompositionOptions,
         transform: Transform2D<f64>,
     );
+    /// Ensure any font data attached to `text_runs` is cached in this draw target's
+    /// thread-local font cache even if the draw is later clipped or skipped.
+    fn cache_fonts(&self, text_runs: &[TextRun]);
     fn fill_text(
         &mut self,
         text_runs: Vec<TextRun>,

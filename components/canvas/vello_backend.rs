@@ -408,6 +408,20 @@ impl GenericDrawTarget for VelloDrawTarget {
         })
     }
 
+    fn cache_fonts(&self, text_runs: &[TextRun]) {
+        SHARED_FONT_CACHE.with(|font_cache| {
+            let mut font_cache = font_cache.borrow_mut();
+            for text_run in text_runs {
+                let identifier = &text_run.font.identifier;
+                if !font_cache.contains_key(identifier) &&
+                    let Some(font_data_and_index) = text_run.font.font_data_and_index()
+                {
+                    font_cache.insert(identifier.clone(), font_data_and_index.convert());
+                }
+            }
+        });
+    }
+
     fn fill_text(
         &mut self,
         text_runs: Vec<TextRun>,

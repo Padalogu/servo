@@ -20,6 +20,7 @@ use pixels::SharedSnapshot;
 use serde::{Deserialize, Serialize};
 use servo_base::Epoch;
 use servo_base::generic_channel::GenericSender;
+pub use servo_base::generic_channel::SAFE_MAX_IPC_FDS;
 use strum::{Display, EnumString};
 use style::color::AbsoluteColor;
 use webrender_api::ImageKey;
@@ -755,7 +756,7 @@ pub struct CompositionOptions {
     pub composition_operation: CompositionOrBlending,
 }
 
-#[derive(Debug, Deserialize, MallocSizeOf, Serialize)]
+#[derive(Clone, Copy, Debug, Deserialize, MallocSizeOf, Serialize)]
 pub struct ShadowOptions {
     pub offset_x: f64,
     pub offset_y: f64,
@@ -775,7 +776,7 @@ impl ShadowOptions {
     }
 }
 
-#[derive(Debug, Deserialize, MallocSizeOf, Serialize)]
+#[derive(Clone, Debug, Deserialize, MallocSizeOf, Serialize)]
 pub struct LineOptions {
     pub width: f64,
     pub cap_style: LineCapStyle,
@@ -875,6 +876,163 @@ pub enum CanvasCommand {
     ),
     UpdateImage(Option<Epoch>),
     ProcessBatchMessages(Vec<CanvasCommand>),
+}
+
+impl CanvasCommand {
+    /// Conservatively estimate the number of IPC file descriptors (shared-memory handles
+    /// and IPC channel endpoints) required to serialize this command in multiprocess mode.
+    pub fn estimated_ipc_fds(&self) -> usize {
+        match self {
+            Self::Recreate(_) |
+            Self::Destroy |
+            Self::SetImageKey(_) |
+            Self::DrawEmptyImage(..) |
+            Self::DrawImageInOther(..) |
+            Self::ClearRect(..) |
+            Self::ClipPath(..) |
+            Self::PopClips(_) |
+            Self::UpdateImage(_) => 0,
+            // `SharedSnapshot` holds an `Arc<GenericSharedMemory>` (1 FD).
+            Self::DrawImage(..) | Self::PutImageData(..) => 1,
+            // `GenericSender<SharedSnapshot>` holds an `IpcSender` endpoint (1 FD).
+            Self::GetImageData(..) => 1,
+            Self::FillPath(style, ..) |
+            Self::FillRect(_, style, ..) |
+            Self::StrokeRect(_, style, ..) |
+            Self::StrokePath(_, style, ..) => style.estimated_ipc_fds(),
+            Self::FillText(_, text_runs, style, ..) |
+            Self::StrokeText(_, text_runs, style, ..) => {
+                let runs_fds: usize = text_runs
+                    .iter()
+                    .map(TextRun::estimated_ipc_fds)
+                    .fold(0usize, usize::saturating_add);
+                style.estimated_ipc_fds().saturating_add(runs_fds)
+            },
+            Self::ProcessBatchMessages(commands) => commands
+                .iter()
+                .map(CanvasCommand::estimated_ipc_fds)
+                .fold(0usize, usize::saturating_add),
+        }
+    }
+
+    /// Split oversized `FillText`, `StrokeText`, or `ProcessBatchMessages` commands into
+    /// consecutive commands each fitting within `max_fds` estimated IPC file descriptors
+    /// while preserving all drawing attributes and exact visual order.
+    pub fn split_for_ipc_fd_budget(self, max_fds: usize) -> Vec<CanvasCommand> {
+        if self.estimated_ipc_fds() <= max_fds {
+            return vec![self];
+        }
+        match self {
+            Self::FillText(
+                bounds,
+                text_runs,
+                style,
+                shadow_options,
+                composition_options,
+                transform,
+            ) => {
+                let chunks = split_text_runs_for_fd_budget(
+                    text_runs,
+                    style.estimated_ipc_fds(),
+                    max_fds,
+                );
+                let chunk_count = chunks.len();
+                let mut style = Some(style);
+                chunks
+                    .into_iter()
+                    .enumerate()
+                    .map(|(idx, runs)| {
+                        let chunk_style = if idx + 1 == chunk_count {
+                            style.take().unwrap()
+                        } else {
+                            style.as_ref().unwrap().clone()
+                        };
+                        Self::FillText(
+                            bounds,
+                            runs,
+                            chunk_style,
+                            shadow_options,
+                            composition_options,
+                            transform,
+                        )
+                    })
+                    .collect()
+            },
+            Self::StrokeText(
+                bounds,
+                text_runs,
+                style,
+                line_options,
+                shadow_options,
+                composition_options,
+                transform,
+            ) => {
+                let chunks = split_text_runs_for_fd_budget(
+                    text_runs,
+                    style.estimated_ipc_fds(),
+                    max_fds,
+                );
+                let chunk_count = chunks.len();
+                let mut style = Some(style);
+                let mut line_options = Some(line_options);
+                chunks
+                    .into_iter()
+                    .enumerate()
+                    .map(|(idx, runs)| {
+                        let (chunk_style, chunk_line_options) = if idx + 1 == chunk_count {
+                            (style.take().unwrap(), line_options.take().unwrap())
+                        } else {
+                            (
+                                style.as_ref().unwrap().clone(),
+                                line_options.as_ref().unwrap().clone(),
+                            )
+                        };
+                        Self::StrokeText(
+                            bounds,
+                            runs,
+                            chunk_style,
+                            chunk_line_options,
+                            shadow_options,
+                            composition_options,
+                            transform,
+                        )
+                    })
+                    .collect()
+            },
+            Self::ProcessBatchMessages(commands) => commands
+                .into_iter()
+                .flat_map(|cmd| cmd.split_for_ipc_fd_budget(max_fds))
+                .collect(),
+            other => vec![other],
+        }
+    }
+}
+
+fn split_text_runs_for_fd_budget(
+    text_runs: Vec<TextRun>,
+    style_fds: usize,
+    max_fds: usize,
+) -> Vec<Vec<TextRun>> {
+    if text_runs.is_empty() {
+        return vec![text_runs];
+    }
+    let mut chunks = Vec::new();
+    let mut current = Vec::new();
+    let mut current_fds = style_fds;
+
+    for run in text_runs {
+        let run_fds = run.estimated_ipc_fds();
+        if !current.is_empty() && current_fds.saturating_add(run_fds) > max_fds {
+            chunks.push(std::mem::take(&mut current));
+            current_fds = style_fds;
+        }
+        current_fds = current_fds.saturating_add(run_fds);
+        current.push(run);
+    }
+    if !current.is_empty() {
+        chunks.push(current);
+    }
+    chunks
 }
 
 #[derive(Clone, Debug, Deserialize, MallocSizeOf, Serialize)]
@@ -979,6 +1137,14 @@ pub enum FillOrStrokeStyle {
 }
 
 impl FillOrStrokeStyle {
+    pub fn estimated_ipc_fds(&self) -> usize {
+        match self {
+            Self::Color(_) | Self::LinearGradient(_) | Self::RadialGradient(_) => 0,
+            // `SurfaceStyle` carries a `SharedSnapshot` (`GenericSharedMemory` -> 1 FD).
+            Self::Surface(_) => 1,
+        }
+    }
+
     pub fn is_zero_size_gradient(&self) -> bool {
         match self {
             Self::RadialGradient(pattern) => {
@@ -1137,6 +1303,10 @@ pub struct CanvasFont {
 }
 
 impl CanvasFont {
+    pub fn estimated_ipc_fds(&self) -> usize {
+        usize::from(self.data.is_some())
+    }
+
     pub fn font_data_and_index(&self) -> Option<FontDataAndIndex> {
         match &self.identifier {
             FontIdentifier::Local(local_font_identifier) => {
@@ -1155,6 +1325,12 @@ pub struct TextRun {
     pub glyphs_and_positions: Vec<GlyphAndPosition>,
     pub advance: f32,
     pub bounds: Rect<f64>,
+}
+
+impl TextRun {
+    pub fn estimated_ipc_fds(&self) -> usize {
+        self.font.estimated_ipc_fds()
+    }
 }
 
 impl std::fmt::Debug for TextRun {
@@ -1449,5 +1625,286 @@ mod svg_path_parser {
             }
         }
         Ok(path)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use euclid::default::{Point2D, Rect, Size2D, Transform2D};
+    use fonts_traits::{FontData, FontDataAndIndex, FontIdentifier, LocalFontIdentifier};
+    use pixels::SharedSnapshot;
+    use servo_base::generic_channel;
+    use style::Atom;
+    use style::color::AbsoluteColor;
+
+    use super::{
+        CanvasCommand, CanvasFont, CompositionOptions, FillOrStrokeStyle, FillRule,
+        GlyphAndPosition, LineCapStyle, LineJoinStyle, LineOptions, Path, SAFE_MAX_IPC_FDS,
+        ShadowOptions, SurfaceStyle, TextRun,
+    };
+
+    fn test_font_identifier(name: &str) -> FontIdentifier {
+        #[cfg(any(target_os = "linux", target_os = "android", target_os = "freebsd"))]
+        {
+            FontIdentifier::Local(LocalFontIdentifier {
+                path: Atom::from(name),
+                face_index: 0,
+                named_instance_index: 0,
+            })
+        }
+        #[cfg(not(any(target_os = "linux", target_os = "android", target_os = "freebsd")))]
+        {
+            let _ = name;
+            unimplemented!("test helper only targets Unix/FreeType builds")
+        }
+    }
+
+    fn make_text_run(id: u32, with_font_data: bool) -> TextRun {
+        let data = with_font_data.then(|| FontDataAndIndex {
+            data: FontData::from_vec(vec![0u8; 16]),
+            index: 0,
+        });
+        TextRun {
+            font: CanvasFont {
+                identifier: test_font_identifier(&format!("font-{id}")),
+                data,
+            },
+            pt_size: 14.0,
+            glyphs_and_positions: vec![GlyphAndPosition {
+                id,
+                point: Point2D::new(id as f32, 0.0),
+            }],
+            advance: 8.0,
+            bounds: Rect::new(Point2D::new(id as f64, 0.0), Size2D::new(8.0, 14.0)),
+        }
+    }
+
+    fn make_surface_style() -> FillOrStrokeStyle {
+        FillOrStrokeStyle::Surface(SurfaceStyle::new(
+            SharedSnapshot::cleared(Size2D::new(2, 2)),
+            Size2D::new(2, 2),
+            true,
+            true,
+            Transform2D::identity(),
+        ))
+    }
+
+    fn default_shadow() -> ShadowOptions {
+        ShadowOptions {
+            offset_x: 1.0,
+            offset_y: 2.0,
+            blur: 3.0,
+            color: AbsoluteColor::BLACK,
+        }
+    }
+
+    fn default_composition() -> CompositionOptions {
+        CompositionOptions {
+            alpha: 0.75,
+            composition_operation: Default::default(),
+        }
+    }
+
+    fn default_line_options() -> LineOptions {
+        LineOptions {
+            width: 2.0,
+            cap_style: LineCapStyle::Round,
+            join_style: LineJoinStyle::Bevel,
+            miter_limit: 4.0,
+            dash: vec![3.0, 1.0],
+            dash_offset: 0.5,
+        }
+    }
+
+    #[test]
+    fn estimated_ipc_fds_accounts_for_all_fd_bearing_variants() {
+        assert_eq!(CanvasCommand::Recreate(None).estimated_ipc_fds(), 0);
+        assert_eq!(CanvasCommand::Destroy.estimated_ipc_fds(), 0);
+        assert_eq!(CanvasCommand::PopClips(2).estimated_ipc_fds(), 0);
+        assert_eq!(CanvasCommand::UpdateImage(None).estimated_ipc_fds(), 0);
+
+        let draw_image = CanvasCommand::DrawImage(
+            SharedSnapshot::cleared(Size2D::new(4, 4)),
+            Rect::zero(),
+            Rect::zero(),
+            true,
+            default_shadow(),
+            default_composition(),
+            Transform2D::identity(),
+        );
+        assert_eq!(draw_image.estimated_ipc_fds(), 1);
+
+        let put_image_data = CanvasCommand::PutImageData(
+            Rect::new(Point2D::zero(), Size2D::new(2, 2)),
+            SharedSnapshot::cleared(Size2D::new(2, 2)),
+        );
+        assert_eq!(put_image_data.estimated_ipc_fds(), 1);
+
+        let (tx, _rx) = generic_channel::channel::<SharedSnapshot>().unwrap();
+        let get_image_data = CanvasCommand::GetImageData(None, tx);
+        assert_eq!(get_image_data.estimated_ipc_fds(), 1);
+
+        let fill_rect_color = CanvasCommand::FillRect(
+            Rect::zero(),
+            FillOrStrokeStyle::Color(AbsoluteColor::BLACK),
+            default_shadow(),
+            default_composition(),
+            Transform2D::identity(),
+        );
+        assert_eq!(fill_rect_color.estimated_ipc_fds(), 0);
+
+        let fill_rect_surface = CanvasCommand::FillRect(
+            Rect::zero(),
+            make_surface_style(),
+            default_shadow(),
+            default_composition(),
+            Transform2D::identity(),
+        );
+        assert_eq!(fill_rect_surface.estimated_ipc_fds(), 1);
+
+        let stroke_path_surface = CanvasCommand::StrokePath(
+            Path::new(),
+            make_surface_style(),
+            default_line_options(),
+            default_shadow(),
+            default_composition(),
+            Transform2D::identity(),
+        );
+        assert_eq!(stroke_path_surface.estimated_ipc_fds(), 1);
+
+        let fill_path_surface = CanvasCommand::FillPath(
+            make_surface_style(),
+            Path::new(),
+            FillRule::Nonzero,
+            default_shadow(),
+            default_composition(),
+            Transform2D::identity(),
+        );
+        assert_eq!(fill_path_surface.estimated_ipc_fds(), 1);
+
+        let fill_text = CanvasCommand::FillText(
+            Rect::zero(),
+            vec![
+                make_text_run(1, true),
+                make_text_run(2, false),
+                make_text_run(3, true),
+            ],
+            make_surface_style(),
+            default_shadow(),
+            default_composition(),
+            Transform2D::identity(),
+        );
+        // 2 runs with font data + 1 SurfaceStyle FD = 3 FDs.
+        assert_eq!(fill_text.estimated_ipc_fds(), 3);
+
+        let stroke_text = CanvasCommand::StrokeText(
+            Rect::zero(),
+            vec![make_text_run(4, true), make_text_run(5, true)],
+            FillOrStrokeStyle::Color(AbsoluteColor::BLACK),
+            default_line_options(),
+            default_shadow(),
+            default_composition(),
+            Transform2D::identity(),
+        );
+        assert_eq!(stroke_text.estimated_ipc_fds(), 2);
+
+        let batch = CanvasCommand::ProcessBatchMessages(vec![
+            draw_image,
+            put_image_data,
+            get_image_data,
+            fill_rect_surface,
+            fill_text,
+            stroke_text,
+        ]);
+        assert_eq!(batch.estimated_ipc_fds(), 1 + 1 + 1 + 1 + 3 + 2);
+    }
+
+    #[test]
+    fn split_oversized_fill_text_with_surface_style_respects_budget_and_preserves_order() {
+        let total_runs = 75u32;
+        let runs: Vec<TextRun> = (0..total_runs).map(|id| make_text_run(id, true)).collect();
+        let bounds = Rect::new(Point2D::new(10.0, 20.0), Size2D::new(300.0, 40.0));
+        let transform = Transform2D::translation(5.0, 6.0);
+        let cmd = CanvasCommand::FillText(
+            bounds,
+            runs,
+            make_surface_style(),
+            default_shadow(),
+            default_composition(),
+            transform,
+        );
+        assert_eq!(cmd.estimated_ipc_fds(), total_runs as usize + 1);
+
+        let chunks = cmd.split_for_ipc_fd_budget(SAFE_MAX_IPC_FDS);
+        // With SurfaceStyle (1 FD), each chunk can carry at most SAFE_MAX_IPC_FDS - 1 = 31 runs.
+        // 75 runs -> 31 + 31 + 13 = 3 chunks.
+        assert_eq!(chunks.len(), 3);
+
+        let mut seen_glyph_ids = Vec::new();
+        for chunk in &chunks {
+            assert!(
+                chunk.estimated_ipc_fds() <= SAFE_MAX_IPC_FDS,
+                "chunk exceeded SAFE_MAX_IPC_FDS: {}",
+                chunk.estimated_ipc_fds()
+            );
+            match chunk {
+                CanvasCommand::FillText(b, chunk_runs, style, shadow, comp, tf) => {
+                    assert_eq!(*b, bounds);
+                    assert_eq!(style.estimated_ipc_fds(), 1);
+                    assert_eq!(shadow.offset_x, 1.0);
+                    assert_eq!(comp.alpha, 0.75);
+                    assert_eq!(*tf, transform);
+                    for run in chunk_runs {
+                        seen_glyph_ids.push(run.glyphs_and_positions[0].id);
+                    }
+                },
+                other => panic!("expected FillText chunk, got {other:?}"),
+            }
+        }
+        let expected_ids: Vec<u32> = (0..total_runs).collect();
+        assert_eq!(seen_glyph_ids, expected_ids);
+    }
+
+    #[test]
+    fn split_oversized_stroke_text_with_mixed_runs_preserves_attributes_and_order() {
+        // Interleave FD-bearing runs and 0-FD runs (total 40 FD runs + 20 local runs = 60 runs).
+        let mut runs = Vec::new();
+        for i in 0..60u32 {
+            let has_fd = i % 3 != 0;
+            runs.push(make_text_run(i, has_fd));
+        }
+        let bounds = Rect::new(Point2D::new(1.0, 2.0), Size2D::new(100.0, 25.0));
+        let cmd = CanvasCommand::StrokeText(
+            bounds,
+            runs,
+            FillOrStrokeStyle::Color(AbsoluteColor::BLACK),
+            default_line_options(),
+            default_shadow(),
+            default_composition(),
+            Transform2D::identity(),
+        );
+        assert_eq!(cmd.estimated_ipc_fds(), 40);
+
+        let chunks = cmd.split_for_ipc_fd_budget(SAFE_MAX_IPC_FDS);
+        assert_eq!(chunks.len(), 2);
+
+        let mut seen_glyph_ids = Vec::new();
+        for chunk in &chunks {
+            assert!(chunk.estimated_ipc_fds() <= SAFE_MAX_IPC_FDS);
+            match chunk {
+                CanvasCommand::StrokeText(b, chunk_runs, style, line_opts, _, _, _) => {
+                    assert_eq!(*b, bounds);
+                    assert_eq!(style.estimated_ipc_fds(), 0);
+                    assert_eq!(line_opts.width, 2.0);
+                    assert_eq!(line_opts.dash, vec![3.0, 1.0]);
+                    for run in chunk_runs {
+                        seen_glyph_ids.push(run.glyphs_and_positions[0].id);
+                    }
+                },
+                other => panic!("expected StrokeText chunk, got {other:?}"),
+            }
+        }
+        let expected_ids: Vec<u32> = (0..60).collect();
+        assert_eq!(seen_glyph_ids, expected_ids);
     }
 }

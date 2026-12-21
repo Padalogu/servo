@@ -38,6 +38,7 @@ use serde::{Deserialize, Serialize};
 use servo_base::generic_channel::{
     self, GenericCallback, GenericReceiver, GenericSender, GenericSharedMemory, SendError,
 };
+pub use servo_base::generic_channel::SAFE_MAX_IPC_FDS;
 pub use webrender_api::ExternalImageSource;
 use webrender_api::units::{DevicePixel, LayoutVector2D, TexelRect};
 use webrender_api::{
@@ -569,9 +570,41 @@ impl CrossProcessPaintApi {
         if updates.is_empty() {
             return;
         }
-        if let Err(e) = self.0.send(PaintMessage::UpdateImages(painter_id, updates)) {
-            release_raw_image_update_bytes(reserved_bytes);
-            warn!("error sending image updates: {}", e);
+        let total_fds: usize = updates
+            .iter()
+            .map(ImageUpdate::estimated_ipc_fds)
+            .fold(0usize, usize::saturating_add);
+        if total_fds <= SAFE_MAX_IPC_FDS {
+            if let Err(e) = self.0.send(PaintMessage::UpdateImages(painter_id, updates)) {
+                release_raw_image_update_bytes(reserved_bytes);
+                warn!("error sending image updates: {}", e);
+            }
+            return;
+        }
+
+        let chunks = split_image_updates_for_fd_budget(updates, SAFE_MAX_IPC_FDS);
+        let mut iter = chunks.into_iter();
+        loop {
+            let Some(chunk) = iter.next() else {
+                break;
+            };
+            let chunk_bytes = if reserved_bytes > 0 {
+                count_raw_image_update_bytes(&chunk)
+            } else {
+                0
+            };
+            if let Err(e) = self.0.send(PaintMessage::UpdateImages(painter_id, chunk)) {
+                let mut unsent_bytes = chunk_bytes;
+                if reserved_bytes > 0 {
+                    for rest in iter {
+                        unsent_bytes =
+                            unsent_bytes.saturating_add(count_raw_image_update_bytes(&rest));
+                    }
+                }
+                release_raw_image_update_bytes(unsent_bytes);
+                warn!("error sending chunked image updates: {}", e);
+                return;
+            }
         }
     }
 
@@ -606,19 +639,61 @@ impl CrossProcessPaintApi {
         painter_id: PainterId,
         webview_id: Option<WebViewId>,
         mut updates: SmallVec<[ImageUpdate; 1]>,
-        ack: Option<GenericCallback<usize>>,
+        mut ack: Option<GenericCallback<usize>>,
     ) -> bool {
         let (reserved_bytes, dropped_bytes) =
             filter_raw_image_updates_for_in_process_budget(&mut updates);
         if updates.is_empty() {
             return false;
         }
-        if let Err(e) = self.0.send(PaintMessage::UpdateVideoImages(
-            painter_id, webview_id, updates, ack,
-        )) {
-            release_raw_image_update_bytes(reserved_bytes);
-            warn!("error sending video image updates: {}", e);
-            return false;
+        let ack_fds = usize::from(ack.is_some());
+        let max_update_fds = SAFE_MAX_IPC_FDS.saturating_sub(ack_fds).max(1);
+        let total_fds: usize = updates
+            .iter()
+            .map(ImageUpdate::estimated_ipc_fds)
+            .fold(0usize, usize::saturating_add);
+        if total_fds <= max_update_fds {
+            if let Err(e) = self.0.send(PaintMessage::UpdateVideoImages(
+                painter_id, webview_id, updates, ack,
+            )) {
+                release_raw_image_update_bytes(reserved_bytes);
+                warn!("error sending video image updates: {}", e);
+                return false;
+            }
+            return dropped_bytes == 0;
+        }
+
+        let chunks = split_image_updates_for_fd_budget(updates, max_update_fds);
+        let chunk_count = chunks.len();
+        let mut iter = chunks.into_iter().enumerate();
+        loop {
+            let Some((idx, chunk)) = iter.next() else {
+                break;
+            };
+            let chunk_bytes = if reserved_bytes > 0 {
+                count_raw_image_update_bytes(&chunk)
+            } else {
+                0
+            };
+            let chunk_ack = if idx + 1 == chunk_count {
+                ack.take()
+            } else {
+                ack.clone()
+            };
+            if let Err(e) = self.0.send(PaintMessage::UpdateVideoImages(
+                painter_id, webview_id, chunk, chunk_ack,
+            )) {
+                let mut unsent_bytes = chunk_bytes;
+                if reserved_bytes > 0 {
+                    for (_, rest) in iter {
+                        unsent_bytes =
+                            unsent_bytes.saturating_add(count_raw_image_update_bytes(&rest));
+                    }
+                }
+                release_raw_image_update_bytes(unsent_bytes);
+                warn!("error sending chunked video image updates: {}", e);
+                return false;
+            }
         }
         dropped_bytes == 0
     }
@@ -914,6 +989,47 @@ pub enum ImageUpdate {
     /// Update an [`ImageDescriptor`] for an existing image. This is used primarily
     /// to modify the data offset for image animations.
     UpdateImageForAnimation(ImageKey, ImageDescriptor),
+}
+
+impl ImageUpdate {
+    /// Conservatively estimate the number of IPC file descriptors required to serialize
+    /// this image update in multiprocess mode.
+    pub fn estimated_ipc_fds(&self) -> usize {
+        match self {
+            Self::AddImage(_, _, SerializableImageData::Raw(_), _) |
+            Self::UpdateImage(_, _, SerializableImageData::Raw(_), _) => 1,
+            Self::AddImage(_, _, SerializableImageData::External(_), _) |
+            Self::UpdateImage(_, _, SerializableImageData::External(_), _) |
+            Self::DeleteImage(_) |
+            Self::UpdateImageForAnimation(..) => 0,
+        }
+    }
+}
+
+fn split_image_updates_for_fd_budget(
+    updates: SmallVec<[ImageUpdate; 1]>,
+    max_fds: usize,
+) -> Vec<SmallVec<[ImageUpdate; 1]>> {
+    if updates.is_empty() {
+        return Vec::new();
+    }
+    let mut chunks = Vec::new();
+    let mut current: SmallVec<[ImageUpdate; 1]> = SmallVec::new();
+    let mut current_fds = 0usize;
+
+    for update in updates {
+        let update_fds = update.estimated_ipc_fds();
+        if !current.is_empty() && current_fds.saturating_add(update_fds) > max_fds {
+            chunks.push(std::mem::take(&mut current));
+            current_fds = 0;
+        }
+        current_fds = current_fds.saturating_add(update_fds);
+        current.push(update);
+    }
+    if !current.is_empty() {
+        chunks.push(current);
+    }
+    chunks
 }
 
 impl Debug for ImageUpdate {
@@ -1214,5 +1330,121 @@ mod raw_image_budget_tests {
         assert_eq!(raw_updates_received, 32);
         assert_eq!(deletes_received, 1);
         assert_eq!(pending_raw_bytes.load(Ordering::Acquire), 0);
+    }
+
+    #[test]
+    fn update_images_chunks_oversized_raw_batches_within_ipc_fd_budget() {
+        let _test_lock = BUDGET_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _guard = BudgetResetGuard(IN_PROCESS_RAW_IMAGE_BUDGET_ACTIVE.load(Ordering::Acquire));
+        PENDING_RAW_IMAGE_UPDATE_BYTES.store(0, Ordering::Release);
+        IN_PROCESS_RAW_IMAGE_BUDGET_ACTIVE.store(false, Ordering::Release);
+
+        let (tx, rx) = mpsc::channel();
+        let api = CrossProcessPaintApi::dummy_with_callback(Some(Box::new(move |msg| {
+            let _ = tx.send(msg);
+        })));
+
+        let desc = ImageDescriptor::new(2, 2, ImageFormat::RGBA8, ImageDescriptorFlags::empty());
+        let mut updates: SmallVec<[ImageUpdate; 1]> = SmallVec::new();
+        let mut expected_keys = Vec::new();
+        for i in 0..70u32 {
+            let key = ImageKey::new(IdNamespace(9), i);
+            expected_keys.push(key);
+            updates.push(ImageUpdate::AddImage(
+                key,
+                desc,
+                SerializableImageData::Raw(GenericSharedMemory::from_vec(vec![0u8; 16])),
+                false,
+            ));
+            if i % 10 == 0 {
+                let del_key = ImageKey::new(IdNamespace(9), 1000 + i);
+                expected_keys.push(del_key);
+                updates.push(ImageUpdate::DeleteImage(del_key));
+            }
+        }
+
+        api.update_images(PainterId::from(IdNamespace(9)), updates);
+
+        let mut received_keys = Vec::new();
+        let mut message_count = 0usize;
+        while let Ok(msg) = rx.recv_timeout(Duration::from_millis(200)) {
+            if let PaintMessage::UpdateImages(_, chunk) = msg {
+                let chunk_fds: usize = chunk.iter().map(ImageUpdate::estimated_ipc_fds).sum();
+                assert!(
+                    chunk_fds <= SAFE_MAX_IPC_FDS,
+                    "chunk {message_count} exceeded SAFE_MAX_IPC_FDS: {chunk_fds}"
+                );
+                message_count += 1;
+                for update in chunk {
+                    match update {
+                        ImageUpdate::AddImage(k, ..) |
+                        ImageUpdate::DeleteImage(k) |
+                        ImageUpdate::UpdateImage(k, ..) |
+                        ImageUpdate::UpdateImageForAnimation(k, ..) => received_keys.push(k),
+                    }
+                }
+            }
+        }
+
+        // 70 FD-bearing AddImage updates require ceil(70 / 32) = 3 chunks.
+        assert_eq!(message_count, 3);
+        assert_eq!(received_keys, expected_keys);
+    }
+
+    #[test]
+    fn update_video_images_chunks_oversized_raw_batches_accounting_for_ack_fd() {
+        let _test_lock = BUDGET_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _guard = BudgetResetGuard(IN_PROCESS_RAW_IMAGE_BUDGET_ACTIVE.load(Ordering::Acquire));
+        PENDING_RAW_IMAGE_UPDATE_BYTES.store(0, Ordering::Release);
+        IN_PROCESS_RAW_IMAGE_BUDGET_ACTIVE.store(false, Ordering::Release);
+
+        let (tx, rx) = mpsc::channel();
+        let api = CrossProcessPaintApi::dummy_with_callback(Some(Box::new(move |msg| {
+            let _ = tx.send(msg);
+        })));
+
+        let ack = GenericCallback::new(|_msg| {}).unwrap();
+        let desc = ImageDescriptor::new(2, 2, ImageFormat::RGBA8, ImageDescriptorFlags::empty());
+        let mut updates: SmallVec<[ImageUpdate; 1]> = SmallVec::new();
+        let mut expected_keys = Vec::new();
+        for i in 0..65u32 {
+            let key = ImageKey::new(IdNamespace(11), i);
+            expected_keys.push(key);
+            updates.push(ImageUpdate::UpdateImage(
+                key,
+                desc,
+                SerializableImageData::Raw(GenericSharedMemory::from_vec(vec![1u8; 16])),
+                None,
+            ));
+        }
+
+        assert!(api.update_video_images(PainterId::from(IdNamespace(11)), updates, Some(ack)));
+
+        let mut received_keys = Vec::new();
+        let mut message_count = 0usize;
+        while let Ok(msg) = rx.recv_timeout(Duration::from_millis(200)) {
+            if let PaintMessage::UpdateVideoImages(_, _, chunk, chunk_ack) = msg {
+                assert!(chunk_ack.is_some());
+                let chunk_fds: usize = chunk
+                    .iter()
+                    .map(ImageUpdate::estimated_ipc_fds)
+                    .sum::<usize>() +
+                    1;
+                assert!(
+                    chunk_fds <= SAFE_MAX_IPC_FDS,
+                    "video chunk {message_count} exceeded SAFE_MAX_IPC_FDS: {chunk_fds}"
+                );
+                message_count += 1;
+                for update in chunk {
+                    if let ImageUpdate::UpdateImage(k, ..) = update {
+                        received_keys.push(k);
+                    }
+                }
+            }
+        }
+
+        // With 1 FD reserved for `ack`, max 31 raw updates per chunk: ceil(65 / 31) = 3 chunks.
+        assert_eq!(message_count, 3);
+        assert_eq!(received_keys, expected_keys);
     }
 }
