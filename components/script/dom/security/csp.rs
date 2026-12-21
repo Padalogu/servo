@@ -158,22 +158,52 @@ impl CspReporting for Option<CspList> {
             parser_metadata: ParserMetadata::None,
         };
         // TODO: set correct navigation check type for form submission if applicable
+        let mut trusted_types_failed = false;
         let (result, violations) = csp_list.should_navigation_request_be_blocked(
             &mut request,
             NavigationCheckType::Other,
             |script_source| {
                 // Step 4. Let convertedScriptSource be the result of executing
                 // Process value with a default policy algorithm, with the following arguments:
-                TrustedScript::get_trusted_type_compliant_string(
+                match TrustedScript::get_trusted_type_compliant_string(
                     cx,
                     global,
                     TrustedScriptOrString::String(script_source.into()),
                     "Location href",
-                )
-                .ok()
-                .map(|s| s.into())
+                ) {
+                    Ok(s) => Some(s.into()),
+                    Err(_) => {
+                        trusted_types_failed = true;
+                        None
+                    },
+                }
             },
         );
+        // `content-security-policy` 0.9.0 emits a violation whose effective directive is
+        // derived from `request.destination` ("connect-src" for `Destination::None`) when
+        // `require-trusted-types-for` blocks a `javascript:` URL in `pre_navigation_check`.
+        // Drop that bogus duplicate when `get_trusted_type_compliant_string` already reported
+        // the `require-trusted-types-for` violation; otherwise fix its directive name.
+        let violations = violations
+            .into_iter()
+            .filter_map(|mut v| {
+                let is_tt_pre_nav = v.directive.name == "connect-src" &&
+                    v.directive.value.len() == 1 &&
+                    v.directive.value[0] == "'script'" &&
+                    matches!(&v.resource, ViolationResource::Url(u) if u.scheme() == "javascript") &&
+                    v.policy
+                        .contains_a_directive_whose_name_is("require-trusted-types-for");
+                if !is_tt_pre_nav {
+                    return Some(v);
+                }
+                if trusted_types_failed {
+                    None
+                } else {
+                    v.directive.name = "require-trusted-types-for".to_owned();
+                    Some(v)
+                }
+            })
+            .collect();
 
         // In case trusted types processing has changed the Javascript contents
         load_data.url = request.url.into();

@@ -708,6 +708,20 @@ impl SVGSVGElementMethods<crate::DomTypeHolder> for SVGSVGElement {
         let m = dommatrix2dinit_to_matrix(matrix)?;
         Ok(SVGTransform::new_with_matrix(cx, &self.global(), m))
     }
+
+    /// <https://svgwg.org/svg2-draft/struct.html#__svg__SVGSVGElement__suspendRedraw>
+    fn SuspendRedraw(&self, _max_wait_milliseconds: u32) -> u32 {
+        1
+    }
+
+    /// <https://svgwg.org/svg2-draft/struct.html#__svg__SVGSVGElement__unsuspendRedraw>
+    fn UnsuspendRedraw(&self, _suspend_handle_id: u32) {}
+
+    /// <https://svgwg.org/svg2-draft/struct.html#__svg__SVGSVGElement__unsuspendRedrawAll>
+    fn UnsuspendRedrawAll(&self) {}
+
+    /// <https://svgwg.org/svg2-draft/struct.html#__svg__SVGSVGElement__forceRedraw>
+    fn ForceRedraw(&self) {}
 }
 
 impl VirtualMethods for SVGSVGElement {

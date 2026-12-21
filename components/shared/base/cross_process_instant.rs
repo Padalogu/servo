@@ -41,6 +41,33 @@ impl CrossProcessInstant {
     pub fn epoch() -> Self {
         Self { value: 0 }
     }
+
+    /// Convert this monotonic instant to a [`time::Duration`] since the Unix epoch
+    /// (1970-01-01T00:00:00Z), anchored once per process so `performance.timeOrigin`
+    /// and `performance.timing.*` share a consistent monotonic-to-wall-clock mapping.
+    pub fn duration_since_unix_epoch(self) -> Duration {
+        use std::sync::OnceLock;
+        use std::time::{SystemTime, UNIX_EPOCH};
+
+        // Store (unix_nanos - mono_nanos) in i128 to avoid overflow.
+        static UNIX_EPOCH_OFFSET_NANOS: OnceLock<i128> = OnceLock::new();
+        let offset_nanos = *UNIX_EPOCH_OFFSET_NANOS.get_or_init(|| {
+            let mono_before = Self::now().value as i128;
+            let wall = SystemTime::now();
+            let mono_after = Self::now().value as i128;
+            let mono_mid = mono_before + (mono_after - mono_before) / 2;
+            let unix_nanos = match wall.duration_since(UNIX_EPOCH) {
+                Ok(d) => d.as_nanos() as i128,
+                Err(e) => -(e.duration().as_nanos() as i128),
+            };
+            unix_nanos - mono_mid
+        });
+
+        let total_nanos = self.value as i128 + offset_nanos;
+        let secs = total_nanos.div_euclid(1_000_000_000);
+        let subsec_nanos = total_nanos.rem_euclid(1_000_000_000);
+        Duration::new(secs as i64, subsec_nanos as i32)
+    }
 }
 
 impl Sub for CrossProcessInstant {

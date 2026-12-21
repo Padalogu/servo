@@ -6,6 +6,7 @@ use dom_struct::dom_struct;
 use js::context::JSContext;
 use net_traits::ResourceFetchTiming;
 use script_bindings::domstring::TracedDOMString;
+use script_bindings::num::Finite;
 use script_bindings::reflector::reflect_dom_object;
 use servo_base::cross_process_instant::CrossProcessInstant;
 use servo_url::ServoUrl;
@@ -169,6 +170,14 @@ impl PerformanceResourceTimingMethods<crate::DomTypeHolder> for PerformanceResou
         match self.next_hop {
             Some(ref protocol) => protocol.clone().root(),
             None => DOMString::new(),
+        }
+    }
+
+    /// <https://w3c.github.io/resource-timing/#dom-performanceresourcetiming-workerstart>
+    fn WorkerStart(&self, cx: &mut JSContext) -> DOMHighResTimeStamp {
+        match self.worker_start {
+            Some(instant) => self.to_dom_high_res_time_stamp(cx, Some(instant)),
+            None => Finite::wrap(0.0),
         }
     }
 

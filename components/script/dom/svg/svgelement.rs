@@ -205,6 +205,9 @@ impl VirtualMethods for SVGElement {
                 &local_name!("y2") |
                 &local_name!("points") |
                 &local_name!("font-size") |
+                &local_name!("font-family") |
+                &local_name!("font-weight") |
+                &local_name!("font-style") |
                 &local_name!("width") |
                 &local_name!("height") |
                 &local_name!("d")
@@ -507,6 +510,30 @@ impl<'dom> LayoutDom<'dom, SVGElement> {
             &parser_context,
             "paint-order",
             longhands::paint_order::parse_declared,
+            push,
+        );
+        self.parse_svg_attribute(
+            &parser_context,
+            "font-size",
+            longhands::font_size::parse_declared,
+            push,
+        );
+        self.parse_svg_attribute(
+            &parser_context,
+            "font-family",
+            longhands::font_family::parse_declared,
+            push,
+        );
+        self.parse_svg_attribute(
+            &parser_context,
+            "font-weight",
+            longhands::font_weight::parse_declared,
+            push,
+        );
+        self.parse_svg_attribute(
+            &parser_context,
+            "font-style",
+            longhands::font_style::parse_declared,
             push,
         );
         self.parse_svg_attribute(

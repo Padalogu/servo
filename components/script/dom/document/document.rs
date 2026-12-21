@@ -2907,6 +2907,12 @@ impl Document {
         match state {
             DocumentReadyState::Loading => {},
             DocumentReadyState::Complete => {
+                // Step 3.2: If readinessValue is "complete", and document's load timing info's
+                // DOM complete time is 0, then set document's load timing info's DOM complete
+                // time to now.
+                // Note: "check for zero" is handled by `.update_with_current_instant`.
+                update_with_current_instant(&self.navigation_timing.dom_complete);
+
                 // This isn't part of the specification, but it's useful to have it here to
                 // avoid code duplication.
                 self.notify_embedder_of_load_completion();
@@ -2914,12 +2920,6 @@ impl Document {
                 self.add_rendering_update_reason(
                     RenderingUpdateReason::IntersectionObserverStartedObservingTarget,
                 );
-
-                // Step 3.2: If readinessValue is "complete", and document's load timing info's
-                // DOM complete time is 0, then set document's load timing info's DOM complete
-                // time to now.
-                // Note: "check for zero" is handled by `.update_with_current_instant`.
-                update_with_current_instant(&self.navigation_timing.dom_complete);
             },
             DocumentReadyState::Interactive => {
                 // Step 3.3: Otherwise, if readinessValue is "interactive", and document's load timing
@@ -4599,6 +4599,9 @@ impl Document {
     }
 
     pub(crate) fn set_navigation_start(&self, navigation_start: CrossProcessInstant) {
+        self.navigation_timing
+            .navigation_start
+            .set(Some(navigation_start));
         self.interactive_time
             .borrow_mut()
             .set_navigation_start(navigation_start);
