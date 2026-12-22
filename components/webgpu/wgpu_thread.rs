@@ -9,7 +9,7 @@ use std::ptr::NonNull;
 use std::slice;
 use std::sync::{Arc, Mutex};
 
-use log::{info, warn};
+use log::{debug, info, warn};
 use paint_api::{CrossProcessPaintApi, WebRenderExternalImageIdManager, WebRenderImageHandlerType};
 use rustc_hash::FxHashMap;
 use servo_base::generic_channel::{GenericReceiver, GenericSender, GenericSharedMemory};
@@ -513,8 +513,10 @@ impl WGPU {
                         global.texture_destroy(texture_id);
                     },
                     WebGPURequest::Exit(sender) => {
-                        if let Err(e) = sender.send(()) {
-                            warn!("Failed to send response to WebGPURequest::Exit ({})", e)
+                        if let Some(sender) = sender &&
+                            let Err(e) = sender.send(())
+                        {
+                            warn!("Failed to send response to WebGPURequest::Exit ({})", e);
                         }
                         break;
                     },
@@ -522,14 +524,14 @@ impl WGPU {
                         let global = &self.global;
                         global.command_encoder_drop(id);
                         if let Err(e) = self.script_sender.send(WebGPUMsg::FreeCommandEncoder(id)) {
-                            warn!("Unable to send FreeCommandEncoder({:?}) ({:?})", id, e);
+                            debug!("Unable to send FreeCommandEncoder({:?}) ({:?})", id, e);
                         };
                     },
                     WebGPURequest::DropCommandBuffer(id) => {
                         let global = &self.global;
                         global.command_buffer_drop(id);
                         if let Err(e) = self.script_sender.send(WebGPUMsg::FreeCommandBuffer(id)) {
-                            warn!("Unable to send FreeCommandBuffer({:?}) ({:?})", id, e);
+                            debug!("Unable to send FreeCommandBuffer({:?}) ({:?})", id, e);
                         };
                     },
                     WebGPURequest::DropDevice(device_id) => {
@@ -545,7 +547,7 @@ impl WGPU {
                                 device_id,
                                 pipeline_id: device_scope.pipeline_id,
                             }) {
-                                warn!("Unable to send FreeDevice({:?}) ({:?})", device_id, e);
+                                debug!("Unable to send FreeDevice({:?}) ({:?})", device_id, e);
                             };
                         }
                     },

@@ -184,10 +184,12 @@ impl Profiler {
             ProfilerMsg::Get(k, sender) => {
                 let vec_option = self.buckets.get(&k);
                 match vec_option {
-                    Some(vec_entry) => sender
-                        .send(ProfilerData::Record(vec_entry.to_vec()))
-                        .unwrap(),
-                    None => sender.send(ProfilerData::NoRecords).unwrap(),
+                    Some(vec_entry) => {
+                        let _ = sender.send(ProfilerData::Record(vec_entry.to_vec()));
+                    },
+                    None => {
+                        let _ = sender.send(ProfilerData::NoRecords);
+                    },
                 };
             },
             ProfilerMsg::BlockedLayoutQuery(url) => {

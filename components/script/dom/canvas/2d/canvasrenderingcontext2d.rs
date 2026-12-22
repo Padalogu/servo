@@ -185,10 +185,10 @@ impl CanvasContext for CanvasRenderingContext2D {
             return None;
         }
 
-        let (sender, receiver) = generic_channel::channel().unwrap();
+        let (sender, receiver) = generic_channel::channel()?;
         self.canvas_state
             .send_canvas_command_immediate(CanvasCommand::GetImageData(None, sender));
-        Some(receiver.recv().unwrap().to_owned())
+        receiver.recv().ok().map(|snapshot| snapshot.to_owned())
     }
 
     fn origin_is_clean(&self) -> bool {

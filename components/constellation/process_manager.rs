@@ -3,6 +3,7 @@
  * file, You can obtain one at https://mozilla.org/MPL/2.0/. */
 
 use std::process::{Child, ExitStatus};
+use std::time::{Duration, Instant};
 
 use crossbeam_channel::{Receiver, Select};
 use log::{debug, warn};
@@ -20,6 +21,26 @@ impl Process {
         match self {
             Self::Unsandboxed(child) => child.id(),
             Self::Sandboxed(pid) => *pid,
+        }
+    }
+
+    fn try_wait(&mut self) -> Option<ExitStatus> {
+        match self {
+            Self::Unsandboxed(child) => child.try_wait().ok().flatten(),
+            Self::Sandboxed(_pid) => None,
+        }
+    }
+
+    fn kill_and_wait(&mut self) -> Option<ExitStatus> {
+        match self {
+            Self::Unsandboxed(child) => {
+                let _ = child.kill();
+                child.wait().ok()
+            },
+            Self::Sandboxed(_pid) => {
+                warn!("kill_and_wait() is not yet implemented for sandboxed processes.");
+                None
+            },
         }
     }
 
@@ -77,11 +98,66 @@ impl ProcessManager {
         let pid = process.pid();
         debug!("Removing process pid={pid}");
         // Unregister this process system memory profiler
-        self.mem_profiler_chan
+        let _ = self
+            .mem_profiler_chan
+            .0
             .send(ProfilerMsg::UnregisterReporter(format!(
                 "system-content-{pid}"
             )));
         let exit_status = process.wait();
         (event_loop_id, pid, exit_status)
+    }
+
+    /// Wait up to `timeout` for all remaining child processes to exit cleanly, then force-kill
+    /// and reap any stragglers so no zombie `--content-process` children survive shutdown.
+    pub fn shutdown_and_reap(&mut self, timeout: Duration) {
+        if self.processes.is_empty() {
+            return;
+        }
+        let mut remaining = std::mem::take(&mut self.processes);
+        let deadline = Instant::now() + timeout;
+
+        loop {
+            remaining.retain_mut(|(process, _receiver, _)| {
+                if process.try_wait().is_some() {
+                    let pid = process.pid();
+                    debug!("Reaped exited content process pid={pid} during shutdown");
+                    let _ = self
+                        .mem_profiler_chan
+                        .0
+                        .send(ProfilerMsg::UnregisterReporter(format!(
+                            "system-content-{pid}"
+                        )));
+                    false
+                } else {
+                    true
+                }
+            });
+
+            if remaining.is_empty() || Instant::now() >= deadline {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+
+        for (mut process, _receiver, _) in remaining {
+            let pid = process.pid();
+            let _ = self
+                .mem_profiler_chan
+                .0
+                .send(ProfilerMsg::UnregisterReporter(format!(
+                    "system-content-{pid}"
+                )));
+            if process.try_wait().is_none() {
+                debug!("Force-terminating slow content process pid={pid} during shutdown");
+                let _ = process.kill_and_wait();
+            }
+        }
+    }
+}
+
+impl Drop for ProcessManager {
+    fn drop(&mut self) {
+        self.shutdown_and_reap(Duration::from_millis(250));
     }
 }

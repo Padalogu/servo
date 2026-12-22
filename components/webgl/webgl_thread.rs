@@ -368,29 +368,27 @@ impl WebGLThread {
             WebGLMsg::CreateContext(painter_id, version, size, attributes, result_sender) => {
                 let result = self.create_webgl_context(painter_id, version, size, attributes);
 
-                result_sender
-                    .send(result.map(|(id, limits)| {
-                        let data = self
-                            .make_current_if_needed(id)
-                            .expect("WebGLContext not found");
+                let _ = result_sender.send(result.map(|(id, limits)| {
+                    let data = self
+                        .make_current_if_needed(id)
+                        .expect("WebGLContext not found");
 
-                        Self::ensure_point_sprite_and_program_point_size_enabled(data);
+                    Self::ensure_point_sprite_and_program_point_size_enabled(data);
 
-                        let glsl_version = Self::get_glsl_version(&data.gl);
-                        let api_type = if data.gl.version().is_embedded {
-                            GlType::Gles
-                        } else {
-                            GlType::Gl
-                        };
+                    let glsl_version = Self::get_glsl_version(&data.gl);
+                    let api_type = if data.gl.version().is_embedded {
+                        GlType::Gles
+                    } else {
+                        GlType::Gl
+                    };
 
-                        WebGLCreateContextResult {
-                            sender: WebGLMsgSender::new(id, webgl_chan.clone()),
-                            limits,
-                            glsl_version,
-                            api_type,
-                        }
-                    }))
-                    .unwrap();
+                    WebGLCreateContextResult {
+                        sender: WebGLMsgSender::new(id, webgl_chan.clone()),
+                        limits,
+                        glsl_version,
+                        api_type,
+                    }
+                }));
             },
             WebGLMsg::SetImageKey(ctx_id, image_key) => {
                 self.handle_set_image_key(ctx_id, image_key);
@@ -420,10 +418,13 @@ impl WebGLThread {
                     warn!("Failed to send response to WebGLMsg::ClearPainterResources ({error})");
                 }
             },
-            WebGLMsg::Exit => {
+            WebGLMsg::Exit(sender) => {
                 // Call shutdown_all_contexts in order to delete WebRender image keys
                 // and explicitly destroy all swap chains and surfman contexts.
                 self.shutdown_all_contexts();
+                if let Some(sender) = sender {
+                    let _ = sender.send(());
+                }
                 return true;
             },
         }
@@ -1143,7 +1144,9 @@ impl WebGLImpl {
         debug_assert_eq!(unsafe { gl.get_error() }, gl::NO_ERROR);
 
         match command {
-            WebGLCommand::GetContextAttributes(ref sender) => sender.send(*attributes).unwrap(),
+            WebGLCommand::GetContextAttributes(ref sender) => {
+                let _ = sender.send(*attributes);
+            },
             WebGLCommand::ActiveTexture(target) => unsafe { gl.active_texture(target) },
             WebGLCommand::AttachShader(program_id, shader_id) => unsafe {
                 gl.attach_shader(program_id.glow(), shader_id.glow())
@@ -1163,11 +1166,15 @@ impl WebGLImpl {
             WebGLCommand::BlendFuncSeparate(src_rgb, dest_rgb, src_alpha, dest_alpha) => unsafe {
                 gl.blend_func_separate(src_rgb, dest_rgb, src_alpha, dest_alpha)
             },
-            WebGLCommand::BufferData(buffer_type, ref receiver, usage) => unsafe {
-                gl.buffer_data_u8_slice(buffer_type, &receiver.recv().unwrap(), usage)
+            WebGLCommand::BufferData(buffer_type, ref receiver, usage) => {
+                if let Ok(data) = receiver.recv() {
+                    unsafe { gl.buffer_data_u8_slice(buffer_type, &data, usage) }
+                }
             },
-            WebGLCommand::BufferSubData(buffer_type, offset, ref receiver) => unsafe {
-                gl.buffer_sub_data_u8_slice(buffer_type, offset as i32, &receiver.recv().unwrap())
+            WebGLCommand::BufferSubData(buffer_type, offset, ref receiver) => {
+                if let Ok(data) = receiver.recv() {
+                    unsafe { gl.buffer_sub_data_u8_slice(buffer_type, offset as i32, &data) }
+                }
             },
             WebGLCommand::CopyBufferSubData(src, dst, src_offset, dst_offset, size) => {
                 unsafe {
@@ -1189,7 +1196,7 @@ impl WebGLImpl {
                 );
                 let data: &[u8] = slice::from_raw_parts(ptr as _, length);
                 let buffer = GenericSharedMemory::from_bytes(data);
-                sender.send(buffer).unwrap();
+                let _ = sender.send(buffer);
                 gl.unmap_buffer(buffer_type);
             },
             WebGLCommand::Clear(mask) => {
@@ -1349,9 +1356,7 @@ impl WebGLImpl {
                     (true, premultiplied) => SnapshotAlphaMode::Transparent { premultiplied },
                     (false, _) => SnapshotAlphaMode::Opaque,
                 };
-                sender
-                    .send((GenericSharedMemory::from_vec(pixels), alpha_mode))
-                    .unwrap();
+                let _ = sender.send((GenericSharedMemory::from_vec(pixels), alpha_mode));
             },
             WebGLCommand::ReadPixelsPP(rect, format, pixel_type, offset) => unsafe {
                 gl.read_pixels(
@@ -1425,9 +1430,7 @@ impl WebGLImpl {
             },
             WebGLCommand::CreateTransformFeedback(ref sender) => {
                 let value = unsafe { gl.create_transform_feedback() }.ok();
-                sender
-                    .send(value.map(|ntf| ntf.0.get()).unwrap_or_default())
-                    .unwrap()
+                let _ = sender.send(value.map(|ntf| ntf.0.get()).unwrap_or_default());
             },
             WebGLCommand::DeleteTransformFeedback(id) => {
                 if let Some(tf) = NonZeroU32::new(id) {
@@ -1438,7 +1441,7 @@ impl WebGLImpl {
                 let value = NonZeroU32::new(id)
                     .map(|id| unsafe { gl.is_transform_feedback(NativeTransformFeedback(id)) })
                     .unwrap_or_default();
-                sender.send(value).unwrap()
+                let _ = sender.send(value);
             },
             WebGLCommand::BindTransformFeedback(target, id) => {
                 unsafe {
@@ -1465,7 +1468,7 @@ impl WebGLImpl {
                     unsafe { gl.get_transform_feedback_varying(program.glow(), index) }.unwrap();
                 // We need to split, because the name starts with '_u' prefix.
                 let name = from_name_in_compiled_shader(&name);
-                sender.send((size, tftype, name)).unwrap();
+                let _ = sender.send((size, tftype, name));
             },
             WebGLCommand::TransformFeedbackVaryings(program, ref varyings, buffer_mode) => {
                 let varyings: Vec<String> = varyings
@@ -1495,7 +1498,7 @@ impl WebGLImpl {
                 let location = unsafe {
                     gl.get_frag_data_location(program_id.glow(), &to_name_in_compiled_shader(name))
                 };
-                sender.send(location).unwrap();
+                let _ = sender.send(location);
             },
             WebGLCommand::GetUniformLocation(program_id, ref name, ref chan) => {
                 Self::uniform_location(gl, program_id, name, chan)
@@ -1943,7 +1946,7 @@ impl WebGLImpl {
                     .unwrap()
                     .expect("Where's the front buffer?")
                     .size;
-                sender.send(size.width).unwrap()
+                let _ = sender.send(size.width);
             },
             WebGLCommand::DrawingBufferHeight(ref sender) => {
                 let size = device
@@ -1951,7 +1954,7 @@ impl WebGLImpl {
                     .unwrap()
                     .expect("Where's the front buffer?")
                     .size;
-                sender.send(size.height).unwrap()
+                let _ = sender.send(size.height);
             },
             WebGLCommand::Finish(ref sender) => Self::finish(gl, sender),
             WebGLCommand::Flush => unsafe { gl.flush() },
@@ -1972,26 +1975,26 @@ impl WebGLImpl {
                     webgl::ParameterBool::DepthWritemask => state.depth_write_mask,
                     _ => unsafe { gl.get_parameter_bool(param as u32) },
                 };
-                sender.send(value).unwrap()
+                let _ = sender.send(value);
             },
             WebGLCommand::FenceSync(ref sender) => {
                 let value = unsafe { gl.fence_sync(gl::SYNC_GPU_COMMANDS_COMPLETE, 0).unwrap() };
-                sender.send(WebGLSyncId::from_glow(value)).unwrap();
+                let _ = sender.send(WebGLSyncId::from_glow(value));
             },
             WebGLCommand::IsSync(sync_id, ref sender) => {
                 let value = unsafe { gl.is_sync(sync_id.glow()) };
-                sender.send(value).unwrap();
+                let _ = sender.send(value);
             },
             WebGLCommand::ClientWaitSync(sync_id, flags, timeout, ref sender) => {
                 let value = unsafe { gl.client_wait_sync(sync_id.glow(), flags, timeout as _) };
-                sender.send(value).unwrap();
+                let _ = sender.send(value);
             },
             WebGLCommand::WaitSync(sync_id, flags, timeout) => {
                 unsafe { gl.wait_sync(sync_id.glow(), flags, timeout as u64) };
             },
             WebGLCommand::GetSyncParameter(sync_id, param, ref sender) => {
                 let value = unsafe { gl.get_sync_parameter_i32(sync_id.glow(), param) };
-                sender.send(value as u32).unwrap();
+                let _ = sender.send(value as u32);
             },
             WebGLCommand::DeleteSync(sync_id) => {
                 unsafe { gl.delete_sync(sync_id.glow()) };
@@ -2000,7 +2003,7 @@ impl WebGLImpl {
                 let value = match param {
                     webgl::ParameterBool4::ColorWritemask => state.color_write_mask,
                 };
-                sender.send(value).unwrap()
+                let _ = sender.send(value);
             },
             WebGLCommand::GetParameterInt(param, ref sender) => {
                 // The core profiles used for WebGL 2 dropped the `*_BITS` queries.
@@ -2041,7 +2044,7 @@ impl WebGLImpl {
                     ),
                     _ => unsafe { gl.get_parameter_i32(param as u32) },
                 };
-                sender.send(value).unwrap()
+                let _ = sender.send(value);
             },
             WebGLCommand::GetParameterUInt(param, ref sender) => {
                 let value = match param {
@@ -2050,42 +2053,42 @@ impl WebGLImpl {
                     webgl::ParameterUInt::StencilValueMask => state.stencil_value_mask.0,
                     webgl::ParameterUInt::StencilBackValueMask => state.stencil_value_mask.1,
                 };
-                sender.send(value).unwrap()
+                let _ = sender.send(value);
             },
             WebGLCommand::GetParameterInt2(param, ref sender) => {
                 let mut value = [0; 2];
                 unsafe {
                     gl.get_parameter_i32_slice(param as u32, &mut value);
                 }
-                sender.send(value).unwrap()
+                let _ = sender.send(value);
             },
             WebGLCommand::GetParameterInt4(param, ref sender) => {
                 let mut value = [0; 4];
                 unsafe {
                     gl.get_parameter_i32_slice(param as u32, &mut value);
                 }
-                sender.send(value).unwrap()
+                let _ = sender.send(value);
             },
             WebGLCommand::GetParameterFloat(param, ref sender) => {
                 let mut value = [0.];
                 unsafe {
                     gl.get_parameter_f32_slice(param as u32, &mut value);
                 }
-                sender.send(value[0]).unwrap()
+                let _ = sender.send(value[0]);
             },
             WebGLCommand::GetParameterFloat2(param, ref sender) => {
                 let mut value = [0.; 2];
                 unsafe {
                     gl.get_parameter_f32_slice(param as u32, &mut value);
                 }
-                sender.send(value).unwrap()
+                let _ = sender.send(value);
             },
             WebGLCommand::GetParameterFloat4(param, ref sender) => {
                 let mut value = [0.; 4];
                 unsafe {
                     gl.get_parameter_f32_slice(param as u32, &mut value);
                 }
-                sender.send(value).unwrap()
+                let _ = sender.send(value);
             },
             WebGLCommand::GetParameterString(param, ref sender) => {
                 let gl_param = match param {
@@ -2093,14 +2096,16 @@ impl WebGLImpl {
                     webgl::ParameterString::UnmaskedRenderer => gl::RENDERER,
                 };
                 let value = unsafe { gl.get_parameter_string(gl_param) };
-                sender.send(value).unwrap()
+                let _ = sender.send(value);
             },
-            WebGLCommand::GetProgramValidateStatus(program, ref sender) => sender
-                .send(unsafe { gl.get_program_validate_status(program.glow()) })
-                .unwrap(),
-            WebGLCommand::GetProgramActiveUniforms(program, ref sender) => sender
-                .send(unsafe { gl.get_program_parameter_i32(program.glow(), gl::ACTIVE_UNIFORMS) })
-                .unwrap(),
+            WebGLCommand::GetProgramValidateStatus(program, ref sender) => {
+                let _ = sender.send(unsafe { gl.get_program_validate_status(program.glow()) });
+            },
+            WebGLCommand::GetProgramActiveUniforms(program, ref sender) => {
+                let _ = sender.send(unsafe {
+                    gl.get_program_parameter_i32(program.glow(), gl::ACTIVE_UNIFORMS)
+                });
+            },
             WebGLCommand::GetCurrentVertexAttrib(index, ref sender) => {
                 let mut value = [0.; 4];
                 unsafe {
@@ -2110,22 +2115,17 @@ impl WebGLImpl {
                         &mut value,
                     );
                 }
-                sender.send(value).unwrap();
+                let _ = sender.send(value);
             },
             WebGLCommand::GetTexParameterFloat(target, param, ref sender) => {
-                sender
-                    .send(unsafe { gl.get_tex_parameter_f32(target, param as u32) })
-                    .unwrap();
+                let _ = sender.send(unsafe { gl.get_tex_parameter_f32(target, param as u32) });
             },
             WebGLCommand::GetTexParameterInt(target, param, ref sender) => {
-                sender
-                    .send(unsafe { gl.get_tex_parameter_i32(target, param as u32) })
-                    .unwrap();
+                let _ = sender.send(unsafe { gl.get_tex_parameter_i32(target, param as u32) });
             },
             WebGLCommand::GetTexParameterBool(target, param, ref sender) => {
-                sender
-                    .send(unsafe { gl.get_tex_parameter_i32(target, param as u32) } != 0)
-                    .unwrap();
+                let _ =
+                    sender.send(unsafe { gl.get_tex_parameter_i32(target, param as u32) } != 0);
             },
             WebGLCommand::GetInternalFormatIntVec(target, internal_format, param, ref sender) => {
                 match param {
@@ -2150,7 +2150,7 @@ impl WebGLImpl {
                                 &mut values,
                             )
                         };
-                        sender.send(values).unwrap()
+                        let _ = sender.send(values);
                     },
                 }
             },
@@ -2161,7 +2161,7 @@ impl WebGLImpl {
                 gl.tex_parameter_f32(target, param, value)
             },
             WebGLCommand::LinkProgram(program_id, ref sender) => {
-                sender.send(Self::link_program(gl, program_id)).unwrap()
+                let _ = sender.send(Self::link_program(gl, program_id));
             },
             WebGLCommand::UseProgram(program_id) => unsafe {
                 gl.use_program(program_id.map(|p| p.glow()))
@@ -2202,7 +2202,7 @@ impl WebGLImpl {
                         &mut value,
                     );
                 }
-                sender.send(value[0] != 0).unwrap();
+                let _ = sender.send(value[0] != 0);
             },
             WebGLCommand::GetUniformBool2(program_id, loc, ref sender) => {
                 let mut value = [0; 2];
@@ -2214,7 +2214,7 @@ impl WebGLImpl {
                     );
                 }
                 let value = [value[0] != 0, value[1] != 0];
-                sender.send(value).unwrap();
+                let _ = sender.send(value);
             },
             WebGLCommand::GetUniformBool3(program_id, loc, ref sender) => {
                 let mut value = [0; 3];
@@ -2226,7 +2226,7 @@ impl WebGLImpl {
                     );
                 }
                 let value = [value[0] != 0, value[1] != 0, value[2] != 0];
-                sender.send(value).unwrap();
+                let _ = sender.send(value);
             },
             WebGLCommand::GetUniformBool4(program_id, loc, ref sender) => {
                 let mut value = [0; 4];
@@ -2238,7 +2238,7 @@ impl WebGLImpl {
                     );
                 }
                 let value = [value[0] != 0, value[1] != 0, value[2] != 0, value[3] != 0];
-                sender.send(value).unwrap();
+                let _ = sender.send(value);
             },
             WebGLCommand::GetUniformInt(program_id, loc, ref sender) => {
                 let mut value = [0];
@@ -2249,7 +2249,7 @@ impl WebGLImpl {
                         &mut value,
                     );
                 }
-                sender.send(value[0]).unwrap();
+                let _ = sender.send(value[0]);
             },
             WebGLCommand::GetUniformInt2(program_id, loc, ref sender) => {
                 let mut value = [0; 2];
@@ -2260,7 +2260,7 @@ impl WebGLImpl {
                         &mut value,
                     );
                 }
-                sender.send(value).unwrap();
+                let _ = sender.send(value);
             },
             WebGLCommand::GetUniformInt3(program_id, loc, ref sender) => {
                 let mut value = [0; 3];
@@ -2271,7 +2271,7 @@ impl WebGLImpl {
                         &mut value,
                     );
                 }
-                sender.send(value).unwrap();
+                let _ = sender.send(value);
             },
             WebGLCommand::GetUniformInt4(program_id, loc, ref sender) => {
                 let mut value = [0; 4];
@@ -2282,7 +2282,7 @@ impl WebGLImpl {
                         &mut value,
                     );
                 }
-                sender.send(value).unwrap();
+                let _ = sender.send(value);
             },
             WebGLCommand::GetUniformUint(program_id, loc, ref sender) => {
                 let mut value = [0];
@@ -2293,7 +2293,7 @@ impl WebGLImpl {
                         &mut value,
                     );
                 }
-                sender.send(value[0]).unwrap();
+                let _ = sender.send(value[0]);
             },
             WebGLCommand::GetUniformUint2(program_id, loc, ref sender) => {
                 let mut value = [0; 2];
@@ -2304,7 +2304,7 @@ impl WebGLImpl {
                         &mut value,
                     );
                 }
-                sender.send(value).unwrap();
+                let _ = sender.send(value);
             },
             WebGLCommand::GetUniformUint3(program_id, loc, ref sender) => {
                 let mut value = [0; 3];
@@ -2315,7 +2315,7 @@ impl WebGLImpl {
                         &mut value,
                     );
                 }
-                sender.send(value).unwrap();
+                let _ = sender.send(value);
             },
             WebGLCommand::GetUniformUint4(program_id, loc, ref sender) => {
                 let mut value = [0; 4];
@@ -2326,7 +2326,7 @@ impl WebGLImpl {
                         &mut value,
                     );
                 }
-                sender.send(value).unwrap();
+                let _ = sender.send(value);
             },
             WebGLCommand::GetUniformFloat(program_id, loc, ref sender) => {
                 let mut value = [0.];
@@ -2337,7 +2337,7 @@ impl WebGLImpl {
                         &mut value,
                     );
                 }
-                sender.send(value[0]).unwrap();
+                let _ = sender.send(value[0]);
             },
             WebGLCommand::GetUniformFloat2(program_id, loc, ref sender) => {
                 let mut value = [0.; 2];
@@ -2348,7 +2348,7 @@ impl WebGLImpl {
                         &mut value,
                     );
                 }
-                sender.send(value).unwrap();
+                let _ = sender.send(value);
             },
             WebGLCommand::GetUniformFloat3(program_id, loc, ref sender) => {
                 let mut value = [0.; 3];
@@ -2359,7 +2359,7 @@ impl WebGLImpl {
                         &mut value,
                     );
                 }
-                sender.send(value).unwrap();
+                let _ = sender.send(value);
             },
             WebGLCommand::GetUniformFloat4(program_id, loc, ref sender) => {
                 let mut value = [0.; 4];
@@ -2370,7 +2370,7 @@ impl WebGLImpl {
                         &mut value,
                     );
                 }
-                sender.send(value).unwrap();
+                let _ = sender.send(value);
             },
             WebGLCommand::GetUniformFloat9(program_id, loc, ref sender) => {
                 let mut value = [0.; 9];
@@ -2381,7 +2381,7 @@ impl WebGLImpl {
                         &mut value,
                     );
                 }
-                sender.send(value).unwrap();
+                let _ = sender.send(value);
             },
             WebGLCommand::GetUniformFloat16(program_id, loc, ref sender) => {
                 let mut value = [0.; 16];
@@ -2392,7 +2392,7 @@ impl WebGLImpl {
                         &mut value,
                     );
                 }
-                sender.send(value).unwrap();
+                let _ = sender.send(value);
             },
             WebGLCommand::GetUniformFloat2x3(program_id, loc, ref sender) => {
                 let mut value = [0.; 2 * 3];
@@ -2403,7 +2403,7 @@ impl WebGLImpl {
                         &mut value,
                     );
                 }
-                sender.send(value).unwrap()
+                let _ = sender.send(value);
             },
             WebGLCommand::GetUniformFloat2x4(program_id, loc, ref sender) => {
                 let mut value = [0.; 2 * 4];
@@ -2414,7 +2414,7 @@ impl WebGLImpl {
                         &mut value,
                     );
                 }
-                sender.send(value).unwrap()
+                let _ = sender.send(value);
             },
             WebGLCommand::GetUniformFloat3x2(program_id, loc, ref sender) => {
                 let mut value = [0.; 3 * 2];
@@ -2425,7 +2425,7 @@ impl WebGLImpl {
                         &mut value,
                     );
                 }
-                sender.send(value).unwrap()
+                let _ = sender.send(value);
             },
             WebGLCommand::GetUniformFloat3x4(program_id, loc, ref sender) => {
                 let mut value = [0.; 3 * 4];
@@ -2436,7 +2436,7 @@ impl WebGLImpl {
                         &mut value,
                     );
                 }
-                sender.send(value).unwrap()
+                let _ = sender.send(value);
             },
             WebGLCommand::GetUniformFloat4x2(program_id, loc, ref sender) => {
                 let mut value = [0.; 4 * 2];
@@ -2447,7 +2447,7 @@ impl WebGLImpl {
                         &mut value,
                     );
                 }
-                sender.send(value).unwrap()
+                let _ = sender.send(value);
             },
             WebGLCommand::GetUniformFloat4x3(program_id, loc, ref sender) => {
                 let mut value = [0.; 4 * 3];
@@ -2458,13 +2458,13 @@ impl WebGLImpl {
                         &mut value,
                     );
                 }
-                sender.send(value).unwrap()
+                let _ = sender.send(value);
             },
             WebGLCommand::GetUniformBlockIndex(program_id, ref name, ref sender) => {
                 let name = to_name_in_compiled_shader(name);
                 let index = unsafe { gl.get_uniform_block_index(program_id.glow(), &name) };
                 // TODO(#34300): use Option<u32>
-                sender.send(index.unwrap_or(gl::INVALID_INDEX)).unwrap();
+                let _ = sender.send(index.unwrap_or(gl::INVALID_INDEX));
             },
             WebGLCommand::GetUniformIndices(program_id, ref names, ref sender) => {
                 let names = names
@@ -2478,17 +2478,17 @@ impl WebGLImpl {
                         .map(|index| index.unwrap_or(gl::INVALID_INDEX))
                         .collect()
                 };
-                sender.send(indices).unwrap();
+                let _ = sender.send(indices);
             },
             WebGLCommand::GetActiveUniforms(program_id, ref indices, pname, ref sender) => {
                 let results =
                     unsafe { gl.get_active_uniforms_parameter(program_id.glow(), indices, pname) };
-                sender.send(results).unwrap();
+                let _ = sender.send(results);
             },
             WebGLCommand::GetActiveUniformBlockName(program_id, block_idx, ref sender) => {
                 let name =
                     unsafe { gl.get_active_uniform_block_name(program_id.glow(), block_idx) };
-                sender.send(name).unwrap();
+                let _ = sender.send(name);
             },
             WebGLCommand::GetActiveUniformBlockParameter(
                 program_id,
@@ -2515,7 +2515,7 @@ impl WebGLImpl {
                         &mut result,
                     )
                 };
-                sender.send(result).unwrap();
+                let _ = sender.send(result);
             },
             WebGLCommand::UniformBlockBinding(program_id, block_idx, block_binding) => unsafe {
                 gl.uniform_block_binding(program_id.glow(), block_idx, block_binding)
@@ -2537,15 +2537,15 @@ impl WebGLImpl {
             WebGLCommand::GenerateQuery(ref sender) => {
                 // TODO(#34300): use Option<WebGLQueryId>
                 let id = unsafe { gl.create_query().unwrap() };
-                sender.send(WebGLQueryId::from_glow(id)).unwrap()
+                let _ = sender.send(WebGLQueryId::from_glow(id));
             },
             WebGLCommand::GetQueryState(ref sender, query_id, pname) => {
                 let value = unsafe { gl.get_query_parameter_u32(query_id.glow(), pname) };
-                sender.send(value).unwrap()
+                let _ = sender.send(value);
             },
             WebGLCommand::GenerateSampler(ref sender) => {
                 let id = unsafe { gl.create_sampler().unwrap() };
-                sender.send(WebGLSamplerId::from_glow(id)).unwrap()
+                let _ = sender.send(WebGLSamplerId::from_glow(id));
             },
             WebGLCommand::DeleteSampler(sampler_id) => {
                 unsafe { gl.delete_sampler(sampler_id.glow()) };
@@ -2561,11 +2561,11 @@ impl WebGLImpl {
             },
             WebGLCommand::GetSamplerParameterInt(sampler_id, pname, ref sender) => {
                 let value = unsafe { gl.get_sampler_parameter_i32(sampler_id.glow(), pname) };
-                sender.send(value).unwrap();
+                let _ = sender.send(value);
             },
             WebGLCommand::GetSamplerParameterFloat(sampler_id, pname, ref sender) => {
                 let value = unsafe { gl.get_sampler_parameter_f32(sampler_id.glow(), pname) };
-                sender.send(value).unwrap();
+                let _ = sender.send(value);
             },
             WebGLCommand::BindBufferBase(target, index, id) => {
                 // https://searchfox.org/mozilla-central/rev/13b081a62d3f3e3e3120f95564529257b0bf451c/dom/canvas/WebGLContextBuffers.cpp#208-210
@@ -2788,7 +2788,7 @@ impl WebGLImpl {
 
     fn finish(gl: &Gl, chan: &GenericSender<()>) {
         unsafe { gl.finish() };
-        chan.send(()).unwrap();
+        let _ = chan.send(());
     }
 
     fn shader_precision_format(
@@ -2810,7 +2810,7 @@ impl WebGLImpl {
                     )
                 })
         };
-        chan.send((range_min, range_max, precision)).unwrap();
+        let _ = chan.send((range_min, range_max, precision));
     }
 
     /// This is an implementation of `getSupportedExtensions()` from
@@ -2829,7 +2829,7 @@ impl WebGLImpl {
     ) {
         let parameter =
             unsafe { gl.get_framebuffer_attachment_parameter_i32(target, attachment, pname) };
-        chan.send(parameter).unwrap();
+        let _ = chan.send(parameter);
     }
 
     /// Reads one component size of a draw framebuffer attachment, or 0 when
@@ -2851,7 +2851,7 @@ impl WebGLImpl {
     /// <https://www.khronos.org/registry/webgl/specs/latest/1.0/#5.14.7>
     fn get_renderbuffer_parameter(gl: &Gl, target: u32, pname: u32, chan: &GenericSender<i32>) {
         let parameter = unsafe { gl.get_renderbuffer_parameter_i32(target, pname) };
-        chan.send(parameter).unwrap();
+        let _ = chan.send(parameter);
     }
 
     fn uniform_location(
@@ -2864,59 +2864,59 @@ impl WebGLImpl {
             gl.get_uniform_location(program_id.glow(), &to_name_in_compiled_shader(name))
         };
         // (#34300): replace this with WebGLUniformId
-        chan.send(location.map(|l| l.0 as i32)).unwrap();
+        let _ = chan.send(location.map(|l| l.0 as i32));
     }
 
     fn shader_info_log(gl: &Gl, shader_id: WebGLShaderId, chan: &GenericSender<String>) {
         let log = unsafe { gl.get_shader_info_log(shader_id.glow()) };
-        chan.send(log).unwrap();
+        let _ = chan.send(log);
     }
 
     fn program_info_log(gl: &Gl, program_id: WebGLProgramId, chan: &GenericSender<String>) {
         let log = unsafe { gl.get_program_info_log(program_id.glow()) };
-        chan.send(log).unwrap();
+        let _ = chan.send(log);
     }
 
     fn create_buffer(gl: &Gl, chan: &GenericSender<Option<WebGLBufferId>>) {
         let buffer = unsafe { gl.create_buffer() }
             .ok()
             .map(WebGLBufferId::from_glow);
-        chan.send(buffer).unwrap();
+        let _ = chan.send(buffer);
     }
 
     fn create_framebuffer(gl: &Gl, chan: &GenericSender<Option<WebGLFramebufferId>>) {
         let framebuffer = unsafe { gl.create_framebuffer() }
             .ok()
             .map(WebGLFramebufferId::from_glow);
-        chan.send(framebuffer).unwrap();
+        let _ = chan.send(framebuffer);
     }
 
     fn create_renderbuffer(gl: &Gl, chan: &GenericSender<Option<WebGLRenderbufferId>>) {
         let renderbuffer = unsafe { gl.create_renderbuffer() }
             .ok()
             .map(WebGLRenderbufferId::from_glow);
-        chan.send(renderbuffer).unwrap();
+        let _ = chan.send(renderbuffer);
     }
 
     fn create_texture(gl: &Gl, chan: &GenericSender<Option<WebGLTextureId>>) {
         let texture = unsafe { gl.create_texture() }
             .ok()
             .map(WebGLTextureId::from_glow);
-        chan.send(texture).unwrap();
+        let _ = chan.send(texture);
     }
 
     fn create_program(gl: &Gl, chan: &GenericSender<Option<WebGLProgramId>>) {
         let program = unsafe { gl.create_program() }
             .ok()
             .map(WebGLProgramId::from_glow);
-        chan.send(program).unwrap();
+        let _ = chan.send(program);
     }
 
     fn create_shader(gl: &Gl, shader_type: u32, chan: &GenericSender<Option<WebGLShaderId>>) {
         let shader = unsafe { gl.create_shader(shader_type) }
             .ok()
             .map(WebGLShaderId::from_glow);
-        chan.send(shader).unwrap();
+        let _ = chan.send(shader);
     }
 
     fn create_vertex_array(gl: &Gl) -> Option<WebGLVertexArrayId> {

@@ -6,6 +6,8 @@ use std::borrow::Cow;
 use std::fmt;
 use std::num::{NonZeroU32, NonZeroU64};
 use std::ops::Deref;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use euclid::default::{Rect, Size2D};
 use glow::{
@@ -20,7 +22,7 @@ use serde::{Deserialize, Serialize};
 pub use servo_base::generic_channel::GenericReceiver;
 /// Sender type used in WebGLCommands.
 pub use servo_base::generic_channel::GenericSender;
-use servo_base::generic_channel::GenericSharedMemory;
+use servo_base::generic_channel::{GenericOneshotSender, GenericSharedMemory};
 /// Result type for send()/recv() calls in in WebGLCommands.
 pub use servo_base::generic_channel::SendResult as WebGLSendResult;
 use servo_base::id::PainterId;
@@ -70,18 +72,50 @@ pub struct WebGLCommandBacktrace {
 
 /// WebGL Threading API entry point that lives in the constellation.
 #[derive(Clone)]
-pub struct WebGLThreads(pub GenericSender<WebGLMsg>);
+pub struct WebGLThreads {
+    sender: GenericSender<WebGLMsg>,
+    exit_requested: Arc<AtomicBool>,
+}
 
 impl WebGLThreads {
+    /// Creates a new [`WebGLThreads`] handle wrapping `sender`.
+    pub fn new(sender: GenericSender<WebGLMsg>) -> Self {
+        Self {
+            sender,
+            exit_requested: Arc::new(AtomicBool::new(false)),
+        }
+    }
+
     /// Gets the WebGLThread handle for each script pipeline.
     pub fn pipeline(&self) -> WebGLPipeline {
         // This mode creates a single thread, so the existing WebGLChan is just cloned.
-        WebGLPipeline(WebGLChan(self.0.clone()))
+        WebGLPipeline(WebGLChan(self.sender.clone()))
     }
 
     /// Sends an exit message to close the WebGLThreads and release all WebGLContexts.
+    /// Idempotent across Constellation and Paint shutdown paths.
     pub fn exit(&self) {
-        if self.0.send(WebGLMsg::Exit).is_err() {
+        if self.exit_requested.swap(true, Ordering::AcqRel) {
+            return;
+        }
+        if self.sender.send(WebGLMsg::Exit(None)).is_err() {
+            warn!("Could not exit WebGLThread.");
+        }
+    }
+
+    /// Synchronously requests WebGLThread exit and waits for acknowledgement before IPC router
+    /// teardown. Idempotent across Constellation and Paint shutdown paths.
+    pub fn exit_sync(&self) {
+        if self.exit_requested.swap(true, Ordering::AcqRel) {
+            return;
+        }
+        if let Some((ack_sender, ack_receiver)) = generic_channel::oneshot() {
+            if self.sender.send(WebGLMsg::Exit(Some(ack_sender))).is_ok() {
+                let _ = ack_receiver.recv();
+            } else {
+                warn!("Could not exit WebGLThread.");
+            }
+        } else if self.sender.send(WebGLMsg::Exit(None)).is_err() {
             warn!("Could not exit WebGLThread.");
         }
     }
@@ -89,9 +123,10 @@ impl WebGLThreads {
     /// Sends a message to remove the resources for a `Painter` with the given [`PainterId`].
     /// Returns `true` if clearing resources was successful and `false` otherwise.
     pub fn clear_painter_resources(&self, painter_id: PainterId) -> bool {
-        let (webgl_exit_sender, webgl_exit_receiver) =
-            generic_channel::channel().expect("Failed to create IPC channel!");
-        self.0
+        let Some((webgl_exit_sender, webgl_exit_receiver)) = generic_channel::channel() else {
+            return false;
+        };
+        self.sender
             .send(WebGLMsg::ClearPainterResources(
                 painter_id,
                 webgl_exit_sender,
@@ -102,7 +137,7 @@ impl WebGLThreads {
     /// Inform the WebGLThreads that WebRender has finished rendering a particular WebGL context,
     /// and if it was marked for deletion, it can now be released.
     pub fn finished_rendering_to_context(&self, context_id: WebGLContextId) -> WebGLSendResult {
-        self.0
+        self.sender
             .send(WebGLMsg::FinishedRenderingToContext(context_id))
     }
 }
@@ -146,7 +181,7 @@ pub enum WebGLMsg {
     /// Frees all resources associated with a particular `Painter`.
     ClearPainterResources(PainterId, GenericSender<()>),
     /// Frees all resources and closes the thread.
-    Exit,
+    Exit(Option<GenericOneshotSender<()>>),
 }
 
 #[derive(Clone, Copy, Debug, Deserialize, MallocSizeOf, PartialEq, Serialize)]

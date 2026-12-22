@@ -9,7 +9,7 @@ use std::collections::HashMap;
 use std::fs::File;
 use std::thread;
 
-use log::debug;
+use log::{debug, warn};
 use profile_traits::mem::{
     MemoryReport, MemoryReportResult, ProfilerChan, ProfilerMsg, Report, Reporter, ReporterRequest,
     ReportsChan,
@@ -53,7 +53,9 @@ impl Profiler {
         // be unregistered, because as long as the memory profiler is running the system memory
         // reporter can make measurements.
         let callback = GenericCallback::new(|message| {
-            let request: ReporterRequest = message.unwrap();
+            let Ok(request): Result<ReporterRequest, _> = message else {
+                return;
+            };
             system_reporter::collect_reports(request)
         })
         .expect("Could not create system reporter callback");
@@ -84,21 +86,18 @@ impl Profiler {
         match msg {
             ProfilerMsg::RegisterReporter(name, reporter) => {
                 debug!("Registering memory reporter: {}", name);
-                // Panic if it has already been registered.
-                let name_clone = name.clone();
-                match self.reporters.insert(name, reporter) {
-                    None => true,
-                    Some(_) => panic!("RegisterReporter: '{}' name is already in use", name_clone),
+                if self.reporters.insert(name.clone(), reporter).is_some() {
+                    warn!("RegisterReporter: '{}' name was already registered; replacing", name);
                 }
+                true
             },
 
             ProfilerMsg::UnregisterReporter(name) => {
                 debug!("Unregistering memory reporter: {}", name);
-                // Panic if it hasn't previously been registered.
-                match self.reporters.remove(&name) {
-                    Some(_) => true,
-                    None => panic!("UnregisterReporter: '{}' name is unknown", name),
+                if self.reporters.remove(&name).is_none() {
+                    debug!("UnregisterReporter: '{}' name was not registered (process likely exited before registering)", name);
                 }
+                true
             },
 
             ProfilerMsg::Report(sender) => {
@@ -138,7 +137,9 @@ impl Profiler {
         let mut result = HashMap::new();
 
         for reporter in self.reporters.values() {
-            let (chan, port) = generic_channel::channel().unwrap();
+            let Some((chan, port)) = generic_channel::channel() else {
+                continue;
+            };
             reporter.collect_reports(ReportsChan(chan));
             if let Ok(mut reports) = port.recv() {
                 result

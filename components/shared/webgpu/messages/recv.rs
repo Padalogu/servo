@@ -185,7 +185,7 @@ pub enum WebGPURequest {
     DropQuerySet(QuerySetId),
     DropComputePass(ComputePassEncoderId),
     DropRenderPass(RenderPassEncoderId),
-    Exit(GenericOneshotSender<()>),
+    Exit(Option<GenericOneshotSender<()>>),
     RenderBundleEncoderFinish {
         render_bundle_encoder_id: RenderBundleEncoderId,
         descriptor: RenderBundleDescriptor<'static>,

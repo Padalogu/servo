@@ -7,7 +7,7 @@ use std::{f32, thread};
 
 use crossbeam_channel::{Sender, select, unbounded};
 use euclid::default::{Rect, Size2D, Transform2D};
-use log::warn;
+use log::{debug, warn};
 use paint_api::CrossProcessPaintApi;
 use pixels::Snapshot;
 use profile_traits::mem::{
@@ -54,46 +54,52 @@ impl CanvasPaintThread {
         thread::Builder::new()
             .name("Canvas".to_owned())
             .spawn(move || {
-                let _registration = registration;
-                let mut canvas_paint_thread = CanvasPaintThread::new(
-                    paint_api);
-                loop {
-                    select! {
-                        recv(msg_receiver) -> msg => {
-                            match msg {
-                                Ok(Ok((canvas_id, command))) => {
-                                    canvas_paint_thread.process_command(command, canvas_id);
-                                },
-                                Ok(Err(e)) => {
-                                    warn!("CanvasPaintThread message deserialization error: {e:?}");
-                                }
-                                Err(_disconnected) => {
-                                    warn!("CanvasMsg receiver disconnected");
-                                    break;
-                                },
-                            }
-                        }
-                        recv(create_receiver) -> msg => {
-                            match msg {
-                                Ok(ConstellationCanvasMsg::Create { sender: creator, size }) => {
-                                    if let Err(error) = creator.send(canvas_paint_thread.create_canvas(size)) {
-                                        warn!("Create canvas response failed ({error})");
+                let mut exit_sender_to_ack = None;
+                {
+                    let mut canvas_paint_thread = CanvasPaintThread::new(paint_api);
+                    loop {
+                        select! {
+                            recv(msg_receiver) -> msg => {
+                                match msg {
+                                    Ok(Ok((canvas_id, command))) => {
+                                        canvas_paint_thread.process_command(command, canvas_id);
+                                    },
+                                    Ok(Err(e)) => {
+                                        warn!("CanvasPaintThread message deserialization error: {e:?}");
                                     }
-                                },
-                                Ok(ConstellationCanvasMsg::CollectMemoryReport(sender)) => {
-                                    canvas_paint_thread.collect_memory_reports(sender);
-                                },
-                                Ok(ConstellationCanvasMsg::Exit(exit_sender)) => {
-                                    let _ = exit_sender.send(());
-                                    break;
-                                },
-                                Err(e) => {
-                                    warn!("Error on CanvasPaintThread receive ({})", e);
-                                    break;
-                                },
+                                    Err(_disconnected) => {
+                                        debug!("CanvasMsg receiver disconnected");
+                                        break;
+                                    },
+                                }
+                            }
+                            recv(create_receiver) -> msg => {
+                                match msg {
+                                    Ok(ConstellationCanvasMsg::Create { sender: creator, size }) => {
+                                        if let Err(error) = creator.send(canvas_paint_thread.create_canvas(size)) {
+                                            debug!("Create canvas response failed ({error})");
+                                        }
+                                    },
+                                    Ok(ConstellationCanvasMsg::CollectMemoryReport(sender)) => {
+                                        canvas_paint_thread.collect_memory_reports(sender);
+                                    },
+                                    Ok(ConstellationCanvasMsg::Exit(exit_sender)) => {
+                                        exit_sender_to_ack = Some(exit_sender);
+                                        break;
+                                    },
+                                    Err(e) => {
+                                        debug!("CanvasPaintThread control receiver closed ({})", e);
+                                        break;
+                                    },
+                                }
                             }
                         }
                     }
+                }
+                // Unregister memory reporter and release canvas surfaces before acknowledging Exit.
+                drop(registration);
+                if let Some(exit_sender) = exit_sender_to_ack {
+                    let _ = exit_sender.send(());
                 }
             })
             .expect("Thread spawning failed");
@@ -129,12 +135,18 @@ impl CanvasPaintThread {
     )]
     fn process_command(&mut self, message: CanvasCommand, canvas_id: CanvasId) {
         match message {
-            CanvasCommand::Recreate(size) => self.canvas(canvas_id).recreate(size),
+            CanvasCommand::Recreate(size) => {
+                if let Some(canvas) = self.canvas(canvas_id) {
+                    canvas.recreate(size);
+                }
+            },
             CanvasCommand::Destroy => {
                 self.canvases.remove(&canvas_id);
             },
             CanvasCommand::SetImageKey(image_key) => {
-                self.canvas(canvas_id).set_image_key(image_key);
+                if let Some(canvas) = self.canvas(canvas_id) {
+                    canvas.set_image_key(image_key);
+                }
             },
             CanvasCommand::FillText(
                 text_bounds,
@@ -144,14 +156,16 @@ impl CanvasPaintThread {
                 composition_options,
                 transform,
             ) => {
-                self.canvas(canvas_id).fill_text(
-                    text_bounds,
-                    text_runs,
-                    fill_or_stroke_style,
-                    shadow_options,
-                    composition_options,
-                    transform,
-                );
+                if let Some(canvas) = self.canvas(canvas_id) {
+                    canvas.fill_text(
+                        text_bounds,
+                        text_runs,
+                        fill_or_stroke_style,
+                        shadow_options,
+                        composition_options,
+                        transform,
+                    );
+                }
             },
             CanvasCommand::StrokeText(
                 text_bounds,
@@ -162,15 +176,17 @@ impl CanvasPaintThread {
                 composition_options,
                 transform,
             ) => {
-                self.canvas(canvas_id).stroke_text(
-                    text_bounds,
-                    text_runs,
-                    fill_or_stroke_style,
-                    line_options,
-                    shadow_options,
-                    composition_options,
-                    transform,
-                );
+                if let Some(canvas) = self.canvas(canvas_id) {
+                    canvas.stroke_text(
+                        text_bounds,
+                        text_runs,
+                        fill_or_stroke_style,
+                        line_options,
+                        shadow_options,
+                        composition_options,
+                        transform,
+                    );
+                }
             },
             CanvasCommand::FillRect(
                 rect,
@@ -179,13 +195,15 @@ impl CanvasPaintThread {
                 composition_options,
                 transform,
             ) => {
-                self.canvas(canvas_id).fill_rect(
-                    &rect,
-                    style,
-                    shadow_options,
-                    composition_options,
-                    transform,
-                );
+                if let Some(canvas) = self.canvas(canvas_id) {
+                    canvas.fill_rect(
+                        &rect,
+                        style,
+                        shadow_options,
+                        composition_options,
+                        transform,
+                    );
+                }
             },
             CanvasCommand::StrokeRect(
                 rect,
@@ -195,17 +213,21 @@ impl CanvasPaintThread {
                 composition_options,
                 transform,
             ) => {
-                self.canvas(canvas_id).stroke_rect(
-                    &rect,
-                    style,
-                    line_options,
-                    shadow_options,
-                    composition_options,
-                    transform,
-                );
+                if let Some(canvas) = self.canvas(canvas_id) {
+                    canvas.stroke_rect(
+                        &rect,
+                        style,
+                        line_options,
+                        shadow_options,
+                        composition_options,
+                        transform,
+                    );
+                }
             },
             CanvasCommand::ClearRect(ref rect, transform) => {
-                self.canvas(canvas_id).clear_rect(rect, transform)
+                if let Some(canvas) = self.canvas(canvas_id) {
+                    canvas.clear_rect(rect, transform);
+                }
             },
             CanvasCommand::FillPath(
                 style,
@@ -215,14 +237,16 @@ impl CanvasPaintThread {
                 composition_options,
                 transform,
             ) => {
-                self.canvas(canvas_id).fill_path(
-                    &path,
-                    fill_rule,
-                    style,
-                    shadow_options,
-                    composition_options,
-                    transform,
-                );
+                if let Some(canvas) = self.canvas(canvas_id) {
+                    canvas.fill_path(
+                        &path,
+                        fill_rule,
+                        style,
+                        shadow_options,
+                        composition_options,
+                        transform,
+                    );
+                }
             },
             CanvasCommand::StrokePath(
                 path,
@@ -232,18 +256,21 @@ impl CanvasPaintThread {
                 composition_options,
                 transform,
             ) => {
-                self.canvas(canvas_id).stroke_path(
-                    &path,
-                    style,
-                    line_options,
-                    shadow_options,
-                    composition_options,
-                    transform,
-                );
+                if let Some(canvas) = self.canvas(canvas_id) {
+                    canvas.stroke_path(
+                        &path,
+                        style,
+                        line_options,
+                        shadow_options,
+                        composition_options,
+                        transform,
+                    );
+                }
             },
             CanvasCommand::ClipPath(path, fill_rule, transform) => {
-                self.canvas(canvas_id)
-                    .clip_path(&path, fill_rule, transform);
+                if let Some(canvas) = self.canvas(canvas_id) {
+                    canvas.clip_path(&path, fill_rule, transform);
+                }
             },
             CanvasCommand::DrawImage(
                 snapshot,
@@ -253,15 +280,19 @@ impl CanvasPaintThread {
                 shadow_options,
                 composition_options,
                 transform,
-            ) => self.canvas(canvas_id).draw_image(
-                snapshot.to_owned(),
-                dest_rect,
-                source_rect,
-                smoothing_enabled,
-                shadow_options,
-                composition_options,
-                transform,
-            ),
+            ) => {
+                if let Some(canvas) = self.canvas(canvas_id) {
+                    canvas.draw_image(
+                        snapshot.to_owned(),
+                        dest_rect,
+                        source_rect,
+                        smoothing_enabled,
+                        shadow_options,
+                        composition_options,
+                        transform,
+                    );
+                }
+            },
             CanvasCommand::DrawEmptyImage(
                 image_size,
                 dest_rect,
@@ -269,15 +300,19 @@ impl CanvasPaintThread {
                 shadow_options,
                 composition_options,
                 transform,
-            ) => self.canvas(canvas_id).draw_image(
-                Snapshot::cleared(image_size),
-                dest_rect,
-                source_rect,
-                false,
-                shadow_options,
-                composition_options,
-                transform,
-            ),
+            ) => {
+                if let Some(canvas) = self.canvas(canvas_id) {
+                    canvas.draw_image(
+                        Snapshot::cleared(image_size),
+                        dest_rect,
+                        source_rect,
+                        false,
+                        shadow_options,
+                        composition_options,
+                        transform,
+                    );
+                }
+            },
             CanvasCommand::DrawImageInOther(
                 other_canvas_id,
                 dest_rect,
@@ -287,33 +322,50 @@ impl CanvasPaintThread {
                 composition_options,
                 transform,
             ) => {
-                let snapshot = self
+                let Some(snapshot) = self
                     .canvas(canvas_id)
-                    .read_pixels(Some(source_rect.to_u32()));
-                self.canvas(other_canvas_id).draw_image(
-                    snapshot,
-                    dest_rect,
-                    source_rect,
-                    smoothing,
-                    shadow_options,
-                    composition_options,
-                    transform,
-                );
+                    .map(|canvas| canvas.read_pixels(Some(source_rect.to_u32())))
+                else {
+                    return;
+                };
+                if let Some(other_canvas) = self.canvas(other_canvas_id) {
+                    other_canvas.draw_image(
+                        snapshot,
+                        dest_rect,
+                        source_rect,
+                        smoothing,
+                        shadow_options,
+                        composition_options,
+                        transform,
+                    );
+                }
             },
             CanvasCommand::GetImageData(dest_rect, sender) => {
-                let snapshot = self.canvas(canvas_id).read_pixels(dest_rect);
+                let Some(snapshot) = self
+                    .canvas(canvas_id)
+                    .map(|canvas| canvas.read_pixels(dest_rect))
+                else {
+                    return;
+                };
                 if let Err(error) = sender.send(snapshot.into_shared()) {
-                    warn!("GetImageData response failed ({error})");
+                    debug!("GetImageData response failed ({error})");
                 }
             },
             CanvasCommand::PutImageData(rect, snapshot) => {
-                self.canvas(canvas_id)
-                    .put_image_data(snapshot.to_owned(), rect);
+                if let Some(canvas) = self.canvas(canvas_id) {
+                    canvas.put_image_data(snapshot.to_owned(), rect);
+                }
             },
             CanvasCommand::UpdateImage(canvas_epoch) => {
-                self.canvas(canvas_id).update_image_rendering(canvas_epoch);
+                if let Some(canvas) = self.canvas(canvas_id) {
+                    canvas.update_image_rendering(canvas_epoch);
+                }
             },
-            CanvasCommand::PopClips(clips) => self.canvas(canvas_id).pop_clips(clips),
+            CanvasCommand::PopClips(clips) => {
+                if let Some(canvas) = self.canvas(canvas_id) {
+                    canvas.pop_clips(clips);
+                }
+            },
             CanvasCommand::ProcessBatchMessages(messages) => {
                 for message in messages {
                     self.process_command(message, canvas_id);
@@ -322,8 +374,12 @@ impl CanvasPaintThread {
         }
     }
 
-    fn canvas(&mut self, canvas_id: CanvasId) -> &mut Canvas {
-        self.canvases.get_mut(&canvas_id).expect("Bogus canvas id")
+    fn canvas(&mut self, canvas_id: CanvasId) -> Option<&mut Canvas> {
+        let canvas = self.canvases.get_mut(&canvas_id);
+        if canvas.is_none() {
+            debug!("Ignoring canvas command for already destroyed {canvas_id:?}");
+        }
+        canvas
     }
 }
 

@@ -60,7 +60,7 @@ impl WebGLComm {
         let join_handle = WebGLThread::run_on_own_thread(init);
 
         WebGLComm {
-            webgl_threads: WebGLThreads(sender),
+            webgl_threads: WebGLThreads::new(sender),
             swap_chains,
             busy_webgl_context_map,
             #[cfg(feature = "webxr")]

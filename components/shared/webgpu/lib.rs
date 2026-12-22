@@ -87,7 +87,7 @@ pub type WebGPURenderPipelineResponse = Result<Pipeline<RenderPipelineId>, Error
 pub struct WebGPU(pub GenericSender<WebGPURequest>);
 
 impl WebGPU {
-    pub fn exit(&self, sender: GenericOneshotSender<()>) -> Result<(), &'static str> {
+    pub fn exit(&self, sender: Option<GenericOneshotSender<()>>) -> Result<(), &'static str> {
         self.0
             .send(WebGPURequest::Exit(sender))
             .map_err(|_| "Failed to send Exit message")

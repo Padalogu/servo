@@ -165,7 +165,7 @@ impl FileManager {
                     let embedder_control_msg = store
                         .select_files(control_id, file_picker_request, embedder)
                         .await;
-                    response_sender.send(embedder_control_msg).unwrap();
+                    let _ = response_sender.send(embedder_control_msg);
                 });
             },
             FileManagerThreadMsg::ReadFile(sender, id, origin) => {

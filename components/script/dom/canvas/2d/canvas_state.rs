@@ -325,11 +325,14 @@ impl CanvasState {
         let script_to_constellation_chan = global.script_to_constellation_chan();
         debug!("Asking constellation to create new canvas thread.");
         let size = adjust_canvas_size(size);
-        script_to_constellation_chan
+        if script_to_constellation_chan
             .send(ScriptToConstellationMessage::CreateCanvasPaintThread(
                 size, sender,
             ))
-            .unwrap();
+            .is_err()
+        {
+            return None;
+        }
         let (canvas_thread_sender, canvas_id) = receiver.recv().ok()??;
         debug!("Done.");
         // Worklets always receive a unique origin. This messes with fetching
@@ -396,7 +399,10 @@ impl CanvasState {
     }
 
     fn flush_buffered_commands(&self) {
-        self.buffered_sender.flush().unwrap();
+        if let Err(error) = self.buffered_sender.flush() {
+            debug!("Canvas flush failed (channel closed): {error}");
+            return;
+        }
         self.mark_buffered_fonts_flushed();
     }
 
@@ -439,7 +445,10 @@ impl CanvasState {
     fn send_buffered_chunk(&self, chunk: CanvasCommand) {
         let chunk_fonts = Self::collect_command_web_fonts(&chunk);
         let prev_len = self.buffered_sender.len();
-        self.buffered_sender.send(chunk).unwrap();
+        if let Err(error) = self.buffered_sender.send(chunk) {
+            debug!("Canvas command send failed (channel closed): {error}");
+            return;
+        }
         if self.buffered_sender.is_empty() {
             self.mark_buffered_fonts_flushed();
             if !chunk_fonts.is_empty() {
@@ -480,7 +489,10 @@ impl CanvasState {
             for (idx, chunk) in chunks.into_iter().enumerate() {
                 if idx + 1 == chunk_count {
                     let chunk_fonts = Self::collect_command_web_fonts(&chunk);
-                    self.buffered_sender.send_immediate(chunk).unwrap();
+                    if let Err(error) = self.buffered_sender.send_immediate(chunk) {
+                        debug!("Canvas immediate command send failed (channel closed): {error}");
+                        return;
+                    }
                     self.mark_buffered_fonts_flushed();
                     if !chunk_fonts.is_empty() {
                         self.sent_web_fonts.borrow_mut().extend(chunk_fonts);
@@ -2232,7 +2244,17 @@ impl CanvasState {
                 sender,
             ));
 
-            let mut snapshot = receiver.recv().unwrap().to_owned();
+            let Ok(shared) = receiver.recv() else {
+                return ImageData::new_with_color_space(
+                    cx,
+                    global,
+                    size.width,
+                    size.height,
+                    None,
+                    target_cs,
+                );
+            };
+            let mut snapshot = shared.to_owned();
             snapshot.transform(
                 SnapshotAlphaMode::Transparent {
                     premultiplied: false,

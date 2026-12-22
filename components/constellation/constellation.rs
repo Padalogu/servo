@@ -279,13 +279,10 @@ impl Drop for BrowsingContextGroup {
     fn drop(&mut self) {
         #[cfg(feature = "webgpu")]
         for webgpu in self.webgpus.values() {
-            // Request that the WebGPU exit, but do not wait for it to do so. We are explicitly
-            // avoiding a synchronous wait here in the middle of Constellation operation. If
-            // it becomes necessary in the future these receivers could be waited on asynchronously
-            // via polling.
-            if let Some((sender, _)) = generic_channel::oneshot() &&
-                let Err(error) = webgpu.exit(sender)
-            {
+            // Request that the WebGPU exit without waiting for a response so we do not block
+            // Constellation operation or drop an orphan oneshot receiver (which would cause
+            // a spurious Broken pipe on the WebGPU thread).
+            if let Err(error) = webgpu.exit(None) {
                 warn!("Failed to request WebGPU exit: {error}.");
             }
         }
@@ -1816,8 +1813,12 @@ where
                 {
                     return warn!("Attempt to add broadcast router from an unexpected origin.");
                 }
-                self.broadcast_channels
-                    .new_broadcast_channel_router(router_id, response_sender);
+                self.broadcast_channels.new_broadcast_channel_router(
+                    router_id,
+                    response_sender,
+                    source_pipeline_id,
+                    origin,
+                );
             },
             ScriptToConstellationMessage::NewBroadcastChannelNameInRouter(
                 router_id,
@@ -1838,21 +1839,45 @@ where
                 channel_name,
                 origin,
             ) => {
-                if self
-                    .check_origin_against_pipeline(&source_pipeline_id, &origin)
-                    .is_err()
+                if self.pipelines.contains_key(&source_pipeline_id) {
+                    if self
+                        .check_origin_against_pipeline(&source_pipeline_id, &origin)
+                        .is_err()
+                    {
+                        return warn!("Attempt to remove channel name from an unexpected origin.");
+                    }
+                } else if !self
+                    .broadcast_channels
+                    .is_router_owned_by(&router_id, source_pipeline_id, &origin)
                 {
-                    return warn!("Attempt to remove channel name from an unexpected origin.");
+                    if self.broadcast_channels.has_router(&router_id) {
+                        return warn!("Attempt to remove channel name from an unexpected origin.");
+                    }
+                    // Router was already cleaned up when the pipeline exited.
+                    return;
                 }
                 self.broadcast_channels
                     .remove_broadcast_channel_name_in_router(router_id, channel_name, origin);
             },
             ScriptToConstellationMessage::RemoveBroadcastChannelRouter(router_id, origin) => {
-                if self
-                    .check_origin_against_pipeline(&source_pipeline_id, &origin)
-                    .is_err()
+                if self.pipelines.contains_key(&source_pipeline_id) {
+                    if self
+                        .check_origin_against_pipeline(&source_pipeline_id, &origin)
+                        .is_err()
+                    {
+                        return warn!("Attempt to remove broadcast router from an unexpected origin.");
+                    }
+                } else if !self
+                    .broadcast_channels
+                    .is_router_owned_by(&router_id, source_pipeline_id, &origin)
                 {
-                    return warn!("Attempt to remove broadcast router from an unexpected origin.");
+                    if self.broadcast_channels.has_router(&router_id) {
+                        return warn!(
+                            "Attempt to remove broadcast router from an unexpected origin."
+                        );
+                    }
+                    // Router was already cleaned up when the pipeline exited.
+                    return;
                 }
                 self.broadcast_channels
                     .remove_broadcast_channel_router(router_id);
@@ -3075,21 +3100,28 @@ where
             .flat_map(|webview| webview.pending_changes.drain(..))
             .collect();
         for pending in pending_changes {
-            debug!(
-                "{}: Removing pending browsing context",
-                pending.browsing_context_id
-            );
-            self.close_browsing_context(
-                pending.webview_id,
-                pending.browsing_context_id,
-                ExitPipelineMode::Normal,
-            );
-            debug!("{}: Removing pending pipeline", pending.new_pipeline_id);
-            self.close_pipeline(
-                pending.new_pipeline_id,
-                DiscardBrowsingContext::Yes,
-                ExitPipelineMode::Normal,
-            );
+            if self
+                .browsing_contexts
+                .contains_key(&pending.browsing_context_id)
+            {
+                debug!(
+                    "{}: Removing pending browsing context",
+                    pending.browsing_context_id
+                );
+                self.close_browsing_context(
+                    pending.webview_id,
+                    pending.browsing_context_id,
+                    ExitPipelineMode::Normal,
+                );
+            }
+            if self.pipelines.contains_key(&pending.new_pipeline_id) {
+                debug!("{}: Removing pending pipeline", pending.new_pipeline_id);
+                self.close_pipeline(
+                    pending.new_pipeline_id,
+                    DiscardBrowsingContext::Yes,
+                    ExitPipelineMode::Normal,
+                );
+            }
         }
 
         // In case there are browsing contexts which weren't attached, we close them.
@@ -3102,22 +3134,30 @@ where
             .collect();
 
         for (browsing_context_id, webview_id) in browsing_context_ids {
-            debug!(
-                "{}: Removing detached browsing context",
-                browsing_context_id
-            );
-            self.close_browsing_context(webview_id, browsing_context_id, ExitPipelineMode::Normal);
+            if self.browsing_contexts.contains_key(&browsing_context_id) {
+                debug!(
+                    "{}: Removing detached browsing context",
+                    browsing_context_id
+                );
+                self.close_browsing_context(
+                    webview_id,
+                    browsing_context_id,
+                    ExitPipelineMode::Normal,
+                );
+            }
         }
 
         // In case there are pipelines which weren't attached to the pipeline tree, we close them.
         let pipeline_ids: Vec<PipelineId> = self.pipelines.keys().cloned().collect();
         for pipeline_id in pipeline_ids {
-            debug!("{}: Removing detached pipeline", pipeline_id);
-            self.close_pipeline(
-                pipeline_id,
-                DiscardBrowsingContext::Yes,
-                ExitPipelineMode::Normal,
-            );
+            if self.pipelines.contains_key(&pipeline_id) {
+                debug!("{}: Removing detached pipeline", pipeline_id);
+                self.close_pipeline(
+                    pipeline_id,
+                    DiscardBrowsingContext::Yes,
+                    ExitPipelineMode::Normal,
+                );
+            }
         }
     }
 
@@ -3138,6 +3178,12 @@ where
         {
             error!("Failed to join on the bhm background thread.");
         }
+
+        // In multiprocess mode, reap all remaining content child processes before shutting down
+        // the memory profiler and IPC router so zero zombie children or late unregister errors occur.
+        #[cfg(feature = "multiprocess")]
+        self.process_manager
+            .shutdown_and_reap(std::time::Duration::from_secs(2));
 
         // At this point, there are no active pipelines,
         // so we can safely block on other threads, without worrying about deadlock.
@@ -3285,7 +3331,7 @@ where
                 .filter_map(|(_, webgpu)| {
                     let (sender, receiver) =
                         generic_channel::oneshot().expect("Failed to create IPC channel!");
-                    webgpu.exit(sender).is_ok().then_some(receiver)
+                    webgpu.exit(Some(sender)).is_ok().then_some(receiver)
                 })
                 .collect();
 
@@ -3294,6 +3340,11 @@ where
                     warn!("Failed to receive exit response from WebGPU: {error:?}.");
                 }
             }
+        }
+
+        debug!("Exiting WebGL thread.");
+        if let Some(webgl_threads) = self.webgl_threads.take() {
+            webgl_threads.exit_sync();
         }
 
         debug!("Exiting GLPlayer thread.");
@@ -3349,6 +3400,8 @@ where
 
     fn handle_pipeline_exited(&mut self, pipeline_id: PipelineId, exit_source: PipelineExitSource) {
         debug!("{}: Exited", pipeline_id);
+        self.broadcast_channels
+            .remove_routers_for_pipeline(pipeline_id);
         self.remove_worker_animation_frame_providers_for_pipeline(pipeline_id);
         if let Some(leaked_locks) = self.screen_wake_locks_by_pipeline.remove(&pipeline_id) &&
             leaked_locks > 0
@@ -6696,6 +6749,13 @@ where
     ) -> Option<BrowsingContext> {
         debug!("{}: Closing", browsing_context_id);
 
+        let had_pending_change = self.webviews.get(&webview_id).is_some_and(|webview| {
+            webview
+                .pending_changes
+                .iter()
+                .any(|change| change.browsing_context_id == browsing_context_id)
+        });
+
         self.close_browsing_context_children(
             webview_id,
             browsing_context_id,
@@ -6708,10 +6768,17 @@ where
             return self.browsing_contexts.remove(&browsing_context_id);
         };
 
+        webview
+            .pending_changes
+            .retain(|change| change.browsing_context_id != browsing_context_id);
         webview.close_browsing_context(browsing_context_id);
 
         let Some(browsing_context) = self.browsing_contexts.remove(&browsing_context_id) else {
-            warn!("fn close_browsing_context: {browsing_context_id}: Closing twice");
+            if had_pending_change {
+                debug!("{browsing_context_id}: Closed pending (unactivated) browsing context");
+            } else {
+                warn!("fn close_browsing_context: {browsing_context_id}: Closing twice");
+            }
             return None;
         };
 

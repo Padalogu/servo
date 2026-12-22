@@ -13,7 +13,7 @@ use std::marker::Send;
 
 use crossbeam_channel::Sender;
 use ipc_channel::ipc::IpcSender;
-use log::warn;
+use log::{debug, warn};
 use malloc_size_of::MallocSizeOfOps;
 use malloc_size_of_derive::MallocSizeOf;
 use serde::{Deserialize, Serialize};
@@ -79,8 +79,18 @@ pub struct ProfilerRegistration {
 
 impl Drop for ProfilerRegistration {
     fn drop(&mut self) {
-        self.sender
-            .send(ProfilerMsg::UnregisterReporter(self.reporter_name.clone()));
+        if let Err(e) = self
+            .sender
+            .0
+            .send(ProfilerMsg::UnregisterReporter(self.reporter_name.clone()))
+        {
+            // During orderly shutdown the memory profiler thread may already have exited;
+            // failing to unregister is benign in that case.
+            debug!(
+                "Memory profiler already closed while unregistering '{}': {}",
+                self.reporter_name, e
+            );
+        }
     }
 }
 
@@ -110,7 +120,9 @@ impl ProfilerChan {
         // Register the memory reporter.
         let callback = GenericCallback::new(move |message| {
             // Just injects an appropriate event into the paint thread's queue.
-            let request: ReporterRequest = message.unwrap();
+            let Ok(request): Result<ReporterRequest, _> = message else {
+                return;
+            };
             channel_for_reporter.send(msg(request.reports_channel));
         })
         .expect("Could not create memory reporting callback");
@@ -216,10 +228,10 @@ pub struct ReportsChan(pub GenericSender<ProcessReports>);
 
 impl ReportsChan {
     /// Send `report` on this `IpcSender`.
-    ///
-    /// Panics if the send fails.
     pub fn send(&self, reports: ProcessReports) {
-        self.0.send(reports).unwrap();
+        if let Err(e) = self.0.send(reports) {
+            debug!("Failed to send memory reports (profiler likely exited): {}", e);
+        }
     }
 }
 
@@ -241,9 +253,11 @@ pub struct ReporterRequest {
 pub struct Reporter(pub GenericCallback<ReporterRequest>);
 
 impl Reporter {
-    /// Collect one or more memory reports. Returns true on success, and false on failure.
+    /// Collect one or more memory reports.
     pub fn collect_reports(&self, reports_channel: ReportsChan) {
-        self.0.send(ReporterRequest { reports_channel }).unwrap()
+        if let Err(e) = self.0.send(ReporterRequest { reports_channel }) {
+            debug!("Failed to request memory report from reporter (process likely exited): {}", e);
+        }
     }
 }
 
