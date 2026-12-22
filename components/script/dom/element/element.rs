@@ -5084,7 +5084,8 @@ impl ElementMethods<crate::DomTypeHolder> for Element {
         let check_opacity = options.checkOpacity || options.opacityProperty;
         let mut current = Some(DomRoot::from_ref(self));
         while let Some(elem) = current {
-            let elem_style = if elem.upcast::<Node>() == node {
+            let elem_node = elem.upcast::<Node>();
+            let elem_style = if elem_node == node {
                 Some(style.clone())
             } else {
                 elem.style_without_reflow()
@@ -5095,7 +5096,7 @@ impl ElementMethods<crate::DomTypeHolder> for Element {
             if s.get_display().is_none() {
                 return false;
             }
-            if elem.upcast::<Node>() != node &&
+            if elem_node != node &&
                 s.get_box().content_visibility == ContentVisibility::Hidden
             {
                 return false;
@@ -5103,7 +5104,32 @@ impl ElementMethods<crate::DomTypeHolder> for Element {
             if check_opacity && s.get_effects().opacity == 0.0 {
                 return false;
             }
-            current = elem.upcast::<Node>().GetParentElement();
+
+            // Walk flat-tree ancestors so Shadow DOM slots (including `<details>` UA
+            // shadow slots with `content-visibility: hidden`) and unslotted elements
+            // are evaluated according to CSSOM View.
+            current = if let Some(assigned_slot) = elem_node.assigned_slot() {
+                Some(DomRoot::upcast::<Element>(assigned_slot))
+            } else if let Some(parent) = elem_node.GetParentNode() {
+                if let Some(shadow_root) = parent.downcast::<ShadowRoot>() {
+                    Some(shadow_root.Host())
+                } else if let Some(parent_elem) = parent.downcast::<Element>() {
+                    if parent_elem.is_shadow_host() {
+                        return false;
+                    }
+                    if parent_elem
+                        .downcast::<HTMLSlotElement>()
+                        .is_some_and(|slot| slot.has_assigned_nodes())
+                    {
+                        return false;
+                    }
+                    Some(DomRoot::from_ref(parent_elem))
+                } else {
+                    None
+                }
+            } else {
+                None
+            };
         }
 
         true

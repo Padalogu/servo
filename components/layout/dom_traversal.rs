@@ -153,20 +153,12 @@ fn traverse_children_of<'dom>(
         .set_uses_content_attribute_with_attr(false);
 
     match parent_element_info.style.get_box().content_visibility {
-        ContentVisibility::Hidden => {
-            parent_element_info
-                .node
-                .clear_fragments_and_dirty_fragment_caches_of_descendants();
-            return;
-        },
+        ContentVisibility::Hidden => return,
         ContentVisibility::Auto => {
             context
                 .has_content_visibility_auto
                 .store(true, std::sync::atomic::Ordering::Relaxed);
             if parent_element_info.node.is_content_visibility_auto_skipped() {
-                parent_element_info
-                    .node
-                    .clear_fragments_and_dirty_fragment_caches_of_descendants();
                 return;
             }
         },

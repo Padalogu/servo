@@ -959,8 +959,16 @@ impl ReplacedContents {
             logical_natural.inline = None;
         }
         let content_block_size = if contains_block {
-            base.style
-                .contain_intrinsic_block_size()
+            let remembered = if base.style.has_contain_intrinsic_block_auto() {
+                base.base_fragment_info
+                    .tag
+                    .and_then(|tag| layout_context.remembered_intrinsic_size(tag.node))
+                    .map(|(_, block)| block)
+            } else {
+                None
+            };
+            remembered
+                .or_else(|| base.style.contain_intrinsic_block_size())
                 .unwrap_or_default()
         } else {
             match (logical_natural.inline, logical_natural.block) {

@@ -1107,8 +1107,7 @@ impl SVGSVGElement {
             let Some(elem) = node.downcast::<Element>() else {
                 continue;
             };
-            let local = elem.local_name();
-            if local != &local_name!("image") && !str::eq_ignore_ascii_case(local, "feimage") {
+            if elem.local_name() != &local_name!("image") {
                 continue;
             }
             if !elem.has_attribute(&local_name!("href")) {
@@ -1226,7 +1225,7 @@ impl SVGSVGElement {
                 return;
             };
             joined.set_fragment(None);
-            if !matches!(joined.scheme(), "http" | "https" | "file" | "data") {
+            if !matches!(joined.scheme(), "http" | "https" | "file") {
                 return;
             }
             let mut doc_without_frag = doc_url.clone();
@@ -2797,8 +2796,18 @@ fn resolve_subtree_styles(
             .cloned()
             .or_else(|| effective_computed_style(orig_node, style_ctx.fallback_style));
 
+        let ignore_nested_svg_css_size = !is_root &&
+            orig_elem.local_name() == &local_name!("svg") &&
+            !style_ctx.document.is_html_document();
         if !is_root && orig_elem.local_name() == &local_name!("svg") {
-            child_viewport = compute_svg_viewport(orig_elem, effective_style.as_deref(), viewport);
+            // Per SVG WG PR #1059, CSS `width`/`height` properties do not apply to nested `<svg>`
+            // in standalone SVG documents (no HTML ICB); compute its viewport from XML attributes.
+            let vp_style = if ignore_nested_svg_css_size {
+                None
+            } else {
+                effective_style.as_deref()
+            };
+            child_viewport = compute_svg_viewport(orig_elem, vp_style, viewport);
         }
 
         if cloned_elem.local_name() == &local_name!("use") {
@@ -3606,25 +3615,29 @@ fn resolve_subtree_styles(
                         format_svg_f64(resolve_lp(&svg_reset.y, child_viewport.vb_h, zoom)),
                     );
                 }
-                if !is_root &&
-                    has_css_decl(LonghandId::Width) &&
-                    let Size::LengthPercentage(ref lp) = style.get_position().width
-                {
-                    set_propagated(
-                        local_name!("width"),
-                        "width",
-                        format_svg_f64(resolve_lp(&lp.0, child_viewport.vb_w, zoom).max(0.0)),
-                    );
+                let mut strip_nested_svg_width = false;
+                let mut strip_nested_svg_height = false;
+                if !is_root && has_css_decl(LonghandId::Width) {
+                    if ignore_nested_svg_css_size {
+                        strip_nested_svg_width = true;
+                    } else if let Size::LengthPercentage(ref lp) = style.get_position().width {
+                        set_propagated(
+                            local_name!("width"),
+                            "width",
+                            format_svg_f64(resolve_lp(&lp.0, child_viewport.vb_w, zoom).max(0.0)),
+                        );
+                    }
                 }
-                if !is_root &&
-                    has_css_decl(LonghandId::Height) &&
-                    let Size::LengthPercentage(ref lp) = style.get_position().height
-                {
-                    set_propagated(
-                        local_name!("height"),
-                        "height",
-                        format_svg_f64(resolve_lp(&lp.0, child_viewport.vb_h, zoom).max(0.0)),
-                    );
+                if !is_root && has_css_decl(LonghandId::Height) {
+                    if ignore_nested_svg_css_size {
+                        strip_nested_svg_height = true;
+                    } else if let Size::LengthPercentage(ref lp) = style.get_position().height {
+                        set_propagated(
+                            local_name!("height"),
+                            "height",
+                            format_svg_f64(resolve_lp(&lp.0, child_viewport.vb_h, zoom).max(0.0)),
+                        );
+                    }
                 }
 
                 // Font properties for `<text>`/`<tspan>` when styled via CSS
@@ -3717,6 +3730,12 @@ fn resolve_subtree_styles(
                 }
                 if strip_mask_image {
                     stripped_style_props.push("mask-image");
+                }
+                if strip_nested_svg_width {
+                    stripped_style_props.push("width");
+                }
+                if strip_nested_svg_height {
+                    stripped_style_props.push("height");
                 }
                 if clear_rx {
                     cloned_elem.remove_attribute(cx, &ns!(), &local_name!("rx"));

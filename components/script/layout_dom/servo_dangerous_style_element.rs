@@ -36,7 +36,7 @@ use style::selector_parser::{
 };
 use style::shared_lock::Locked as StyleLocked;
 use style::stylesheets::scope_rule::ImplicitScopeRoot;
-use style::values::computed::{Display, Image};
+use style::values::computed::{ContentVisibility, Display, Image};
 use style::values::generics::counters::{Content, ContentItem, GenericContentItems};
 use style::values::specified::align::AlignFlags;
 use style::values::specified::box_::{DisplayInside, DisplayOutside};
@@ -569,7 +569,8 @@ impl<'dom> style::dom::TElement for ServoDangerousStyleElement<'dom> {
             if old_box.display != new_box.display ||
                 old_box.float != new_box.float ||
                 old_box.position != new_box.position ||
-                old_box.content_visibility != new_box.content_visibility
+                (old_box.content_visibility == ContentVisibility::Hidden &&
+                    new_box.content_visibility != ContentVisibility::Hidden)
             {
                 return true;
             }

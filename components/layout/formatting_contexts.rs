@@ -597,17 +597,23 @@ impl IndependentFormattingContext {
             result.content_block_size = remembered
                 .or_else(|| self.style().contain_intrinsic_block_size())
                 .unwrap_or_default();
-        } else if self.style().get_box().content_visibility == ContentVisibility::Auto &&
-            !flags.contains(FragmentFlags::CONTENT_VISIBILITY_AUTO_SKIPPED)
+        } else if (self.style().get_box().content_visibility == ContentVisibility::Auto &&
+            !flags.contains(FragmentFlags::CONTENT_VISIBILITY_AUTO_SKIPPED)) ||
+            self.style().has_contain_intrinsic_inline_auto() ||
+            self.style().has_contain_intrinsic_block_auto()
         {
             if let Some(tag) = self.base.base_fragment_info.tag {
                 let inline_sz = containing_block_for_children.size.inline;
-                layout_context.record_remembered_intrinsic_size(
-                    tag.node,
-                    inline_sz,
-                    result.content_block_size,
-                );
+                let block_sz = lazy_block_size.resolve(|| result.content_block_size);
+                layout_context.record_remembered_intrinsic_size(tag.node, inline_sz, block_sz);
             }
+        } else if let Some(tag) = self.base.base_fragment_info.tag &&
+            layout_context.remembered_intrinsic_size(tag.node).is_some()
+        {
+            layout_context
+                .remembered_intrinsic_sizes
+                .write()
+                .remove(&tag.node);
         }
         result
     }
