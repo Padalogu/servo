@@ -133,6 +133,44 @@ impl ClipboardItem {
     ) -> DomRoot<ClipboardItem> {
         reflect_dom_object_with_proto(cx, Box::new(ClipboardItem::new_inherited()), window, proto)
     }
+
+    pub(super) fn new_from_text(
+        cx: &mut JSContext,
+        window: &Window,
+        text: String,
+    ) -> DomRoot<ClipboardItem> {
+        let clipboard_item = ClipboardItem::new(cx, window, None);
+        let mime_type = Mime::from_str("text/plain").unwrap();
+        let global = window.as_global_scope();
+        let blob = Blob::new(
+            cx,
+            global,
+            BlobImpl::new_from_bytes(text.into_bytes(), "text/plain".into()),
+        );
+        rooted!(&in(cx) let mut representation = Some(Representation {
+            mime_type,
+            is_custom: false,
+            data: Promise::new_resolved(cx, global, blob).to_traced(),
+        }));
+        clipboard_item
+            .representations
+            .safe_borrow_mut(cx.no_gc())
+            .push(representation.take().unwrap());
+        clipboard_item
+    }
+
+    pub(super) fn find_text_representation(&self, cx: &mut CurrentRealm) -> Option<RootedPromise> {
+        let reps = self.representations.borrow();
+        let preferred = reps
+            .iter()
+            .find(|rep| !rep.is_custom && rep.mime_type.type_ == "text" && rep.mime_type.subtype == "plain")
+            .or_else(|| {
+                reps.iter().find(|rep| {
+                    !rep.is_custom && rep.mime_type.type_ == "text" && rep.mime_type.subtype == "html"
+                })
+            });
+        preferred.map(|rep| rep.data.root(cx))
+    }
 }
 
 impl ClipboardItemMethods<crate::DomTypeHolder> for ClipboardItem {
@@ -318,9 +356,6 @@ impl ClipboardItemMethods<crate::DomTypeHolder> for ClipboardItem {
 
     /// <https://w3c.github.io/clipboard-apis/#dom-clipboarditem-supports>
     fn Supports(_: &Window, type_: DOMString) -> bool {
-        // TODO Step 1 If type is in mandatory data types or optional data types, then return true.
-        // Step 2 If not, then return false.
-        // NOTE: We only supports text/plain
-        type_ == "text/plain"
+        matches!(&*type_.str(), "text/plain" | "text/html")
     }
 }

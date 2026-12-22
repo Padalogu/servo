@@ -12,6 +12,7 @@ use dom_struct::dom_struct;
 use euclid::default::Size2D;
 use html5ever::{LocalName, Prefix, local_name, ns};
 use js::context::{JSContext, NoGC};
+use js::realm::CurrentRealm;
 use js::rust::HandleObject;
 use layout_api::{HTMLMediaData, MediaMetadata};
 use net_traits::blob_url_store::UrlWithBlobClaim;
@@ -27,10 +28,11 @@ use net_traits::{
 };
 use pixels::{Snapshot, SnapshotAlphaMode, SnapshotPixelFormat};
 use script_bindings::cell::DomRefCell;
-use script_bindings::error::Fallible;
+use script_bindings::error::{Error, Fallible};
 use servo_media::player::video::VideoFrame;
 use servo_url::ServoUrl;
 use style::attr::{AttrValue, LengthOrPercentageOrAuto};
+use stylo_atoms::Atom;
 
 use crate::dom::bindings::cell::AtomicSafeBorrowMut;
 use crate::dom::bindings::codegen::Bindings::HTMLVideoElementBinding::HTMLVideoElementMethods;
@@ -43,11 +45,15 @@ use crate::dom::csp::{GlobalCspReporting, Violation};
 use crate::dom::document::Document;
 use crate::dom::element::attributes::storage::AttrRef;
 use crate::dom::element::{AttributeMutation, Element};
+use crate::dom::event::{Event, EventBubbles, EventCancelable};
+use crate::dom::eventtarget::EventTarget;
 use crate::dom::globalscope::GlobalScope;
 use crate::dom::html::htmlmediaelement::{HTMLMediaElement, NetworkState, ReadyState};
 use crate::dom::node::virtualmethods::VirtualMethods;
 use crate::dom::node::{Node, NodeDamage, NodeTraits};
 use crate::dom::performance::performanceresourcetiming::InitiatorType;
+use crate::dom::pictureinpicture::{PictureInPictureEvent, PictureInPictureWindow};
+use crate::dom::promise::{Promise, RootedPromise};
 use crate::event_loop::document_loader::{LoadBlocker, LoadType};
 use crate::fetch::fetch::RequestWithGlobalScope;
 use crate::fetch::network_listener::{self, FetchResponseListener, ResourceTimingListener};
@@ -425,6 +431,113 @@ impl HTMLVideoElementMethods<crate::DomTypeHolder> for HTMLVideoElement {
     // For testing purposes only. This is not an event from
     // https://html.spec.whatwg.org/multipage/#dom-video-poster
     event_handler!(postershown, GetOnpostershown, SetOnpostershown);
+
+    /// <https://w3c.github.io/picture-in-picture/#dom-htmlvideoelement-requestpictureinpicture>
+    fn RequestPictureInPicture(&self, cx: &mut CurrentRealm) -> RootedPromise {
+        let promise = Promise::new_in_realm(cx);
+        let document = self.owner_document();
+        if !document.is_fully_active() {
+            promise.reject_error(
+                cx,
+                Error::InvalidState(Some("Document is not fully active.".to_owned())),
+            );
+            return promise;
+        }
+        if self.htmlmediaelement.get_ready_state() == ReadyState::HaveNothing {
+            promise.reject_error(
+                cx,
+                Error::InvalidState(Some("Metadata for the video element are not loaded yet.".to_owned())),
+            );
+            return promise;
+        }
+        if self.DisablePictureInPicture() {
+            promise.reject_error(
+                cx,
+                Error::InvalidState(Some("Picture-in-Picture is disabled for this video.".to_owned())),
+            );
+            return promise;
+        }
+        if let Some(current_video) = document.picture_in_picture_element()
+            && &*current_video == self
+            && let Some(existing_window) = document.picture_in_picture_window()
+        {
+            promise.resolve_native(cx, &existing_window);
+            return promise;
+        }
+
+        // Leave any previous Picture-in-Picture element in this document first.
+        document.clear_picture_in_picture(cx);
+
+        let raw_w = self.VideoWidth();
+        let raw_h = self.VideoHeight();
+        let (win_w, win_h) = if raw_w > 0 && raw_h > 0 {
+            (raw_w.min(i32::MAX as u32) as i32, raw_h.min(i32::MAX as u32) as i32)
+        } else {
+            (320, 180)
+        };
+        let pip_window = PictureInPictureWindow::new(cx, &self.global(), win_w, win_h);
+        document.set_picture_in_picture_state(Some(self), Some(&pip_window));
+
+        let event = PictureInPictureEvent::new(
+            cx,
+            &self.global(),
+            Atom::from("enterpictureinpicture"),
+            EventBubbles::Bubbles,
+            EventCancelable::NotCancelable,
+            &pip_window,
+        );
+        event.upcast::<Event>().fire(cx, self.upcast::<EventTarget>());
+
+        promise.resolve_native(cx, &pip_window);
+        promise
+    }
+
+    // <https://w3c.github.io/picture-in-picture/#dom-htmlvideoelement-onenterpictureinpicture>
+    event_handler!(
+        enterpictureinpicture,
+        GetOnenterpictureinpicture,
+        SetOnenterpictureinpicture
+    );
+
+    // <https://w3c.github.io/picture-in-picture/#dom-htmlvideoelement-onleavepictureinpicture>
+    event_handler!(
+        leavepictureinpicture,
+        GetOnleavepictureinpicture,
+        SetOnleavepictureinpicture
+    );
+
+    /// <https://w3c.github.io/picture-in-picture/#dom-htmlvideoelement-autopictureinpicture>
+    fn AutoPictureInPicture(&self) -> bool {
+        self.upcast::<Element>()
+            .has_attribute(&LocalName::from("autopictureinpicture"))
+    }
+
+    /// <https://w3c.github.io/picture-in-picture/#dom-htmlvideoelement-autopictureinpicture>
+    fn SetAutoPictureInPicture(&self, cx: &mut JSContext, value: bool) {
+        self.upcast::<Element>()
+            .set_bool_attribute(cx, &LocalName::from("autopictureinpicture"), value);
+    }
+
+    /// <https://w3c.github.io/picture-in-picture/#dom-htmlvideoelement-disablepictureinpicture>
+    fn DisablePictureInPicture(&self) -> bool {
+        self.upcast::<Element>()
+            .has_attribute(&LocalName::from("disablepictureinpicture"))
+    }
+
+    /// <https://w3c.github.io/picture-in-picture/#dom-htmlvideoelement-disablepictureinpicture>
+    fn SetDisablePictureInPicture(&self, cx: &mut JSContext, value: bool) {
+        self.upcast::<Element>()
+            .set_bool_attribute(cx, &LocalName::from("disablepictureinpicture"), value);
+        if value {
+            let document = self.owner_document();
+            if document
+                .picture_in_picture_element()
+                .is_some_and(|active| &*active == self)
+            {
+                document.clear_picture_in_picture(cx);
+            }
+        }
+    }
 }
 
 impl VirtualMethods for HTMLVideoElement {

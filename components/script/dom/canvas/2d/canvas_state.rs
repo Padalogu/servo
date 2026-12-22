@@ -29,10 +29,10 @@ use servo_arc::Arc as ServoArc;
 use servo_base::generic_channel::GenericBufferedSender;
 use servo_base::{Epoch, generic_channel};
 use servo_canvas_traits::canvas::{
-    CanvasCommand, CanvasFont, CanvasId, CanvasMsg, CompositionOptions, CompositionOrBlending,
-    FillOrStrokeStyle, FillRule, GlyphAndPosition, LineCapStyle, LineJoinStyle, LineOptions,
-    LinearGradientStyle, Path, RadialGradientStyle, RangeError, RepetitionStyle, RoundRectRadius,
-    SAFE_MAX_IPC_FDS, ShadowOptions, TextRun,
+    CanvasCommand, CanvasFilterOp, CanvasFont, CanvasId, CanvasMsg, CompositionOptions,
+    CompositionOrBlending, FillOrStrokeStyle, FillRule, GlyphAndPosition, LineCapStyle,
+    LineJoinStyle, LineOptions, LinearGradientStyle, Path, RadialGradientStyle, RangeError,
+    RepetitionStyle, RoundRectRadius, SAFE_MAX_IPC_FDS, ShadowOptions, TextRun,
 };
 use servo_constellation_traits::ScriptToConstellationMessage;
 use servo_url::{ImmutableOrigin, ServoUrl};
@@ -157,6 +157,9 @@ pub(super) struct CanvasContextState {
     shadow_blur: f64,
     #[no_trace]
     shadow_color: AbsoluteColor,
+    filter_str: String,
+    #[no_trace]
+    filter_ops: Vec<CanvasFilterOp>,
     #[no_trace]
     #[conditional_malloc_size_of]
     font_style: Option<ServoArc<Font>>,
@@ -187,6 +190,8 @@ impl CanvasContextState {
             shadow_offset_y: 0.0,
             shadow_blur: 0.0,
             shadow_color: AbsoluteColor::TRANSPARENT_BLACK,
+            filter_str: String::from("none"),
+            filter_ops: Vec::new(),
             font_style: None,
             text_align: CanvasTextAlign::Start,
             text_baseline: CanvasTextBaseline::Alphabetic,
@@ -1466,6 +1471,28 @@ impl CanvasState {
         }
     }
 
+    /// <https://html.spec.whatwg.org/multipage/#dom-context-2d-filter>
+    pub(super) fn filter(&self) -> DOMString {
+        DOMString::from(self.state.borrow().filter_str.as_str())
+    }
+
+    /// <https://html.spec.whatwg.org/multipage/#dom-context-2d-filter>
+    pub(super) fn set_filter(&self, canvas: Option<&HTMLCanvasElement>, value: DOMString) {
+        let Some((normalized, ops)) = parse_canvas_filter(canvas, &value.str()) else {
+            return;
+        };
+        let changed = {
+            let mut state = self.state.borrow_mut();
+            let changed = state.filter_ops != ops;
+            state.filter_str = normalized;
+            state.filter_ops = ops.clone();
+            changed
+        };
+        if changed {
+            self.send_canvas_command(CanvasCommand::SetFilter(ops));
+        }
+    }
+
     /// <https://html.spec.whatwg.org/multipage/#dom-context-2d-strokestyle>
     pub(super) fn stroke_style(&self) -> StringOrCanvasGradientOrCanvasPattern {
         match self.state.borrow().stroke_style {
@@ -1736,7 +1763,12 @@ impl CanvasState {
             if clips_to_pop != 0 {
                 self.send_canvas_command(CanvasCommand::PopClips(clips_to_pop));
             }
+            let filter_changed = self.state.borrow().filter_ops != state.filter_ops;
             self.state.borrow_mut().clone_from(&state);
+            if filter_changed {
+                let ops = self.state.borrow().filter_ops.clone();
+                self.send_canvas_command(CanvasCommand::SetFilter(ops));
+            }
         }
     }
 
@@ -3373,6 +3405,305 @@ where
     } else {
         write!(dest, "rgba({}, {}, {}, {})", red, green, blue, alpha)
     }
+}
+
+fn parse_css_length_px(token: &str) -> Option<f32> {
+    let t = token.trim();
+    if t.is_empty() {
+        return None;
+    }
+    if t == "0" || t == "+0" || t == "-0" || t == "0.0" {
+        return Some(0.0);
+    }
+    let lower = t.to_ascii_lowercase();
+    let (num_str, factor) = if let Some(s) = lower.strip_suffix("px") {
+        (s, 1.0_f32)
+    } else if let Some(s) = lower.strip_suffix("rem") {
+        (s, 16.0_f32)
+    } else if let Some(s) = lower.strip_suffix("em") {
+        (s, 16.0_f32)
+    } else if let Some(s) = lower.strip_suffix("pt") {
+        (s, 96.0_f32 / 72.0)
+    } else if let Some(s) = lower.strip_suffix("pc") {
+        (s, 16.0_f32)
+    } else if let Some(s) = lower.strip_suffix("cm") {
+        (s, 96.0_f32 / 2.54)
+    } else if let Some(s) = lower.strip_suffix("mm") {
+        (s, 96.0_f32 / 25.4)
+    } else if let Some(s) = lower.strip_suffix("in") {
+        (s, 96.0_f32)
+    } else {
+        return None;
+    };
+    let val = num_str.trim().parse::<f32>().ok()?;
+    val.is_finite().then_some(val * factor)
+}
+
+fn parse_css_number_or_percentage(token: &str) -> Option<f32> {
+    let t = token.trim();
+    if t.is_empty() {
+        return None;
+    }
+    if let Some(pct) = t.strip_suffix('%') {
+        let val = pct.trim().parse::<f32>().ok()?;
+        return val.is_finite().then_some(val / 100.0);
+    }
+    let val = t.parse::<f32>().ok()?;
+    val.is_finite().then_some(val)
+}
+
+fn parse_css_angle_radians(token: &str) -> Option<f32> {
+    let t = token.trim();
+    if t.is_empty() {
+        return None;
+    }
+    if t == "0" || t == "+0" || t == "-0" {
+        return Some(0.0);
+    }
+    let lower = t.to_ascii_lowercase();
+    let (num_str, factor) = if let Some(s) = lower.strip_suffix("deg") {
+        (s, std::f32::consts::PI / 180.0)
+    } else if let Some(s) = lower.strip_suffix("grad") {
+        (s, std::f32::consts::PI / 200.0)
+    } else if let Some(s) = lower.strip_suffix("turn") {
+        (s, std::f32::consts::TAU)
+    } else if let Some(s) = lower.strip_suffix("rad") {
+        (s, 1.0_f32)
+    } else {
+        return None;
+    };
+    let val = num_str.trim().parse::<f32>().ok()?;
+    val.is_finite().then_some(val * factor)
+}
+
+fn split_top_level_whitespace(input: &str) -> Vec<&str> {
+    let mut parts = Vec::new();
+    let mut depth = 0usize;
+    let mut start: Option<usize> = None;
+    for (idx, ch) in input.char_indices() {
+        match ch {
+            '(' => {
+                if start.is_none() {
+                    start = Some(idx);
+                }
+                depth += 1;
+            },
+            ')' => {
+                depth = depth.saturating_sub(1);
+            },
+            c if c.is_ascii_whitespace() && depth == 0 => {
+                if let Some(s) = start.take() {
+                    parts.push(&input[s..idx]);
+                }
+            },
+            _ => {
+                if start.is_none() {
+                    start = Some(idx);
+                }
+            },
+        }
+    }
+    if let Some(s) = start {
+        parts.push(&input[s..]);
+    }
+    parts
+}
+
+fn parse_canvas_filter(
+    canvas: Option<&HTMLCanvasElement>,
+    raw: &str,
+) -> Option<(String, Vec<CanvasFilterOp>)> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    if trimmed.eq_ignore_ascii_case("none") {
+        return Some((String::from("none"), Vec::new()));
+    }
+
+    let bytes = trimmed.as_bytes();
+    let mut idx = 0usize;
+    let mut ops = Vec::new();
+
+    while idx < bytes.len() {
+        while idx < bytes.len() && bytes[idx].is_ascii_whitespace() {
+            idx += 1;
+        }
+        if idx >= bytes.len() {
+            break;
+        }
+        let name_start = idx;
+        while idx < bytes.len() && (bytes[idx].is_ascii_alphanumeric() || bytes[idx] == b'-') {
+            idx += 1;
+        }
+        if idx >= bytes.len() || bytes[idx] != b'(' {
+            return None;
+        }
+        let func_name = trimmed[name_start..idx].to_ascii_lowercase();
+        idx += 1; // skip '('
+        let args_start = idx;
+        let mut depth = 1usize;
+        while idx < bytes.len() && depth > 0 {
+            match bytes[idx] {
+                b'(' => depth += 1,
+                b')' => depth -= 1,
+                _ => {},
+            }
+            if depth > 0 {
+                idx += 1;
+            }
+        }
+        if depth != 0 {
+            return None;
+        }
+        let args = trimmed[args_start..idx].trim();
+        idx += 1; // skip ')'
+
+        let op = match func_name.as_str() {
+            "blur" => {
+                let px = if args.is_empty() {
+                    0.0
+                } else {
+                    let v = parse_css_length_px(args)?;
+                    if v < 0.0 {
+                        return None;
+                    }
+                    v
+                };
+                CanvasFilterOp::Blur(px)
+            },
+            "brightness" => {
+                let v = if args.is_empty() {
+                    1.0
+                } else {
+                    let v = parse_css_number_or_percentage(args)?;
+                    if v < 0.0 {
+                        return None;
+                    }
+                    v
+                };
+                CanvasFilterOp::Brightness(v)
+            },
+            "contrast" => {
+                let v = if args.is_empty() {
+                    1.0
+                } else {
+                    let v = parse_css_number_or_percentage(args)?;
+                    if v < 0.0 {
+                        return None;
+                    }
+                    v
+                };
+                CanvasFilterOp::Contrast(v)
+            },
+            "grayscale" => {
+                let v = if args.is_empty() {
+                    1.0
+                } else {
+                    let v = parse_css_number_or_percentage(args)?;
+                    if v < 0.0 {
+                        return None;
+                    }
+                    v.min(1.0)
+                };
+                CanvasFilterOp::Grayscale(v)
+            },
+            "hue-rotate" => {
+                let rad = if args.is_empty() {
+                    0.0
+                } else {
+                    parse_css_angle_radians(args)?
+                };
+                CanvasFilterOp::HueRotate(rad)
+            },
+            "invert" => {
+                let v = if args.is_empty() {
+                    1.0
+                } else {
+                    let v = parse_css_number_or_percentage(args)?;
+                    if v < 0.0 {
+                        return None;
+                    }
+                    v.min(1.0)
+                };
+                CanvasFilterOp::Invert(v)
+            },
+            "opacity" => {
+                let v = if args.is_empty() {
+                    1.0
+                } else {
+                    let v = parse_css_number_or_percentage(args)?;
+                    if v < 0.0 {
+                        return None;
+                    }
+                    v.min(1.0)
+                };
+                CanvasFilterOp::Opacity(v)
+            },
+            "saturate" => {
+                let v = if args.is_empty() {
+                    1.0
+                } else {
+                    let v = parse_css_number_or_percentage(args)?;
+                    if v < 0.0 {
+                        return None;
+                    }
+                    v
+                };
+                CanvasFilterOp::Saturate(v)
+            },
+            "sepia" => {
+                let v = if args.is_empty() {
+                    1.0
+                } else {
+                    let v = parse_css_number_or_percentage(args)?;
+                    if v < 0.0 {
+                        return None;
+                    }
+                    v.min(1.0)
+                };
+                CanvasFilterOp::Sepia(v)
+            },
+            "drop-shadow" => {
+                let tokens = split_top_level_whitespace(args);
+                if tokens.len() < 2 || tokens.len() > 4 {
+                    return None;
+                }
+                let mut lengths = Vec::new();
+                let mut color: Option<AbsoluteColor> = None;
+                for tok in tokens {
+                    if let Some(len) = parse_css_length_px(tok) {
+                        lengths.push(len);
+                    } else if color.is_none() {
+                        let parsed = parse_color(canvas, &DOMString::from(tok)).ok()?;
+                        color = Some(parsed);
+                    } else {
+                        return None;
+                    }
+                }
+                if lengths.len() < 2 || lengths.len() > 3 {
+                    return None;
+                }
+                let blur = lengths.get(2).copied().unwrap_or(0.0);
+                if blur < 0.0 {
+                    return None;
+                }
+                CanvasFilterOp::DropShadow {
+                    offset_x: lengths[0],
+                    offset_y: lengths[1],
+                    blur,
+                    color: color.unwrap_or(AbsoluteColor::BLACK),
+                }
+            },
+            _ => return None,
+        };
+        ops.push(op);
+    }
+
+    if ops.is_empty() {
+        return None;
+    }
+    Some((trimmed.to_owned(), ops))
 }
 
 pub(super) fn adjust_size_sign(

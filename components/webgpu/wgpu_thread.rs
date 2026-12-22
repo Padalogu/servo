@@ -12,7 +12,7 @@ use std::sync::{Arc, Mutex};
 use log::{debug, info, warn};
 use paint_api::{CrossProcessPaintApi, WebRenderExternalImageIdManager, WebRenderImageHandlerType};
 use rustc_hash::FxHashMap;
-use servo_base::generic_channel::{GenericReceiver, GenericSender, GenericSharedMemory};
+use servo_base::generic_channel::{GenericReceiver, GenericSender, GenericSharedMemory, SendError};
 use servo_base::id::PipelineId;
 use servo_config::pref;
 use webgpu_traits::id::DeviceId;
@@ -39,6 +39,19 @@ use crate::encoders::{
     handle_render_pass_command,
 };
 use crate::poll_thread::Poller;
+
+fn is_ipc_teardown_error(error: &SendError) -> bool {
+    match error {
+        SendError::Disconnected => true,
+        SendError::SerializationError(message) => {
+            message.contains("Broken pipe") ||
+                message.contains("Connection reset by peer") ||
+                message.contains("os error 32") ||
+                message.contains("os error 104") ||
+                message.contains("Disconnected")
+        },
+    }
+}
 
 #[derive(Eq, Hash, PartialEq)]
 pub(crate) struct DeviceScope {
@@ -462,7 +475,11 @@ impl WGPU {
                         self.poller.wake();
                         if let Err(e) = self.script_sender.send(WebGPUMsg::FreeTexture(texture_id))
                         {
-                            warn!("Unable to send FreeTexture({:?}) ({:?})", texture_id, e);
+                            if is_ipc_teardown_error(&e) {
+                                debug!("Ignoring FreeTexture({:?}) during IPC teardown ({:?})", texture_id, e);
+                            } else {
+                                warn!("Unable to send FreeTexture({:?}) ({:?})", texture_id, e);
+                            }
                         };
                         self.maybe_dispatch_wgpu_error(device_id, error);
                     },
@@ -516,7 +533,11 @@ impl WGPU {
                         if let Some(sender) = sender &&
                             let Err(e) = sender.send(())
                         {
-                            warn!("Failed to send response to WebGPURequest::Exit ({})", e);
+                            if is_ipc_teardown_error(&e) {
+                                debug!("Ignoring WebGPURequest::Exit response during IPC teardown ({})", e);
+                            } else {
+                                warn!("Failed to send response to WebGPURequest::Exit ({})", e);
+                            }
                         }
                         break;
                     },
@@ -912,120 +933,98 @@ impl WGPU {
                         let global = &self.global;
                         global.texture_drop(id);
                         self.poller.wake();
-                        if let Err(e) = self.script_sender.send(WebGPUMsg::FreeTexture(id)) {
-                            warn!("Unable to send FreeTexture({:?}) ({:?})", id, e);
-                        };
+                        self.send_script_free(WebGPUMsg::FreeTexture(id), "FreeTexture");
                     },
                     WebGPURequest::DropAdapter(id) => {
                         let global = &self.global;
                         global.adapter_drop(id);
-                        if let Err(e) = self.script_sender.send(WebGPUMsg::FreeAdapter(id)) {
-                            warn!("Unable to send FreeAdapter({:?}) ({:?})", id, e);
-                        };
+                        self.send_script_free(WebGPUMsg::FreeAdapter(id), "FreeAdapter");
                     },
                     WebGPURequest::DropBuffer(id) => {
                         let global = &self.global;
                         global.buffer_drop(id);
                         self.buffers.lock().unwrap().remove(&id);
                         self.poller.wake();
-                        if let Err(e) = self.script_sender.send(WebGPUMsg::FreeBuffer(id)) {
-                            warn!("Unable to send FreeBuffer({:?}) ({:?})", id, e);
-                        };
+                        self.send_script_free(WebGPUMsg::FreeBuffer(id), "FreeBuffer");
                     },
                     WebGPURequest::DropPipelineLayout(id) => {
                         let global = &self.global;
                         global.pipeline_layout_drop(id);
-                        if let Err(e) = self.script_sender.send(WebGPUMsg::FreePipelineLayout(id)) {
-                            warn!("Unable to send FreePipelineLayout({:?}) ({:?})", id, e);
-                        };
+                        self.send_script_free(
+                            WebGPUMsg::FreePipelineLayout(id),
+                            "FreePipelineLayout",
+                        );
                     },
                     WebGPURequest::DropComputePipeline(id) => {
                         let global = &self.global;
                         global.compute_pipeline_drop(id);
-                        if let Err(e) = self.script_sender.send(WebGPUMsg::FreeComputePipeline(id))
-                        {
-                            warn!("Unable to send FreeComputePipeline({:?}) ({:?})", id, e);
-                        };
+                        self.send_script_free(
+                            WebGPUMsg::FreeComputePipeline(id),
+                            "FreeComputePipeline",
+                        );
                     },
                     WebGPURequest::DropComputePass(id) => {
                         self.global.compute_pass_drop(id);
-                        if let Err(e) = self.script_sender.send(WebGPUMsg::FreeComputePass(id)) {
-                            warn!("Unable to send FreeComputePass({:?}) ({:?})", id, e);
-                        };
+                        self.send_script_free(WebGPUMsg::FreeComputePass(id), "FreeComputePass");
                     },
                     WebGPURequest::DropRenderPass(id) => {
                         self.global.render_pass_drop(id);
-                        if let Err(e) = self.script_sender.send(WebGPUMsg::FreeRenderPass(id)) {
-                            warn!("Unable to send FreeRenderPass({:?}) ({:?})", id, e);
-                        };
+                        self.send_script_free(WebGPUMsg::FreeRenderPass(id), "FreeRenderPass");
                     },
                     WebGPURequest::DropRenderPipeline(id) => {
                         let global = &self.global;
                         global.render_pipeline_drop(id);
-                        if let Err(e) = self.script_sender.send(WebGPUMsg::FreeRenderPipeline(id)) {
-                            warn!("Unable to send FreeRenderPipeline({:?}) ({:?})", id, e);
-                        };
+                        self.send_script_free(
+                            WebGPUMsg::FreeRenderPipeline(id),
+                            "FreeRenderPipeline",
+                        );
                     },
                     WebGPURequest::DropBindGroup(id) => {
                         let global = &self.global;
                         global.bind_group_drop(id);
-                        if let Err(e) = self.script_sender.send(WebGPUMsg::FreeBindGroup(id)) {
-                            warn!("Unable to send FreeBindGroup({:?}) ({:?})", id, e);
-                        };
+                        self.send_script_free(WebGPUMsg::FreeBindGroup(id), "FreeBindGroup");
                     },
                     WebGPURequest::DropBindGroupLayout(id) => {
                         let global = &self.global;
                         global.bind_group_layout_drop(id);
-                        if let Err(e) = self.script_sender.send(WebGPUMsg::FreeBindGroupLayout(id))
-                        {
-                            warn!("Unable to send FreeBindGroupLayout({:?}) ({:?})", id, e);
-                        };
+                        self.send_script_free(
+                            WebGPUMsg::FreeBindGroupLayout(id),
+                            "FreeBindGroupLayout",
+                        );
                     },
                     WebGPURequest::DropTextureView(id) => {
                         let global = &self.global;
                         global.texture_view_drop(id);
                         self.poller.wake();
-                        if let Err(e) = self.script_sender.send(WebGPUMsg::FreeTextureView(id)) {
-                            warn!("Unable to send FreeTextureView({:?}) ({:?})", id, e);
-                        };
+                        self.send_script_free(WebGPUMsg::FreeTextureView(id), "FreeTextureView");
                     },
                     WebGPURequest::DropSampler(id) => {
                         let global = &self.global;
                         global.sampler_drop(id);
-                        if let Err(e) = self.script_sender.send(WebGPUMsg::FreeSampler(id)) {
-                            warn!("Unable to send FreeSampler({:?}) ({:?})", id, e);
-                        };
+                        self.send_script_free(WebGPUMsg::FreeSampler(id), "FreeSampler");
                     },
                     WebGPURequest::DropShaderModule(id) => {
                         let global = &self.global;
                         global.shader_module_drop(id);
-                        if let Err(e) = self.script_sender.send(WebGPUMsg::FreeShaderModule(id)) {
-                            warn!("Unable to send FreeShaderModule({:?}) ({:?})", id, e);
-                        };
+                        self.send_script_free(WebGPUMsg::FreeShaderModule(id), "FreeShaderModule");
                     },
                     WebGPURequest::DropRenderBundleEncoder(id) => {
                         let global = &self.global;
                         global.render_bundle_encoder_drop(id);
-                        if let Err(e) = self
-                            .script_sender
-                            .send(WebGPUMsg::FreeRenderBundleEncoder(id))
-                        {
-                            warn!("Unable to send FreeRenderBundleEncoder({:?}) ({:?})", id, e);
-                        };
+                        self.send_script_free(
+                            WebGPUMsg::FreeRenderBundleEncoder(id),
+                            "FreeRenderBundleEncoder",
+                        );
                     },
                     WebGPURequest::DropRenderBundle(id) => {
                         let global = &self.global;
                         global.render_bundle_drop(id);
-                        if let Err(e) = self.script_sender.send(WebGPUMsg::FreeRenderBundle(id)) {
-                            warn!("Unable to send FreeRenderBundle({:?}) ({:?})", id, e);
-                        };
+                        self.send_script_free(WebGPUMsg::FreeRenderBundle(id), "FreeRenderBundle");
                     },
                     WebGPURequest::DropQuerySet(id) => {
                         let global = &self.global;
                         global.query_set_drop(id);
-                        if let Err(e) = self.script_sender.send(WebGPUMsg::FreeQuerySet(id)) {
-                            warn!("Unable to send FreeQuerySet({:?}) ({:?})", id, e);
-                        };
+                        self.send_script_free(WebGPUMsg::FreeQuerySet(id), "FreeQuerySet");
                     },
                     WebGPURequest::PushErrorScope { device_id, filter } => {
                         // <https://www.w3.org/TR/webgpu/#dom-gpudevice-pusherrorscope>
@@ -1198,13 +1197,8 @@ impl WGPU {
                         self.global.texture_view_drop(view_id);
                         self.global.texture_drop(id);
                         self.poller.wake();
-                        if let Err(e) = self.script_sender.send(WebGPUMsg::FreeTextureView(view_id))
-                        {
-                            warn!("Unable to send FreeTextureView({:?}) ({:?})", view_id, e);
-                        };
-                        if let Err(e) = self.script_sender.send(WebGPUMsg::FreeTexture(id)) {
-                            warn!("Unable to send FreeTexture({:?}) ({:?})", id, e);
-                        };
+                        self.send_script_free(WebGPUMsg::FreeTextureView(view_id), "FreeTextureView");
+                        self.send_script_free(WebGPUMsg::FreeTexture(id), "FreeTexture");
                     },
                     WebGPURequest::ImportExternalTexture {
                         device_id,
@@ -1266,10 +1260,10 @@ impl WGPU {
                     },
                     WebGPURequest::DropExternalTexture(id) => {
                         self.global.external_texture_drop(id);
-                        if let Err(e) = self.script_sender.send(WebGPUMsg::FreeExternalTexture(id))
-                        {
-                            warn!("Unable to send FreeExternalTexture({:?}) ({:?})", id, e);
-                        };
+                        self.send_script_free(
+                            WebGPUMsg::FreeExternalTexture(id),
+                            "FreeExternalTexture",
+                        );
                     },
                     WebGPURequest::DestroyQuerySet(query_set_id) => {
                         self.global.query_set_destroy(query_set_id);
@@ -1315,8 +1309,16 @@ impl WGPU {
                     },
             }
         }
-        if let Err(e) = self.script_sender.send(WebGPUMsg::Exit) {
-            warn!("Failed to send WebGPUMsg::Exit to script ({})", e);
+        self.send_script_free(WebGPUMsg::Exit, "WebGPUMsg::Exit");
+    }
+
+    fn send_script_free(&self, msg: WebGPUMsg, context: &str) {
+        if let Err(e) = self.script_sender.send(msg) {
+            if is_ipc_teardown_error(&e) {
+                debug!("Ignoring {context} during WebGPU IPC teardown ({e:?})");
+            } else {
+                warn!("Unable to send {context} ({e:?})");
+            }
         }
     }
 

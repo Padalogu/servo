@@ -9,7 +9,7 @@ use js::context::{JSContext, NoGC};
 use js::realm::CurrentRealm;
 use js::typedarray::HeapArrayBuffer;
 use jstraceable_derive::JSTraceable;
-use log::{error, warn};
+use log::warn;
 use malloc_size_of_derive::MallocSizeOf;
 use script_bindings::DomTypes;
 use script_bindings::cell::DomRefCell;
@@ -94,16 +94,11 @@ pub(crate) struct DroppableGPUBuffer {
 
 impl Drop for DroppableGPUBuffer {
     fn drop(&mut self) {
-        if let Err(e) = self
-            .channel
-            .0
-            .send(WebGPURequest::DropBuffer(self.buffer.0))
-        {
-            error!(
-                "Failed to send WebGPURequest::DropBuffer({:?}) ({}) - Potential leak",
-                self.buffer.0, e
-            );
-        }
+        crate::send_teardown_request(
+            &self.channel,
+            WebGPURequest::DropBuffer(self.buffer.0),
+            "WebGPURequest::DropBuffer",
+        );
     }
 }
 
@@ -286,17 +281,11 @@ where
         // Step 1
         self.Unmap(cx);
         // Step 2
-        if let Err(e) = self
-            .droppable
-            .channel
-            .0
-            .send(WebGPURequest::DestroyBuffer(self.droppable.buffer.0))
-        {
-            warn!(
-                "Failed to send WebGPURequest::DestroyBuffer({:?}) ({})",
-                self.droppable.buffer.0, e
-            );
-        };
+        crate::send_teardown_request(
+            &self.droppable.channel,
+            WebGPURequest::DestroyBuffer(self.droppable.buffer.0),
+            "WebGPURequest::DestroyBuffer",
+        );
     }
 
     /// <https://gpuweb.github.io/gpuweb/#dom-gpubuffer-mapasync>

@@ -756,6 +756,25 @@ pub struct CompositionOptions {
     pub composition_operation: CompositionOrBlending,
 }
 
+#[derive(Clone, Debug, Deserialize, MallocSizeOf, PartialEq, Serialize)]
+pub enum CanvasFilterOp {
+    Blur(f32),
+    Brightness(f32),
+    Contrast(f32),
+    Grayscale(f32),
+    HueRotate(f32),
+    Invert(f32),
+    Opacity(f32),
+    Saturate(f32),
+    Sepia(f32),
+    DropShadow {
+        offset_x: f32,
+        offset_y: f32,
+        blur: f32,
+        color: AbsoluteColor,
+    },
+}
+
 #[derive(Clone, Copy, Debug, Deserialize, MallocSizeOf, Serialize)]
 pub struct ShadowOptions {
     pub offset_x: f64,
@@ -824,6 +843,7 @@ pub enum CanvasCommand {
     ClearRect(Rect<f32>, Transform2D<f64>),
     ClipPath(Path, FillRule, Transform2D<f64>),
     PopClips(usize),
+    SetFilter(Vec<CanvasFilterOp>),
     FillPath(
         FillOrStrokeStyle,
         Path,
@@ -891,6 +911,7 @@ impl CanvasCommand {
             Self::ClearRect(..) |
             Self::ClipPath(..) |
             Self::PopClips(_) |
+            Self::SetFilter(_) |
             Self::UpdateImage(_) => 0,
             // `SharedSnapshot` holds an `Arc<GenericSharedMemory>` (1 FD).
             Self::DrawImage(..) | Self::PutImageData(..) => 1,

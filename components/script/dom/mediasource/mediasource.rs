@@ -514,12 +514,13 @@ impl MediaSource {
         }
 
         // Verify container/codec compatibility per W3C MSE Byte Stream Format Registry.
-        // Reject AV1 (av01*) and HEVC (hev1*/hvc1*) because no hardware/dav1d/HEVC
-        // MSE decoder pipeline is verified here, ensuring sites like YouTube pick H.264/VP9.
+        // Codec availability is still gated below by `ServoMedia::get().can_play_type(...)`,
+        // so AV1 (`av01*`) is only reported supported when a host GStreamer AV1 decoder exists.
         let codecs_valid_for_container = codecs.iter().all(|codec| match container.as_str() {
             "video/mp4" => {
                 codec.starts_with("avc1")
                     || codec.starts_with("avc3")
+                    || codec.starts_with("av01")
                     || codec.starts_with("mp4a")
                     || codec.starts_with("vp09")
                     || codec == "opus"
@@ -536,6 +537,7 @@ impl MediaSource {
                         | "vorbis" | "x-vorbis"
                 ) || codec.starts_with("vp08")
                     || codec.starts_with("vp09")
+                    || codec.starts_with("av01")
             },
             "audio/webm" => {
                 matches!(codec.as_str(), "opus" | "x-opus" | "vorbis" | "x-vorbis")

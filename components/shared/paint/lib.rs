@@ -10,7 +10,7 @@ use std::fmt::{Debug, Error, Formatter};
 use crossbeam_channel::Sender;
 use embedder_traits::{AnimationState, EventLoopWaker};
 use euclid::{Rect, Scale, Size2D};
-use log::warn;
+use log::{debug, warn};
 use malloc_size_of_derive::MallocSizeOf;
 use parking_lot::RwLock;
 use rustc_hash::FxHashMap;
@@ -54,6 +54,27 @@ use crate::viewport_description::ViewportDescription;
 /// Parameters: `(webview_id, image_key_id, width, height, is_bgra, raw_bytes)`.
 pub type VideoFrameObserver = Arc<dyn Fn(WebViewId, u64, u32, u32, bool, &[u8]) + Send + Sync>;
 
+fn is_channel_closed_error(error: &SendError) -> bool {
+    match error {
+        SendError::Disconnected => true,
+        SendError::SerializationError(message) => {
+            message.contains("Broken pipe") ||
+                message.contains("os error 32") ||
+                message.contains("Connection reset") ||
+                message.contains("channel closed") ||
+                message.contains("Disconnected")
+        },
+    }
+}
+
+fn log_paint_send_error(context: &str, error: &SendError) {
+    if is_channel_closed_error(error) {
+        debug!("{context} (channel closed during teardown): {error}");
+    } else {
+        warn!("{context}: {error}");
+    }
+}
+
 /// Sends messages to `Paint`.
 #[derive(Clone)]
 pub struct PaintProxy {
@@ -82,7 +103,8 @@ impl PaintProxy {
     /// to `GenericChannel`.
     pub fn route_msg(&self, msg: Result<PaintMessage, SendError>) {
         if let Err(err) = self.sender.send(msg) {
-            warn!("Failed to send response ({:?}).", err);
+            debug!("Paint receiver dropped while routing message ({:?}).", err);
+            return;
         }
         self.event_loop_waker.wake();
     }
@@ -359,7 +381,7 @@ impl CrossProcessPaintApi {
             .0
             .send(PaintMessage::SendInitialTransaction(webview_id, pipeline))
         {
-            warn!("Error sending initial transaction: {}", e);
+            log_paint_send_error("Error sending initial transaction", &e);
         }
     }
 
@@ -379,7 +401,7 @@ impl CrossProcessPaintApi {
             delta,
             scroll_id,
         )) {
-            warn!("Error scrolling node: {error}");
+            log_paint_send_error("Error scrolling node", &error);
         }
     }
 
@@ -397,7 +419,7 @@ impl CrossProcessPaintApi {
             target_offset,
             scroll_id,
         )) {
-            warn!("Error starting smooth scroll for node: {error}");
+            log_paint_send_error("Error starting smooth scroll for node", &error);
         }
     }
 
@@ -414,7 +436,7 @@ impl CrossProcessPaintApi {
             pipeline_id,
             scroll_id,
         )) {
-            warn!("Error canceling smooth scroll for node: {error}");
+            log_paint_send_error("Error canceling smooth scroll for node", &error);
         }
     }
 
@@ -429,7 +451,7 @@ impl CrossProcessPaintApi {
             .0
             .send(PaintMessage::ScrollViewportByDelta(webview_id, delta))
         {
-            warn!("Error scroll viewport: {error}");
+            log_paint_send_error("Error scroll viewport", &error);
         }
     }
 
@@ -446,7 +468,7 @@ impl CrossProcessPaintApi {
             canvas_epoch,
             image_keys,
         )) {
-            warn!("Error delaying frames for canvas image updates {error:?}");
+            log_paint_send_error("Error delaying frames for canvas image updates", &error);
         }
     }
 
@@ -458,7 +480,7 @@ impl CrossProcessPaintApi {
             pipeline_id,
             epoch,
         }) {
-            warn!("Error updating epoch for pipeline: {error:?}");
+            log_paint_send_error("Error updating epoch for pipeline", &error);
         }
     }
 
@@ -483,11 +505,12 @@ impl CrossProcessPaintApi {
             display_list_info_receiver,
             display_list_data_receiver,
         }) {
-            warn!("Error sending display list: {}", e);
+            log_paint_send_error("Error sending display list", &e);
+            return;
         }
 
         if let Err(error) = display_list_info_sender.send(display_list_info.clone()) {
-            warn!("Error sending display list info: {error}. Not sending the rest");
+            log_paint_send_error("Error sending display list info. Not sending the rest", &error);
             return;
         }
         let display_list_data = SerializableDisplayListPayload {
@@ -496,14 +519,14 @@ impl CrossProcessPaintApi {
         };
 
         if let Err(error) = display_list_data_sender.send(display_list_data) {
-            warn!("Error sending display list: {error}");
+            log_paint_send_error("Error sending display list", &error);
         }
     }
 
     /// Ask the Servo renderer to generate a new frame after having new display lists.
     pub fn generate_frame(&self, painter_ids: Vec<PainterId>) {
         if let Err(error) = self.0.send(PaintMessage::GenerateFrame(painter_ids)) {
-            warn!("Error generating frame: {error}");
+            log_paint_send_error("Error generating frame", &error);
         }
     }
 
@@ -524,7 +547,7 @@ impl CrossProcessPaintApi {
             webview_id,
             pipeline_id,
         )) {
-            warn!("Could not send image keys to Paint {}", e);
+            log_paint_send_error("Could not send image keys to Paint", &e);
         }
     }
 
@@ -577,7 +600,7 @@ impl CrossProcessPaintApi {
         if total_fds <= SAFE_MAX_IPC_FDS {
             if let Err(e) = self.0.send(PaintMessage::UpdateImages(painter_id, updates)) {
                 release_raw_image_update_bytes(reserved_bytes);
-                warn!("error sending image updates: {}", e);
+                log_paint_send_error("error sending image updates", &e);
             }
             return;
         }
@@ -602,7 +625,7 @@ impl CrossProcessPaintApi {
                     }
                 }
                 release_raw_image_update_bytes(unsent_bytes);
-                warn!("error sending chunked image updates: {}", e);
+                log_paint_send_error("error sending chunked image updates", &e);
                 return;
             }
         }
@@ -657,7 +680,7 @@ impl CrossProcessPaintApi {
                 painter_id, webview_id, updates, ack,
             )) {
                 release_raw_image_update_bytes(reserved_bytes);
-                warn!("error sending video image updates: {}", e);
+                log_paint_send_error("error sending video image updates", &e);
                 return false;
             }
             return dropped_bytes == 0;
@@ -691,7 +714,7 @@ impl CrossProcessPaintApi {
                     }
                 }
                 release_raw_image_update_bytes(unsent_bytes);
-                warn!("error sending chunked video image updates: {}", e);
+                log_paint_send_error("error sending chunked video image updates", &e);
                 return false;
             }
         }

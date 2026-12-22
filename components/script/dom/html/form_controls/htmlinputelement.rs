@@ -19,6 +19,8 @@ use js::rust::wrappers2::{
 use js::rust::{HandleObject, MutableHandleObject, MutableHandleValue};
 use num_traits::ToPrimitive;
 use script_bindings::cell::{DomRefCell, Ref};
+use script_bindings::codegen::GenericBindings::DocumentBinding::DocumentMethods;
+use script_bindings::codegen::GenericBindings::DocumentFragmentBinding::DocumentFragmentMethods;
 use script_bindings::codegen::GenericBindings::SelectionBinding::SelectionMethods;
 use script_bindings::domstring::{TracedDOMString, parse_floating_point_number};
 use servo_base::generic_channel::GenericSender;
@@ -46,6 +48,7 @@ use crate::dom::bindings::root::{Dom, DomRoot, LayoutDom, MutNullableDom};
 use crate::dom::bindings::str::{DOMString, USVString};
 use crate::dom::bindings::utils::to_frozen_array;
 use crate::dom::document::Document;
+use crate::dom::documentfragment::DocumentFragment;
 use crate::dom::document_embedder_controls::ControlElement;
 use crate::dom::element::attributes::storage::AttrRef;
 use crate::dom::element::{AttributeMutation, Element};
@@ -61,7 +64,7 @@ use crate::dom::html::form_controls::input_type::{
 use crate::dom::html::form_controls::text_control::TextControlElement;
 use crate::dom::html::form_controls::text_input::{KeyReaction, Lines, TextInput};
 use crate::dom::html::htmldatalistelement::HTMLDataListElement;
-use crate::dom::html::htmlelement::HTMLElement;
+use crate::dom::html::htmlelement::{HTMLElement, PopoverState};
 use crate::dom::html::htmlformelement::{
     FormControl, FormDatum, FormDatumValue, FormSubmitterElement, HTMLFormElement, SubmittedFrom,
 };
@@ -136,6 +139,7 @@ pub(crate) struct HTMLInputElement {
 
     /// <https://w3c.github.io/selection-api/#dfn-has-scheduled-selectionchange-event>
     has_scheduled_selectionchange_event: Cell<bool>,
+    explicit_popover_target_element: MutNullableDom<Element>,
 }
 
 #[derive(JSTraceable)]
@@ -194,6 +198,7 @@ impl HTMLInputElement {
             validity_state: Default::default(),
             pending_webdriver_response: Default::default(),
             has_scheduled_selectionchange_event: Default::default(),
+            explicit_popover_target_element: Default::default(),
         }
     }
 
@@ -1648,6 +1653,48 @@ impl HTMLInputElementMethods<crate::DomTypeHolder> for HTMLInputElement {
         Ok(())
     }
 
+    /// <https://html.spec.whatwg.org/multipage/#dom-popovertargetelement>
+    fn GetPopoverTargetElement(&self, cx: &mut JSContext) -> Option<DomRoot<Element>> {
+        self.popover_target_element(cx)
+    }
+
+    /// <https://html.spec.whatwg.org/multipage/#dom-popovertargetelement>
+    fn SetPopoverTargetElement(&self, cx: &mut JSContext, value: Option<&Element>) {
+        let attr_name = LocalName::from("popovertarget");
+        match value {
+            Some(target) => {
+                self.upcast::<Element>()
+                    .set_string_attribute(cx, &attr_name, DOMString::new());
+                self.explicit_popover_target_element.set(Some(target));
+            },
+            None => {
+                self.explicit_popover_target_element.set(None);
+                self.upcast::<Element>()
+                    .remove_attribute(cx, &ns!(), &attr_name);
+            },
+        }
+    }
+
+    /// <https://html.spec.whatwg.org/multipage/#dom-popovertargetaction>
+    fn PopoverTargetAction(&self) -> DOMString {
+        let action = self
+            .upcast::<Element>()
+            .get_string_attribute(&LocalName::from("popovertargetaction"));
+        if action.eq_ignore_ascii_case("show") {
+            DOMString::from_static("show")
+        } else if action.eq_ignore_ascii_case("hide") {
+            DOMString::from_static("hide")
+        } else {
+            DOMString::from_static("toggle")
+        }
+    }
+
+    /// <https://html.spec.whatwg.org/multipage/#dom-popovertargetaction>
+    fn SetPopoverTargetAction(&self, cx: &mut JSContext, value: DOMString) {
+        self.upcast::<Element>()
+            .set_string_attribute(cx, &LocalName::from("popovertargetaction"), value);
+    }
+
     /// Select the files based on filepaths passed in, enabled by
     /// `dom_testing_html_input_element_select_files_enabled`, used for test purpose.
     fn SelectFiles(&self, cx: &mut JSContext, paths: Vec<DOMString>) {
@@ -2488,6 +2535,9 @@ impl VirtualMethods for HTMLInputElement {
             local_name!("form") => {
                 self.form_attribute_mutated(cx, mutation);
             },
+            ref name if *attr.namespace() == ns!() && &**name == "popovertarget" => {
+                self.explicit_popover_target_element.set(None);
+            },
             _ => {
                 self.input_type()
                     .as_specific()
@@ -2838,11 +2888,91 @@ impl Activatable for HTMLInputElement {
 
         // Step 3. If element has a form owner and element's type attribute
         // is not in the Button state, then return.
-        // TODO
+        if self.form_owner().is_some() && !matches!(*self.input_type(), InputType::Button(_)) {
+            return;
+        }
 
         // Step 4. Run the popover target attribute activation behavior
         // given element and event's target.
-        // TODO
+        self.popover_target_attribute_activation_behavior(cx);
+    }
+}
+
+impl HTMLInputElement {
+    fn supports_popover_target(&self) -> bool {
+        matches!(
+            *self.input_type(),
+            InputType::Button(_) |
+                InputType::Submit(_) |
+                InputType::Reset(_) |
+                InputType::Image(_)
+        )
+    }
+
+    /// <https://html.spec.whatwg.org/multipage/#popover-target-element>
+    pub(crate) fn popover_target_element(&self, cx: &mut JSContext) -> Option<DomRoot<Element>> {
+        if !self.supports_popover_target() {
+            return None;
+        }
+        let attr_name = LocalName::from("popovertarget");
+        if !self.upcast::<Element>().has_attribute(&attr_name) {
+            return None;
+        }
+        if let Some(explicit) = self.explicit_popover_target_element.get() {
+            let explicit_root = explicit
+                .upcast::<Node>()
+                .GetRootNode(&GetRootNodeOptions::empty());
+            if self
+                .upcast::<Node>()
+                .inclusive_ancestors(ShadowIncluding::Yes)
+                .any(|ancestor| &*ancestor == &*explicit_root)
+            {
+                return Some(explicit);
+            }
+            return None;
+        }
+        let target_id = self
+            .upcast::<Element>()
+            .get_attribute_string_value(&attr_name)?
+            .into();
+        let root_node = self
+            .upcast::<Node>()
+            .GetRootNode(&GetRootNodeOptions::empty());
+        if let Some(document) = root_node.downcast::<Document>() {
+            document.GetElementById(cx, target_id)
+        } else if let Some(document_fragment) = root_node.downcast::<DocumentFragment>() {
+            document_fragment.GetElementById(cx, target_id)
+        } else {
+            None
+        }
+    }
+
+    /// <https://html.spec.whatwg.org/multipage/#popover-target-attribute-activation-behavior>
+    fn popover_target_attribute_activation_behavior(&self, cx: &mut JSContext) {
+        let Some(popover_el) = self.popover_target_element(cx) else {
+            return;
+        };
+        let Some(popover) = popover_el.downcast::<HTMLElement>() else {
+            return;
+        };
+        if popover.popover_state() == PopoverState::None {
+            return;
+        }
+
+        let action = self.PopoverTargetAction();
+        if &*action == "show" {
+            if !popover.is_popover_open() {
+                let _ = popover.show_popover(cx, Some(self.upcast()), false);
+            }
+        } else if &*action == "hide" {
+            if popover.is_popover_open() {
+                let _ = popover.hide_popover(cx, true, true, false);
+            }
+        } else if popover.is_popover_open() {
+            let _ = popover.hide_popover(cx, true, true, false);
+        } else {
+            let _ = popover.show_popover(cx, Some(self.upcast()), false);
+        }
     }
 }
 

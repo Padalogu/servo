@@ -34,13 +34,11 @@ struct DroppableGPUComputePassEncoder {
 
 impl Drop for DroppableGPUComputePassEncoder {
     fn drop(&mut self) {
-        if let Err(e) = self
-            .channel
-            .0
-            .send(WebGPURequest::DropComputePass(self.compute_pass.0))
-        {
-            warn!("Failed to send WebGPURequest::DropComputePass with {e:?}");
-        }
+        crate::send_teardown_request(
+            &self.channel,
+            WebGPURequest::DropComputePass(self.compute_pass.0),
+            "WebGPURequest::DropComputePass",
+        );
     }
 }
 

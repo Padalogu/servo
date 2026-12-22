@@ -43,14 +43,11 @@ struct DroppableGPURenderBundleEncoder {
 
 impl Drop for DroppableGPURenderBundleEncoder {
     fn drop(&mut self) {
-        if let Err(error) = self.channel.0.send(WebGPURequest::DropRenderBundleEncoder(
-            self.render_bundle_encoder.0,
-        )) {
-            warn!(
-                "Failed to send WebGPURequest::DropRenderBundleEncoder({:?}) ({error})",
-                self.render_bundle_encoder.0
-            );
-        }
+        crate::send_teardown_request(
+            &self.channel,
+            WebGPURequest::DropRenderBundleEncoder(self.render_bundle_encoder.0),
+            "WebGPURequest::DropRenderBundleEncoder",
+        );
     }
 }
 

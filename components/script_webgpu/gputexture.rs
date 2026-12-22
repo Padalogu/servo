@@ -6,7 +6,6 @@ use std::string::String;
 
 use dom_struct::dom_struct;
 use js::context::{JSContext, NoGC};
-use log::warn;
 use malloc_size_of_derive::MallocSizeOf;
 use script_bindings::DomTypes;
 use script_bindings::cell::DomRefCell;
@@ -40,16 +39,11 @@ struct DroppableGPUTexture {
 
 impl Drop for DroppableGPUTexture {
     fn drop(&mut self) {
-        if let Err(e) = self
-            .channel
-            .0
-            .send(WebGPURequest::DropTexture(self.texture.0))
-        {
-            warn!(
-                "Failed to send WebGPURequest::DropTexture({:?}) ({})",
-                self.texture.0, e
-            );
-        };
+        crate::send_teardown_request(
+            &self.channel,
+            WebGPURequest::DropTexture(self.texture.0),
+            "WebGPURequest::DropTexture",
+        );
     }
 }
 
@@ -287,18 +281,11 @@ where
 
     /// <https://gpuweb.github.io/gpuweb/#dom-gputexture-destroy>
     fn Destroy(&self) {
-        if let Err(e) = self
-            .droppable
-            .channel
-            .0
-            .send(WebGPURequest::DestroyTexture(self.id().0))
-        {
-            warn!(
-                "Failed to send WebGPURequest::DestroyTexture({:?}) ({})",
-                self.id().0,
-                e
-            );
-        };
+        crate::send_teardown_request(
+            &self.droppable.channel,
+            WebGPURequest::DestroyTexture(self.id().0),
+            "WebGPURequest::DestroyTexture",
+        );
     }
 
     /// <https://gpuweb.github.io/gpuweb/#dom-gputexture-width>

@@ -41,13 +41,11 @@ struct DroppableGPURenderPassEncoder {
 
 impl Drop for DroppableGPURenderPassEncoder {
     fn drop(&mut self) {
-        if let Err(e) = self
-            .channel
-            .0
-            .send(WebGPURequest::DropRenderPass(self.render_pass.0))
-        {
-            warn!("Failed to send WebGPURequest::DropRenderPass with {e:?}");
-        }
+        crate::send_teardown_request(
+            &self.channel,
+            WebGPURequest::DropRenderPass(self.render_pass.0),
+            "WebGPURequest::DropRenderPass",
+        );
     }
 }
 #[dom_struct]

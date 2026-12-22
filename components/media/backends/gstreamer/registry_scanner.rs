@@ -106,13 +106,19 @@ impl GStreamerRegistryScanner {
             self.supported_codecs.insert("x-vorbis");
         }
 
-        if has_element_for_media_type(&demux_factories, "video/x-matroska") {
-            let is_vp8_decoder_available =
-                has_element_for_media_type(&video_decoder_factories, "video/x-vp8");
-            let is_vp9_decoder_available =
-                has_element_for_media_type(&video_decoder_factories, "video/x-vp9");
+        let is_vp8_decoder_available =
+            has_element_for_media_type(&video_decoder_factories, "video/x-vp8");
+        let is_vp9_decoder_available =
+            has_element_for_media_type(&video_decoder_factories, "video/x-vp9");
+        let is_av1_decoder_available =
+            has_element_for_media_type(&video_decoder_factories, "video/x-av1");
+        let is_matroska_supported =
+            has_element_for_media_type(&demux_factories, "video/x-matroska");
+        let is_qtdemux_supported =
+            has_element_for_media_type(&demux_factories, "video/quicktime");
 
-            if is_vp8_decoder_available || is_vp9_decoder_available {
+        if is_matroska_supported {
+            if is_vp8_decoder_available || is_vp9_decoder_available || is_av1_decoder_available {
                 self.supported_mime_types.insert("video/webm");
             }
 
@@ -124,14 +130,14 @@ impl GStreamerRegistryScanner {
                 self.register_vp9_codecs();
             }
 
-            if is_opus_supported {
+            if is_opus_supported || is_vorbis_supported {
                 self.supported_mime_types.insert("audio/webm");
             }
         }
 
         let is_h264_decoder_available = has_element_for_media_type(
             &video_decoder_factories,
-            "video/x-h264, profile=(string){ constrained-baseline, baseline, high }",
+            "video/x-h264, profile=(string){ constrained-baseline, baseline, main, high }",
         );
         if is_h264_decoder_available &&
             has_element_for_media_type(&video_parser_factories, "video/x-h264")
@@ -141,6 +147,11 @@ impl GStreamerRegistryScanner {
             self.supported_codecs.insert("x-h264");
             self.supported_codecs.insert("avc*");
             self.supported_codecs.insert("mp4v*");
+        } else if is_qtdemux_supported && (is_vp9_decoder_available || is_av1_decoder_available) {
+            self.supported_mime_types.insert("video/mp4");
+            if is_vp9_decoder_available {
+                self.register_vp9_codecs();
+            }
         }
 
         if has_element_for_media_type(&audio_decoder_factories, "audio/midi") {
@@ -244,8 +255,6 @@ impl GStreamerRegistryScanner {
             self.supported_mime_types.insert("audio/x-mpeg");
         }
 
-        let is_matroska_supported =
-            has_element_for_media_type(&demux_factories, "video/x-matroska");
         if is_matroska_supported {
             self.supported_mime_types.insert("video/x-matroska");
 
@@ -255,7 +264,7 @@ impl GStreamerRegistryScanner {
         }
 
         if (is_matroska_supported || self.is_container_type_supported("video/mp4")) &&
-            has_element_for_media_type(&video_decoder_factories, "video/x-av1")
+            is_av1_decoder_available
         {
             self.supported_codecs.insert("av01*");
         }

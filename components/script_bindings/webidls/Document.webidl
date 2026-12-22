@@ -208,6 +208,12 @@ partial interface Document {
   attribute EventHandler onfullscreenerror;
 };
 
+// https://w3c.github.io/picture-in-picture/#document-extensions
+partial interface Document {
+  readonly attribute boolean pictureInPictureEnabled;
+  [NewObject] Promise<undefined> exitPictureInPicture();
+};
+
 Document includes DocumentOrShadowRoot;
 
 // https://drafts.csswg.org/cssom-view/#extensions-to-the-document-interface

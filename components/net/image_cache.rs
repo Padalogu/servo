@@ -2029,6 +2029,9 @@ impl ImageCache for ImageCacheImpl {
                     .is_some_and(|&latest| my_seq < latest) ||
                     !guard.vector_images.contains_key(&image_id);
                 if is_superseded {
+                    debug!(
+                        "Superseded SVG rasterization task image_id={image_id:?} svg_id={svg_id:?} seq={my_seq} size={requested_size:?}"
+                    );
                     guard
                         .svg_rasterization_task_store
                         .remove_being_rasterized(image_id, requested_size);
@@ -2123,6 +2126,16 @@ impl ImageCache for ImageCacheImpl {
 
             match resvg_result {
                 Ok(rasterized_image) => {
+                    if log::log_enabled!(log::Level::Debug) {
+                        let non_zero_alpha = rasterized_image
+                            .bytes
+                            .chunks_exact(4)
+                            .filter(|px| px[3] > 0)
+                            .count();
+                        debug!(
+                            "Rasterized SVG image_id={image_id:?} svg_id={svg_id:?} size={requested_size:?} tree={tree_size:?} non_zero_alpha={non_zero_alpha}"
+                        );
+                    }
                     let mut store = store.lock();
                     store.load_image_with_keycache(PendingKey::Svg((
                         image_id,
@@ -2501,6 +2514,111 @@ impl ImageCache for ImageCacheImpl {
                 .and_then(|load| load.compressed_source.clone())?
         };
         load_from_memory(&source.bytes, source.cors_status).map(Arc::new)
+    }
+
+    fn rasterize_vector_image_sync(
+        &self,
+        image_id: PendingImageId,
+        requested_size: DeviceIntSize,
+    ) -> Option<RasterImage> {
+        let (svg_tree, cors_status, tinyskia_requested_size) = {
+            let mut store = self.store.lock();
+            let vector_image = store.vector_images.get(&image_id)?.clone();
+            let svg_tree = vector_image.svg_tree?;
+
+            let natural_size = svg_tree.size().to_int_size();
+            let natural_tinyskia_size = {
+                let width = natural_size.width().min(MAX_SVG_PIXMAP_DIMENSION);
+                let height = natural_size.height().min(MAX_SVG_PIXMAP_DIMENSION);
+                tiny_skia::IntSize::from_wh(width, height)
+            };
+            let tinyskia_requested_size = {
+                let width = requested_size
+                    .width
+                    .try_into()
+                    .unwrap_or(0)
+                    .min(MAX_SVG_PIXMAP_DIMENSION);
+                let height = requested_size
+                    .height
+                    .try_into()
+                    .unwrap_or(0)
+                    .min(MAX_SVG_PIXMAP_DIMENSION);
+                tiny_skia::IntSize::from_wh(width, height).or(natural_tinyskia_size)?
+            };
+            natural_tinyskia_size?;
+
+            let next_seq = store.lru_seq_counter.wrapping_add(1);
+            let cache_key_size = DeviceIntSize::new(
+                tinyskia_requested_size.width() as i32,
+                tinyskia_requested_size.height() as i32,
+            );
+            if let Some(entry) = store
+                .rasterized_vector_images
+                .get_mut(&(image_id, cache_key_size))
+                && let Some(result) = entry.result.as_ref()
+            {
+                entry.last_used_seq = next_seq;
+                let image = result.clone();
+                store.lru_seq_counter = next_seq;
+                return Some(image);
+            }
+
+            (svg_tree, vector_image.cors_status, tinyskia_requested_size)
+        };
+
+        let tree_size = svg_tree.size();
+        if tree_size.width() <= 0.0 || tree_size.height() <= 0.0 {
+            return None;
+        }
+        let transform = tiny_skia::Transform::from_scale(
+            tinyskia_requested_size.width() as f32 / tree_size.width(),
+            tinyskia_requested_size.height() as f32 / tree_size.height(),
+        );
+        let mut pixmap = tiny_skia::Pixmap::new(
+            tinyskia_requested_size.width(),
+            tinyskia_requested_size.height(),
+        )?;
+
+        SUPPRESS_ABORT_IN_PANIC_HOOK.set(true);
+        let resvg_result = std::panic::catch_unwind(AssertUnwindSafe(|| {
+            resvg::render(&svg_tree, transform, &mut pixmap.as_mut());
+
+            let bytes = pixmap.take();
+            let frame = ImageFrame {
+                delay: None,
+                byte_range: 0..bytes.len(),
+                width: tinyskia_requested_size.width(),
+                height: tinyskia_requested_size.height(),
+            };
+
+            RasterImage {
+                metadata: ImageMetadata {
+                    width: tinyskia_requested_size.width(),
+                    height: tinyskia_requested_size.height(),
+                },
+                format: PixelFormat::RGBA8,
+                frames: vec![frame],
+                bytes: Arc::new(bytes),
+                id: None,
+                cors_status,
+                load_time: None,
+                is_opaque: false,
+                loop_count: None,
+                color_space: SnapshotColorSpace::Srgb,
+            }
+        }));
+        SUPPRESS_ABORT_IN_PANIC_HOOK.set(false);
+
+        match resvg_result {
+            Ok(raster_image) => Some(raster_image),
+            Err(_) => {
+                warn!(
+                    "resvg panicked while synchronously rasterizing SVG image {image_id:?} at {:?}",
+                    tinyskia_requested_size
+                );
+                None
+            },
+        }
     }
 
     fn get_broken_image_icon(&self) -> Option<Arc<RasterImage>> {

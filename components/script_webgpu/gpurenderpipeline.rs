@@ -37,16 +37,11 @@ struct DroppableGPURenderPipeline {
 
 impl Drop for DroppableGPURenderPipeline {
     fn drop(&mut self) {
-        if let Err(e) = self
-            .channel
-            .0
-            .send(WebGPURequest::DropRenderPipeline(self.render_pipeline.0))
-        {
-            warn!(
-                "Failed to send WebGPURequest::DropRenderPipeline({:?}) ({})",
-                self.render_pipeline.0, e
-            );
-        };
+        crate::send_teardown_request(
+            &self.channel,
+            WebGPURequest::DropRenderPipeline(self.render_pipeline.0),
+            "WebGPURequest::DropRenderPipeline",
+        );
     }
 }
 

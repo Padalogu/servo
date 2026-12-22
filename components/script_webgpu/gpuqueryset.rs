@@ -31,16 +31,11 @@ struct DroppableGPUQuerySet {
 
 impl Drop for DroppableGPUQuerySet {
     fn drop(&mut self) {
-        if let Err(error) = self
-            .channel
-            .0
-            .send(WebGPURequest::DropQuerySet(self.query_set.0))
-        {
-            warn!(
-                "Failed to send WebGPURequest::DropQuerySet({:?}) ({error})",
-                self.query_set.0
-            );
-        }
+        crate::send_teardown_request(
+            &self.channel,
+            WebGPURequest::DropQuerySet(self.query_set.0),
+            "WebGPURequest::DropQuerySet",
+        );
     }
 }
 
@@ -156,17 +151,11 @@ where
     /// <https://gpuweb.github.io/gpuweb/#dom-gpuqueryset-destroy>
     fn Destroy(&self) {
         // 1. Issue the subsequent steps on the device timeline.
-        if let Err(error) = self
-            .droppable
-            .channel
-            .0
-            .send(WebGPURequest::DestroyQuerySet(self.id().0))
-        {
-            warn!(
-                "Failed to send WebGPURequest::DestroyQuerySet({:?}) ({error})",
-                self.id().0
-            );
-        }
+        crate::send_teardown_request(
+            &self.droppable.channel,
+            WebGPURequest::DestroyQuerySet(self.id().0),
+            "WebGPURequest::DestroyQuerySet",
+        );
     }
 
     /// <https://gpuweb.github.io/gpuweb/#dom-gpuobjectbase-label>

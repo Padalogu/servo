@@ -1405,9 +1405,9 @@ impl ScrollTreeNode {
         }
 
         for child_id in &self.children {
-            scroll_tree
-                .get_node(*child_id)
-                .invalidate_cached_transforms(scroll_tree, invalid);
+            if let Some(child_node) = scroll_tree.get_node_checked(*child_id) {
+                child_node.invalidate_cached_transforms(scroll_tree, invalid);
+            }
         }
     }
 }
@@ -1462,9 +1462,19 @@ impl ScrollTree {
         &mut self.nodes[id.index]
     }
 
+    /// Get a checked mutable reference to the node with the given index.
+    pub fn get_node_mut_checked(&mut self, id: ScrollTreeNodeId) -> Option<&mut ScrollTreeNode> {
+        self.nodes.get_mut(id.index)
+    }
+
     /// Get an immutable reference to the node with the given index.
     pub fn get_node(&self, id: ScrollTreeNodeId) -> &ScrollTreeNode {
         &self.nodes[id.index]
+    }
+
+    /// Get a checked immutable reference to the node with the given index.
+    pub fn get_node_checked(&self, id: ScrollTreeNodeId) -> Option<&ScrollTreeNode> {
+        self.nodes.get(id.index)
     }
 
     /// Get the WebRender [`SpatialId`] for the given [`ScrollNodeId`]. This will
@@ -1480,7 +1490,7 @@ impl ScrollTree {
         context: ScrollType,
     ) -> Option<(ExternalScrollId, LayoutVector2D)> {
         let parent = {
-            let node = &mut self.get_node_mut(scroll_node_id);
+            let node = self.get_node_mut_checked(scroll_node_id)?;
             let result = node.scroll(scroll_location, context);
             if result.is_some() {
                 return result;
@@ -1532,7 +1542,7 @@ impl ScrollTree {
         delta: LayoutVector2D,
         context: ScrollType,
     ) -> Option<ScrollDeltaPreview> {
-        let node = self.get_node(scroll_node_id);
+        let node = self.get_node_checked(scroll_node_id)?;
         if let SpatialTreeNodeInfo::Scroll(ref info) = node.info &&
             let Some(preview) = info.preview_delta_scroll(delta, context)
         {
@@ -1764,7 +1774,14 @@ impl ScrollTree {
     pub fn reference_frame_offset(&self, node_id: ScrollTreeNodeId) -> LayoutPoint {
         let mut maybe_node_id = Some(node_id);
         while let Some(node_id) = maybe_node_id {
-            let node = self.get_node(node_id);
+            let Some(node) = self.get_node_checked(node_id) else {
+                log::debug!(
+                    "ScrollTree::reference_frame_offset: stale ScrollTreeNodeId {:?} (len={})",
+                    node_id,
+                    self.nodes.len()
+                );
+                break;
+            };
             if let SpatialTreeNodeInfo::ReferenceFrame(reference_frame) = &node.info {
                 return reference_frame.frame_origin_for_query;
             }
@@ -1785,7 +1802,17 @@ impl ScrollTree {
         &self,
         node_id: ScrollTreeNodeId,
     ) -> ScrollTreeNodeTransformationCache {
-        let node = self.get_node(node_id);
+        let Some(node) = self.get_node_checked(node_id) else {
+            log::debug!(
+                "ScrollTree::cumulative_node_transform: stale ScrollTreeNodeId {:?} (len={})",
+                node_id,
+                self.nodes.len()
+            );
+            return ScrollTreeNodeTransformationCache {
+                root_to_node_transform: Some(FastLayoutTransform::identity()),
+                ..Default::default()
+            };
+        };
         if let Some(cached_transforms) = node.transformation_cache.get() {
             return cached_transforms;
         }

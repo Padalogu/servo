@@ -2,7 +2,7 @@
  * License, v. 2.0. If a copy of the MPL was not distributed with this
  * file, You can obtain one at https://mozilla.org/MPL/2.0/. */
 
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
 use std::collections::VecDeque;
 use std::sync::atomic::{AtomicBool, Ordering};
 
@@ -18,18 +18,22 @@ use js::context::{JSContext, NoGC};
 use js::rust::HandleObject;
 use layout_api::{SVGElementData, TrustedNodeAddress};
 use net_traits::image_cache::ImageCacheResult;
-use net_traits::request::RequestId;
+use net_traits::request::{CorsSettings, Destination, RequestId};
 use net_traits::{
-    FetchMetadata, FetchResponseMsg, Metadata, ResourceFetchTiming, ResourceTimingType,
+    FetchMetadata, FetchResponseMsg, FilteredMetadata, Metadata, NetworkError,
+    ResourceFetchTiming, ResourceTimingType,
 };
 use rustc_hash::{FxHashMap, FxHashSet};
 use script_bindings::num::Finite;
+use script_traits::DocumentActivity;
 use servo_arc::Arc as ServoArc;
+use servo_base::id::PipelineId;
 use servo_canvas_traits::canvas::Path;
 use servo_url::ServoUrl;
 use style::attr::AttrValue;
 use style::color::AbsoluteColor;
 use style::custom_properties;
+use style::dom::OpaqueNode;
 use style::parser::ParserContext;
 use style::properties::{
     ComputedValues, LonghandId, PropertyDeclarationId, parse_style_attribute,
@@ -57,33 +61,689 @@ use uuid::Uuid;
 use xml5ever::serialize::TraversalScope;
 
 use crate::dom::bindings::codegen::Bindings::DOMMatrixBinding::DOMMatrix2DInit;
-use crate::dom::bindings::codegen::Bindings::DocumentBinding::DocumentMethods;
+use crate::dom::bindings::codegen::Bindings::DocumentBinding::{
+    DocumentMethods, DocumentReadyState,
+};
 use crate::dom::bindings::codegen::Bindings::DocumentFragmentBinding::DocumentFragmentMethods;
 use crate::dom::bindings::codegen::Bindings::NodeBinding::NodeMethods;
 use crate::dom::bindings::codegen::Bindings::SVGSVGElementBinding::SVGSVGElementMethods;
 use crate::dom::bindings::error::Fallible;
 use crate::dom::bindings::inheritance::Castable;
+use crate::dom::bindings::refcounted::Trusted;
 use crate::dom::bindings::reflector::DomGlobal;
 use crate::dom::bindings::root::{DomRoot, LayoutDom};
 use crate::dom::bindings::str::DOMString;
-use crate::dom::document::Document;
+use crate::dom::csp::{GlobalCspReporting, Violation};
+use crate::dom::document::{Document, HasBrowsingContext, IsHTMLDocument};
 use crate::dom::documentfragment::DocumentFragment;
 use crate::dom::dommatrixreadonly::dommatrix2dinit_to_matrix;
 use crate::dom::element::attributes::storage::AttrRef;
-use crate::dom::element::{AttributeMutation, CustomElementCreationMode, Element, ElementCreator};
+use crate::dom::element::{
+    AttributeMutation, CustomElementCreationMode, Element, ElementCreator, cors_setting_for_element,
+};
+use crate::dom::globalscope::GlobalScope;
 use crate::dom::iterators::ShadowIncluding;
 use crate::dom::node::virtualmethods::VirtualMethods;
 use crate::dom::node::{
     BindContext, ChildrenMutation, CloneChildrenFlag, Node, NodeDamage, NodeTraits, UnbindContext,
 };
+use crate::dom::performance::performanceresourcetiming::InitiatorType;
+use crate::dom::servoparser::ServoParser;
+use crate::dom::svg::svgelement::SVGElement;
 use crate::dom::svg::svggeometryelement::{SVGGeometryElement, parse_svg_path_length_attr};
 use crate::dom::svg::svggraphicselement::{SVGGraphicsElement, parse_view_box};
 use crate::dom::svg::svgtransform::SVGTransform;
 use crate::dom::svg::svgtransformlist::parse_transform_attribute;
+use crate::event_loop::document_loader::DocumentLoader;
 use crate::event_loop::script_thread::SharedRwLocks;
+use crate::fetch::fetch::{RequestWithGlobalScope, create_a_potential_cors_request};
+use crate::fetch::network_listener::{self, FetchResponseListener, ResourceTimingListener};
 
 const RETAINED_SERIALIZED_URLS_CAP: usize = 2;
 const LARGE_SVG_DATA_URL_THRESHOLD_BYTES: usize = 64 * 1024;
+const MAX_EXTERNAL_SVG_SPRITES_PER_THREAD: usize = 64;
+const MAX_EXTERNAL_SVG_SPRITE_BYTES: usize = 4 * 1024 * 1024;
+const MAX_EXTERNAL_SPRITE_AUX_DEFS: usize = 16;
+const MAX_EXTERNAL_SVG_IMAGES_PER_THREAD: usize = 128;
+const MAX_EXTERNAL_SVG_IMAGE_BYTES: usize = 8 * 1024 * 1024;
+const MAX_EXTERNAL_SVG_IMAGES_TOTAL_BYTES: usize = 32 * 1024 * 1024;
+
+enum ExternalSvgSpriteState {
+    Loading {
+        waiters: Vec<(OpaqueNode, Trusted<SVGSVGElement>)>,
+    },
+    Loaded {
+        elements_by_id: FxHashMap<String, String>,
+    },
+    Failed,
+}
+
+enum ExternalSpriteLookup {
+    Hit(String),
+    MissingId,
+    Loading,
+    StartFetch,
+    Failed,
+}
+
+thread_local! {
+    static EXTERNAL_SVG_SPRITE_CACHE: RefCell<FxHashMap<(PipelineId, ServoUrl), ExternalSvgSpriteState>> =
+        RefCell::new(FxHashMap::default());
+    static EXTERNAL_SVG_SPRITE_ORDER: RefCell<VecDeque<(PipelineId, ServoUrl)>> =
+        const { RefCell::new(VecDeque::new()) };
+}
+
+fn lookup_or_register_external_svg_sprite(
+    pipeline_id: PipelineId,
+    sprite_url: &ServoUrl,
+    target_id: &str,
+    waiter: &SVGSVGElement,
+) -> ExternalSpriteLookup {
+    let key = (pipeline_id, sprite_url.clone());
+    EXTERNAL_SVG_SPRITE_CACHE.with(|cache_cell| {
+        let mut cache = cache_cell.borrow_mut();
+        match cache.get_mut(&key) {
+            Some(ExternalSvgSpriteState::Loaded { elements_by_id }) => {
+                match elements_by_id.get(target_id) {
+                    Some(xml) => ExternalSpriteLookup::Hit(xml.clone()),
+                    None => ExternalSpriteLookup::MissingId,
+                }
+            },
+            Some(ExternalSvgSpriteState::Loading { waiters }) => {
+                let opaque = waiter.upcast::<Node>().to_opaque();
+                if !waiters.iter().any(|(existing, _)| *existing == opaque) {
+                    waiters.push((opaque, Trusted::new(waiter)));
+                }
+                ExternalSpriteLookup::Loading
+            },
+            Some(ExternalSvgSpriteState::Failed) => ExternalSpriteLookup::Failed,
+            None => {
+                EXTERNAL_SVG_SPRITE_ORDER.with(|order_cell| {
+                    let mut order = order_cell.borrow_mut();
+                    while order.len() >= MAX_EXTERNAL_SVG_SPRITES_PER_THREAD {
+                        if let Some(oldest) = order.pop_front() {
+                            if !matches!(
+                                cache.get(&oldest),
+                                Some(ExternalSvgSpriteState::Loading { .. })
+                            ) {
+                                cache.remove(&oldest);
+                            }
+                        }
+                    }
+                    order.push_back(key.clone());
+                });
+                let opaque = waiter.upcast::<Node>().to_opaque();
+                cache.insert(
+                    key,
+                    ExternalSvgSpriteState::Loading {
+                        waiters: vec![(opaque, Trusted::new(waiter))],
+                    },
+                );
+                ExternalSpriteLookup::StartFetch
+            },
+        }
+    })
+}
+
+fn lookup_loaded_external_svg_sprite_id(
+    pipeline_id: PipelineId,
+    sprite_url: &ServoUrl,
+    target_id: &str,
+) -> Option<String> {
+    let key = (pipeline_id, sprite_url.clone());
+    EXTERNAL_SVG_SPRITE_CACHE.with(|cache_cell| {
+        let cache = cache_cell.borrow();
+        match cache.get(&key) {
+            Some(ExternalSvgSpriteState::Loaded { elements_by_id }) => {
+                elements_by_id.get(target_id).cloned()
+            },
+            _ => None,
+        }
+    })
+}
+
+fn parse_svg_xml_into_inactive_document(
+    cx: &mut JSContext,
+    host_doc: &Document,
+    url: &ServoUrl,
+    xml_source: &str,
+) -> DomRoot<Document> {
+    let loader = DocumentLoader::new(&host_doc.loader());
+    let sprite_doc = Document::new(
+        cx,
+        host_doc.window(),
+        HasBrowsingContext::No,
+        Some(url.clone()),
+        None,
+        host_doc.origin().clone(),
+        IsHTMLDocument::NonHTMLDocument,
+        "image/svg+xml".parse().ok(),
+        None,
+        DocumentActivity::Inactive,
+        loader,
+        None,
+        None,
+        false,
+        false,
+        Some(host_doc.insecure_requests_policy()),
+        host_doc.has_trustworthy_ancestor_or_current_origin(),
+        host_doc.custom_element_reaction_stack(),
+        host_doc.creation_sandboxing_flag_set(),
+        host_doc.pipeline_id(),
+        host_doc.image_cache(),
+    );
+    ServoParser::parse_xml_document(
+        cx,
+        &sprite_doc,
+        Some(DOMString::from(xml_source)),
+        url.clone(),
+        None,
+    );
+    sprite_doc.update_the_current_document_readiness(cx, DocumentReadyState::Complete);
+    sprite_doc
+}
+
+struct ExternalSvgSpriteFetchListener {
+    pipeline_id: PipelineId,
+    document: Trusted<Document>,
+    url: ServoUrl,
+    payload: Vec<u8>,
+    response_ok: bool,
+    too_large: bool,
+}
+
+impl FetchResponseListener for ExternalSvgSpriteFetchListener {
+    fn process_request_body(&mut self, _: &GlobalScope, _: RequestId) {}
+
+    fn process_response(
+        &mut self,
+        _: &mut JSContext,
+        _: &GlobalScope,
+        _: RequestId,
+        metadata: Result<FetchMetadata, NetworkError>,
+    ) {
+        let Ok(fetch_meta) = metadata else {
+            self.response_ok = false;
+            return;
+        };
+        if matches!(
+            fetch_meta,
+            FetchMetadata::Filtered {
+                filtered: FilteredMetadata::Opaque | FilteredMetadata::OpaqueRedirect(_),
+                ..
+            }
+        ) {
+            self.response_ok = false;
+            return;
+        }
+        let status = &fetch_meta.metadata().status;
+        self.response_ok = status.is_success() ||
+            (!matches!(self.url.scheme(), "http" | "https") && status.is_error());
+    }
+
+    fn process_response_chunk(
+        &mut self,
+        _: &mut JSContext,
+        _: &GlobalScope,
+        _: RequestId,
+        payload: Bytes,
+    ) {
+        if !self.response_ok || self.too_large {
+            return;
+        }
+        if self.payload.len().saturating_add(payload.len()) > MAX_EXTERNAL_SVG_SPRITE_BYTES {
+            self.too_large = true;
+            self.payload.clear();
+            return;
+        }
+        self.payload.extend_from_slice(&payload);
+    }
+
+    fn process_response_eof(
+        self,
+        cx: &mut JSContext,
+        global: &GlobalScope,
+        _: RequestId,
+        status: Result<(), NetworkError>,
+        timing: ResourceFetchTiming,
+    ) {
+        network_listener::submit_timing(cx, global, &self, &status, &timing);
+        let doc = self.document.root();
+        let next_state = if status.is_ok() &&
+            self.response_ok &&
+            !self.too_large &&
+            !self.payload.is_empty()
+        {
+            if let Ok(raw_text) = std::str::from_utf8(&self.payload) {
+                let text = raw_text.strip_prefix('\u{feff}').unwrap_or(raw_text);
+                let sprite_doc = parse_svg_xml_into_inactive_document(cx, &doc, &self.url, text);
+                let mut elements_by_id = FxHashMap::default();
+                for node in sprite_doc.upcast::<Node>().traverse_preorder(ShadowIncluding::No) {
+                    let Some(elem) = node.downcast::<Element>() else {
+                        continue;
+                    };
+                    if elem.local_name() == &local_name!("script") ||
+                        elem.local_name() == &local_name!("foreignObject")
+                    {
+                        continue;
+                    }
+                    if !elem.has_attribute(&local_name!("id")) {
+                        continue;
+                    }
+                    let id_attr = elem.get_string_attribute(&local_name!("id"));
+                    let trimmed = id_attr.str().trim().to_owned();
+                    if trimmed.is_empty() || elements_by_id.contains_key(&trimmed) {
+                        continue;
+                    }
+                    if let Ok(serialized) = node.xml_serialize(TraversalScope::IncludeNode) {
+                        elements_by_id.insert(trimmed, String::from(serialized));
+                    }
+                }
+                ExternalSvgSpriteState::Loaded { elements_by_id }
+            } else {
+                ExternalSvgSpriteState::Failed
+            }
+        } else {
+            ExternalSvgSpriteState::Failed
+        };
+
+        let is_loaded = matches!(next_state, ExternalSvgSpriteState::Loaded { .. });
+        let key = (self.pipeline_id, self.url.clone());
+        let waiters = EXTERNAL_SVG_SPRITE_CACHE.with(|cache_cell| {
+            let mut cache = cache_cell.borrow_mut();
+            match cache.insert(key, next_state) {
+                Some(ExternalSvgSpriteState::Loading { waiters }) => waiters,
+                _ => Vec::new(),
+            }
+        });
+
+        if is_loaded {
+            for (_, waiter) in waiters {
+                let svg = waiter.root();
+                if svg.upcast::<Node>().is_connected() {
+                    svg.force_dirty_for_reserialization(cx.no_gc());
+                    doc.note_pending_svg_dirty_node(svg.upcast::<SVGElement>());
+                }
+            }
+        }
+    }
+
+    fn process_csp_violations(
+        &mut self,
+        cx: &mut JSContext,
+        global: &GlobalScope,
+        _: RequestId,
+        violations: Vec<Violation>,
+    ) {
+        global.report_csp_violations(cx, violations, None, None);
+    }
+
+    fn should_invoke(&self) -> bool {
+        true
+    }
+}
+
+impl ResourceTimingListener for ExternalSvgSpriteFetchListener {
+    fn resource_timing_information(&self) -> (InitiatorType, ServoUrl) {
+        (InitiatorType::LocalName("use".into()), self.url.clone())
+    }
+}
+
+fn start_external_svg_sprite_fetch(document: &Document, sprite_url: ServoUrl) {
+    let is_same_origin = sprite_url.origin() == *document.origin().immutable();
+    let (cors_setting, same_origin_fallback) = if is_same_origin {
+        (None, Some(true))
+    } else {
+        (Some(CorsSettings::Anonymous), None)
+    };
+    let global = document.window().as_global_scope();
+    let request = create_a_potential_cors_request(
+        Some(document.webview_id()),
+        sprite_url.clone(),
+        Destination::Image,
+        cors_setting,
+        same_origin_fallback,
+        global.get_referrer(),
+    )
+    .with_global_scope(global);
+    let listener = ExternalSvgSpriteFetchListener {
+        pipeline_id: document.pipeline_id(),
+        document: Trusted::new(document),
+        url: sprite_url,
+        payload: Vec::new(),
+        response_ok: false,
+        too_large: false,
+    };
+    document.fetch_background(request, listener);
+}
+
+fn parse_external_svg_element_snippet(
+    cx: &mut JSContext,
+    document: &Document,
+    sprite_url: &ServoUrl,
+    element_xml: &str,
+) -> Option<DomRoot<Node>> {
+    let wrapped = format!(
+        "<svg xmlns=\"http://www.w3.org/2000/svg\" xmlns:xlink=\"http://www.w3.org/1999/xlink\">{element_xml}</svg>"
+    );
+    let temp_doc = parse_svg_xml_into_inactive_document(cx, document, sprite_url, &wrapped);
+    let svg_root = temp_doc.GetDocumentElement()?;
+    svg_root
+        .upcast::<Node>()
+        .children()
+        .find(|child| child.is::<Element>())
+}
+
+fn collect_url_fragment_ids_in_subtree(root: &Node) -> Vec<String> {
+    let ref_attrs = [
+        local_name!("fill"),
+        local_name!("stroke"),
+        local_name!("clip-path"),
+        local_name!("mask"),
+        local_name!("filter"),
+        local_name!("marker-start"),
+        local_name!("marker-mid"),
+        local_name!("marker-end"),
+        local_name!("style"),
+    ];
+    let mut ids = Vec::new();
+    for node in root.traverse_preorder(ShadowIncluding::No) {
+        let Some(elem) = node.downcast::<Element>() else {
+            continue;
+        };
+        for attr in &ref_attrs {
+            if !elem.has_attribute(attr) {
+                continue;
+            }
+            let raw = elem.get_string_attribute(attr);
+            let s = raw.str();
+            let mut rest = &*s;
+            while let Some(pos) = rest.find("url(") {
+                rest = &rest[pos + 4..];
+                let Some(end) = rest.find(')') else {
+                    break;
+                };
+                let inner = rest[..end]
+                    .trim()
+                    .trim_matches(|c| c == '"' || c == '\'')
+                    .trim();
+                if let Some(frag) = inner.strip_prefix('#') &&
+                    !frag.is_empty() &&
+                    !ids.iter().any(|existing| existing == frag)
+                {
+                    ids.push(frag.to_owned());
+                }
+                rest = &rest[end + 1..];
+            }
+        }
+    }
+    ids
+}
+
+enum ExternalSvgImageState {
+    Loading {
+        waiters: Vec<(OpaqueNode, Trusted<SVGSVGElement>)>,
+    },
+    Loaded {
+        data_uri: String,
+    },
+    Failed,
+}
+
+enum ExternalSvgImageLookup {
+    Hit(String),
+    Loading,
+    StartFetch,
+    Failed,
+}
+
+thread_local! {
+    static EXTERNAL_SVG_IMAGE_CACHE: RefCell<FxHashMap<(PipelineId, ServoUrl), ExternalSvgImageState>> =
+        RefCell::new(FxHashMap::default());
+    static EXTERNAL_SVG_IMAGE_ORDER: RefCell<VecDeque<(PipelineId, ServoUrl)>> =
+        const { RefCell::new(VecDeque::new()) };
+    static EXTERNAL_SVG_IMAGE_TOTAL_BYTES: Cell<usize> = const { Cell::new(0) };
+}
+
+fn sniff_external_svg_image_mime(data: &[u8]) -> Option<&'static str> {
+    if data.starts_with(b"\x89PNG\r\n\x1a\n") {
+        return Some("image/png");
+    }
+    if data.starts_with(b"\xff\xd8\xff") {
+        return Some("image/jpeg");
+    }
+    if data.starts_with(b"GIF87a") || data.starts_with(b"GIF89a") {
+        return Some("image/gif");
+    }
+    if data.len() >= 12 && data.starts_with(b"RIFF") && &data[8..12] == b"WEBP" {
+        return Some("image/webp");
+    }
+    let trimmed = data.strip_prefix(b"\xEF\xBB\xBF").unwrap_or(data);
+    let trimmed = trimmed.trim_ascii_start();
+    if trimmed
+        .get(..4)
+        .is_some_and(|prefix| prefix.eq_ignore_ascii_case(b"<svg")) ||
+        trimmed.starts_with(b"<?xml") ||
+        trimmed
+            .get(..9)
+            .is_some_and(|prefix| prefix.eq_ignore_ascii_case(b"<!doctype"))
+    {
+        return Some("image/svg+xml");
+    }
+    None
+}
+
+fn evict_external_svg_images_if_needed(
+    cache: &mut FxHashMap<(PipelineId, ServoUrl), ExternalSvgImageState>,
+    protected: Option<&(PipelineId, ServoUrl)>,
+) {
+    EXTERNAL_SVG_IMAGE_ORDER.with(|order_cell| {
+        let mut order = order_cell.borrow_mut();
+        let mut scanned = 0usize;
+        let max_scan = order.len();
+        while scanned < max_scan &&
+            (order.len() >= MAX_EXTERNAL_SVG_IMAGES_PER_THREAD ||
+                EXTERNAL_SVG_IMAGE_TOTAL_BYTES.with(|b| b.get()) >
+                    MAX_EXTERNAL_SVG_IMAGES_TOTAL_BYTES)
+        {
+            scanned += 1;
+            let Some(oldest) = order.pop_front() else {
+                break;
+            };
+            if protected.is_some_and(|p| *p == oldest) ||
+                matches!(cache.get(&oldest), Some(ExternalSvgImageState::Loading { .. }))
+            {
+                order.push_back(oldest);
+                continue;
+            }
+            if let Some(ExternalSvgImageState::Loaded { data_uri }) = cache.remove(&oldest) {
+                EXTERNAL_SVG_IMAGE_TOTAL_BYTES.with(|b| {
+                    b.set(b.get().saturating_sub(data_uri.len()));
+                });
+            }
+        }
+    });
+}
+
+fn lookup_or_register_external_svg_image(
+    pipeline_id: PipelineId,
+    image_url: &ServoUrl,
+    waiter: &SVGSVGElement,
+) -> ExternalSvgImageLookup {
+    let key = (pipeline_id, image_url.clone());
+    EXTERNAL_SVG_IMAGE_CACHE.with(|cache_cell| {
+        let mut cache = cache_cell.borrow_mut();
+        match cache.get_mut(&key) {
+            Some(ExternalSvgImageState::Loaded { data_uri }) => {
+                ExternalSvgImageLookup::Hit(data_uri.clone())
+            },
+            Some(ExternalSvgImageState::Loading { waiters }) => {
+                let opaque = waiter.upcast::<Node>().to_opaque();
+                if !waiters.iter().any(|(existing, _)| *existing == opaque) {
+                    waiters.push((opaque, Trusted::new(waiter)));
+                }
+                ExternalSvgImageLookup::Loading
+            },
+            Some(ExternalSvgImageState::Failed) => ExternalSvgImageLookup::Failed,
+            None => {
+                evict_external_svg_images_if_needed(&mut cache, None);
+                EXTERNAL_SVG_IMAGE_ORDER.with(|order_cell| {
+                    order_cell.borrow_mut().push_back(key.clone());
+                });
+                let opaque = waiter.upcast::<Node>().to_opaque();
+                cache.insert(
+                    key,
+                    ExternalSvgImageState::Loading {
+                        waiters: vec![(opaque, Trusted::new(waiter))],
+                    },
+                );
+                ExternalSvgImageLookup::StartFetch
+            },
+        }
+    })
+}
+
+struct ExternalSvgImageFetchListener {
+    pipeline_id: PipelineId,
+    document: Trusted<Document>,
+    url: ServoUrl,
+    payload: Vec<u8>,
+    response_ok: bool,
+    too_large: bool,
+}
+
+impl FetchResponseListener for ExternalSvgImageFetchListener {
+    fn process_request_body(&mut self, _: &GlobalScope, _: RequestId) {}
+
+    fn process_response(
+        &mut self,
+        _: &mut JSContext,
+        _: &GlobalScope,
+        _: RequestId,
+        metadata: Result<FetchMetadata, NetworkError>,
+    ) {
+        let Ok(fetch_meta) = metadata else {
+            self.response_ok = false;
+            return;
+        };
+        let status = &fetch_meta.metadata().status;
+        self.response_ok = status.is_success() ||
+            (!matches!(self.url.scheme(), "http" | "https") && status.is_error());
+    }
+
+    fn process_response_chunk(
+        &mut self,
+        _: &mut JSContext,
+        _: &GlobalScope,
+        _: RequestId,
+        payload: Bytes,
+    ) {
+        if !self.response_ok || self.too_large {
+            return;
+        }
+        if self.payload.len().saturating_add(payload.len()) > MAX_EXTERNAL_SVG_IMAGE_BYTES {
+            self.too_large = true;
+            self.payload.clear();
+            return;
+        }
+        self.payload.extend_from_slice(&payload);
+    }
+
+    fn process_response_eof(
+        self,
+        cx: &mut JSContext,
+        global: &GlobalScope,
+        _: RequestId,
+        status: Result<(), NetworkError>,
+        timing: ResourceFetchTiming,
+    ) {
+        network_listener::submit_timing(cx, global, &self, &status, &timing);
+        let doc = self.document.root();
+        let next_state = if status.is_ok() &&
+            self.response_ok &&
+            !self.too_large &&
+            !self.payload.is_empty() &&
+            let Some(mime) = sniff_external_svg_image_mime(&self.payload)
+        {
+            let b64 = base64::engine::general_purpose::STANDARD.encode(&self.payload);
+            let data_uri = format!("data:{mime};base64,{b64}");
+            EXTERNAL_SVG_IMAGE_TOTAL_BYTES.with(|b| {
+                b.set(b.get().saturating_add(data_uri.len()));
+            });
+            ExternalSvgImageState::Loaded { data_uri }
+        } else {
+            ExternalSvgImageState::Failed
+        };
+
+        let is_loaded = matches!(next_state, ExternalSvgImageState::Loaded { .. });
+        let key = (self.pipeline_id, self.url.clone());
+        let waiters = EXTERNAL_SVG_IMAGE_CACHE.with(|cache_cell| {
+            let mut cache = cache_cell.borrow_mut();
+            let prev = cache.insert(key.clone(), next_state);
+            evict_external_svg_images_if_needed(&mut cache, Some(&key));
+            match prev {
+                Some(ExternalSvgImageState::Loading { waiters }) => waiters,
+                _ => Vec::new(),
+            }
+        });
+
+        if is_loaded {
+            for (_, waiter) in waiters {
+                let svg = waiter.root();
+                if svg.upcast::<Node>().is_connected() {
+                    svg.force_dirty_for_reserialization(cx.no_gc());
+                    doc.note_pending_svg_dirty_node(svg.upcast::<SVGElement>());
+                }
+            }
+        }
+    }
+
+    fn process_csp_violations(
+        &mut self,
+        cx: &mut JSContext,
+        global: &GlobalScope,
+        _: RequestId,
+        violations: Vec<Violation>,
+    ) {
+        global.report_csp_violations(cx, violations, None, None);
+    }
+
+    fn should_invoke(&self) -> bool {
+        true
+    }
+}
+
+impl ResourceTimingListener for ExternalSvgImageFetchListener {
+    fn resource_timing_information(&self) -> (InitiatorType, ServoUrl) {
+        (InitiatorType::LocalName("image".into()), self.url.clone())
+    }
+}
+
+fn start_external_svg_image_fetch(
+    document: &Document,
+    image_elem: &Element,
+    image_url: ServoUrl,
+) {
+    let global = document.window().as_global_scope();
+    let request = create_a_potential_cors_request(
+        Some(document.webview_id()),
+        image_url.clone(),
+        Destination::Image,
+        cors_setting_for_element(image_elem),
+        None,
+        global.get_referrer(),
+    )
+    .with_global_scope(global);
+    let listener = ExternalSvgImageFetchListener {
+        pipeline_id: document.pipeline_id(),
+        document: Trusted::new(document),
+        url: image_url,
+        payload: Vec::new(),
+        response_ok: false,
+        too_large: false,
+    };
+    document.fetch_background(request, listener);
+}
 
 fn deterministic_128bit_hash(bytes: &[u8]) -> (u64, u64) {
     let mut h1: u64 = 0xcbf29ce484222325;
@@ -338,6 +998,7 @@ impl SVGSVGElement {
             &mut has_non_scaling_stroke,
         );
         normalize_xlink_href_in_subtree(cx, &cloned_node);
+        self.process_external_svg_images(cx, &cloned_node, &doc);
         if has_non_scaling_stroke {
             apply_non_scaling_strokes(cx, &doc, &cloned_node, root_style.as_deref());
         }
@@ -434,6 +1095,53 @@ impl SVGSVGElement {
         }
     }
 
+    fn process_external_svg_images(
+        &self,
+        cx: &mut JSContext,
+        root_node: &Node,
+        document: &Document,
+    ) {
+        let base_url = document.base_url();
+        let pipeline_id = document.pipeline_id();
+        for node in root_node.traverse_preorder(ShadowIncluding::No) {
+            let Some(elem) = node.downcast::<Element>() else {
+                continue;
+            };
+            let local = elem.local_name();
+            if local != &local_name!("image") && !str::eq_ignore_ascii_case(local, "feimage") {
+                continue;
+            }
+            if !elem.has_attribute(&local_name!("href")) {
+                continue;
+            }
+            let raw_href = elem.get_string_attribute(&local_name!("href"));
+            let trimmed = raw_href.str().trim().to_owned();
+            if trimmed.is_empty() ||
+                trimmed.starts_with('#') ||
+                trimmed
+                    .get(..5)
+                    .is_some_and(|p| p.eq_ignore_ascii_case("data:"))
+            {
+                continue;
+            }
+            let Ok(resolved_url) = base_url.join(&trimmed) else {
+                continue;
+            };
+            if !matches!(resolved_url.scheme(), "http" | "https" | "file" | "blob") {
+                continue;
+            }
+            match lookup_or_register_external_svg_image(pipeline_id, &resolved_url, self) {
+                ExternalSvgImageLookup::Hit(data_uri) => {
+                    set_element_href_attr(cx, elem, &data_uri);
+                },
+                ExternalSvgImageLookup::StartFetch => {
+                    start_external_svg_image_fetch(document, elem, resolved_url);
+                },
+                ExternalSvgImageLookup::Loading | ExternalSvgImageLookup::Failed => {},
+            }
+        }
+    }
+
     #[expect(clippy::too_many_arguments)]
     fn process_use_elements(
         &self,
@@ -462,6 +1170,7 @@ impl SVGSVGElement {
                 document,
                 owner_window,
                 doc_url,
+                None,
                 parser_context,
                 style_locks,
                 pre_resolved_styles,
@@ -485,6 +1194,7 @@ impl SVGSVGElement {
         document: &Document,
         owner_window: &crate::dom::window::Window,
         doc_url: &ServoUrl,
+        external_sprite_url: Option<&ServoUrl>,
         parser_context: &ParserContext<'_>,
         style_locks: &SharedRwLocks,
         pre_resolved_styles: &mut FxHashMap<usize, ServoArc<ComputedValues>>,
@@ -500,19 +1210,161 @@ impl SVGSVGElement {
             return;
         };
         normalize_element_href_attr(cx, use_element, &href);
-        let Some(raw_id) = href.trim().strip_prefix('#') else {
+        let trimmed_href = href.trim();
+        let Some((url_part, raw_id)) = trimmed_href.split_once('#') else {
             return;
         };
-        if raw_id.is_empty() ||
-            depth >= MAX_USE_DEPTH ||
-            use_ctx.visited_ids.iter().any(|visited| visited == raw_id)
-        {
+        if raw_id.is_empty() || depth >= MAX_USE_DEPTH {
+            return;
+        }
+
+        let resolved_external_url: Option<ServoUrl> = if !url_part.is_empty() {
+            let base = external_sprite_url
+                .cloned()
+                .unwrap_or_else(|| document.base_url());
+            let Ok(mut joined) = base.join(url_part) else {
+                return;
+            };
+            joined.set_fragment(None);
+            if !matches!(joined.scheme(), "http" | "https" | "file" | "data") {
+                return;
+            }
+            let mut doc_without_frag = doc_url.clone();
+            doc_without_frag.set_fragment(None);
+            if joined == doc_without_frag {
+                None
+            } else {
+                Some(joined)
+            }
+        } else {
+            external_sprite_url.cloned()
+        };
+
+        let visited_key = match &resolved_external_url {
+            Some(sprite_url) => format!("{sprite_url}#{raw_id}"),
+            None => raw_id.to_owned(),
+        };
+        if use_ctx.visited_ids.iter().any(|visited| visited == &visited_key) {
+            return;
+        }
+
+        if let Some(sprite_url) = resolved_external_url {
+            let element_xml = match lookup_or_register_external_svg_sprite(
+                document.pipeline_id(),
+                &sprite_url,
+                raw_id,
+                self,
+            ) {
+                ExternalSpriteLookup::Hit(xml) => xml,
+                ExternalSpriteLookup::StartFetch => {
+                    start_external_svg_sprite_fetch(document, sprite_url);
+                    return;
+                },
+                ExternalSpriteLookup::Loading |
+                ExternalSpriteLookup::MissingId |
+                ExternalSpriteLookup::Failed => return,
+            };
+
+            let Some(external_target_node) =
+                parse_external_svg_element_snippet(cx, document, &sprite_url, &element_xml)
+            else {
+                return;
+            };
+
+            let cloned_target =
+                clone_subtree_for_svg_serialization_into_doc(cx, &external_target_node, Some(document));
+            let mut nested_use_styles = Vec::new();
+            let mut nested_style_ctx = SubtreeStyleContext {
+                document,
+                root_cloned_node: root_node,
+                pre_resolved_styles: &*pre_resolved_styles,
+                doc_url,
+                parser_context,
+                style_locks,
+                fallback_style,
+                in_use_clone: true,
+                use_element_styles: &mut nested_use_styles,
+                next_clip_id,
+                has_non_scaling_stroke,
+                root_layout_box: None,
+            };
+            resolve_subtree_styles(
+                cx,
+                &external_target_node,
+                &cloned_target,
+                &mut nested_style_ctx,
+                None,
+                false,
+                viewport,
+            );
+
+            let aux_ids = collect_url_fragment_ids_in_subtree(&cloned_target);
+            let target_id = deduplicate_cloned_target_ids(
+                cx,
+                &cloned_target,
+                raw_id,
+                &mut use_ctx.next_id,
+                &mut use_ctx.existing_ids,
+            );
+            set_element_href_attr(cx, use_element, &format!("#{target_id}"));
+
+            let defs_node = use_ctx.get_or_create_defs(cx, root_node, document);
+            let _ = defs_node.AppendChild(cx, &cloned_target);
+
+            for aux_id in aux_ids.into_iter().take(MAX_EXTERNAL_SPRITE_AUX_DEFS) {
+                if use_ctx.existing_ids.contains(&aux_id) {
+                    continue;
+                }
+                let Some(aux_xml) =
+                    lookup_loaded_external_svg_sprite_id(document.pipeline_id(), &sprite_url, &aux_id)
+                else {
+                    continue;
+                };
+                if let Some(aux_node) =
+                    parse_external_svg_element_snippet(cx, document, &sprite_url, &aux_xml)
+                {
+                    let cloned_aux = clone_subtree_for_svg_serialization_into_doc(
+                        cx,
+                        &aux_node,
+                        Some(document),
+                    );
+                    use_ctx.existing_ids.insert(aux_id);
+                    let _ = defs_node.AppendChild(cx, &cloned_aux);
+                }
+            }
+
+            use_ctx.visited_ids.push(visited_key);
+            for nested in &nested_use_styles {
+                self.process_single_use_element(
+                    cx,
+                    &nested.cloned_use,
+                    nested.orig_use.upcast::<Node>(),
+                    root_node,
+                    document,
+                    owner_window,
+                    doc_url,
+                    Some(&sprite_url),
+                    parser_context,
+                    style_locks,
+                    pre_resolved_styles,
+                    nested.fallback_style.as_ref().or(fallback_style),
+                    nested.viewport,
+                    use_ctx,
+                    next_clip_id,
+                    has_non_scaling_stroke,
+                    depth + 1,
+                );
+            }
+            use_ctx.visited_ids.pop();
             return;
         }
 
         // If the target already exists inside the enclosing `root_node` during recursive `<use>`
         // expansion, it was cloned together with the outer subtree and needs no second clone.
         if depth > 0 && find_id_in_subtree(root_node, raw_id) {
+            if !url_part.is_empty() {
+                set_element_href_attr(cx, use_element, &format!("#{raw_id}"));
+            }
             return;
         }
 
@@ -537,6 +1389,9 @@ impl SVGSVGElement {
             .inclusive_ancestors_unrooted(cx.no_gc(), ShadowIncluding::No)
             .any(|ancestor| *ancestor == self.upcast())
         {
+            if !url_part.is_empty() {
+                set_element_href_attr(cx, use_element, &format!("#{raw_id}"));
+            }
             return;
         }
 
@@ -579,14 +1434,14 @@ impl SVGSVGElement {
             &mut use_ctx.next_id,
             &mut use_ctx.existing_ids,
         );
-        if target_id != raw_id {
+        if !url_part.is_empty() || target_id != raw_id {
             set_element_href_attr(cx, use_element, &format!("#{target_id}"));
         }
 
         let defs_node = use_ctx.get_or_create_defs(cx, root_node, document);
         let _ = defs_node.AppendChild(cx, &cloned_target);
 
-        use_ctx.visited_ids.push(raw_id.to_owned());
+        use_ctx.visited_ids.push(visited_key);
         for nested in &nested_use_styles {
             self.process_single_use_element(
                 cx,
@@ -596,6 +1451,7 @@ impl SVGSVGElement {
                 document,
                 owner_window,
                 doc_url,
+                None,
                 parser_context,
                 style_locks,
                 pre_resolved_styles,
@@ -1828,26 +2684,35 @@ pub(super) fn has_matching_rule_declaration(
     false
 }
 
-fn strip_inline_event_handler_attrs(cx: &mut JSContext, elem: &Element) {
-    let on_attrs: Vec<(Namespace, LocalName)> = elem
+fn sanitize_cloned_svg_element_attrs(cx: &mut JSContext, elem: &Element) {
+    let strip_attrs: Vec<(Namespace, LocalName)> = elem
         .attrs()
         .borrow()
         .iter()
         .filter_map(|attr| {
+            let ns_val = attr.namespace();
             let name_str: &str = &attr.local_name();
             let bytes = name_str.as_bytes();
-            if bytes.len() > 2 &&
+            let is_inline_event_handler = bytes.len() > 2 &&
                 bytes[0].eq_ignore_ascii_case(&b'o') &&
                 bytes[1].eq_ignore_ascii_case(&b'n') &&
-                bytes[2].is_ascii_lowercase()
-            {
-                Some((attr.namespace().clone(), attr.local_name().clone()))
+                bytes[2].is_ascii_lowercase();
+            // `xml5ever::serialize::XmlSerializer` automatically emits `xmlns="..."` from each
+            // element's `QualName.ns` and drops attribute prefixes when serializing `attrs()`.
+            // Stripping explicit `xmlns` / `ns!(xmlns)` declarations prevents duplicate `xmlns`
+            // attributes and malformed `xlink="http://www.w3.org/1999/xlink"` attributes;
+            // `xlink:href` references are normalized to SVG 2 `href` before serialization.
+            let is_xmlns_decl = *ns_val == ns!(xmlns) ||
+                name_str == "xmlns" ||
+                name_str.starts_with("xmlns:");
+            if is_inline_event_handler || is_xmlns_decl {
+                Some((ns_val.clone(), attr.local_name().clone()))
             } else {
                 None
             }
         })
         .collect();
-    for (ns_val, local) in on_attrs {
+    for (ns_val, local) in strip_attrs {
         elem.remove_attribute(cx, &ns_val, &local);
     }
 }
@@ -1861,15 +2726,23 @@ fn remove_attr_ci(cx: &mut JSContext, elem: &Element, name: &LocalName) {
 }
 
 fn clone_subtree_for_svg_serialization(cx: &mut JSContext, node: &Node) -> DomRoot<Node> {
+    clone_subtree_for_svg_serialization_into_doc(cx, node, None)
+}
+
+fn clone_subtree_for_svg_serialization_into_doc(
+    cx: &mut JSContext,
+    node: &Node,
+    target_doc: Option<&Document>,
+) -> DomRoot<Node> {
     let cloned = Node::clone(
         cx,
         node,
-        None,
+        target_doc,
         CloneChildrenFlag::DoNotCloneChildren,
         None,
     );
     let skip_children = if let Some(elem) = cloned.downcast::<Element>() {
-        strip_inline_event_handler_attrs(cx, elem);
+        sanitize_cloned_svg_element_attrs(cx, elem);
         elem.local_name() == &local_name!("foreignObject") ||
             elem.local_name() == &local_name!("script")
     } else {
@@ -1877,7 +2750,7 @@ fn clone_subtree_for_svg_serialization(cx: &mut JSContext, node: &Node) -> DomRo
     };
     if !skip_children {
         for child in node.children() {
-            let child_clone = clone_subtree_for_svg_serialization(cx, &child);
+            let child_clone = clone_subtree_for_svg_serialization_into_doc(cx, &child, target_doc);
             let _ = cloned.AppendChild(cx, &child_clone);
         }
     }

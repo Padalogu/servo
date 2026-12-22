@@ -8,7 +8,6 @@ use std::marker::PhantomData;
 use dom_struct::dom_struct;
 use js::context::{JSContext, NoGC};
 use jstraceable_derive::JSTraceable;
-use log::warn;
 use malloc_size_of_derive::MallocSizeOf;
 use script_bindings::DomTypes;
 use script_bindings::cell::DomRefCell;
@@ -35,16 +34,11 @@ struct DroppableGPUBindGroupLayout {
 
 impl Drop for DroppableGPUBindGroupLayout {
     fn drop(&mut self) {
-        if let Err(e) = self
-            .channel
-            .0
-            .send(WebGPURequest::DropBindGroupLayout(self.bind_group_layout.0))
-        {
-            warn!(
-                "Failed to send WebGPURequest::DropBindGroupLayout({:?}) ({})",
-                self.bind_group_layout.0, e
-            );
-        };
+        crate::send_teardown_request(
+            &self.channel,
+            WebGPURequest::DropBindGroupLayout(self.bind_group_layout.0),
+            "WebGPURequest::DropBindGroupLayout",
+        );
     }
 }
 

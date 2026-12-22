@@ -30,6 +30,7 @@ use servo_url::ServoUrl;
 use servo_url::origin::MutableOrigin;
 use style::Atom;
 use style::attr::{AttrValue, LengthOrPercentageOrAuto, parse_unsigned_integer};
+use webrender_api::units::DeviceIntSize;
 
 use crate::dom::activation::Activatable;
 use crate::dom::bindings::cell::AtomicSafeBorrowMut;
@@ -175,8 +176,21 @@ impl HTMLImageElement {
 
     /// Gets the copy of the raster image data.
     pub(crate) fn get_raster_image_data(&self) -> Option<Snapshot> {
-        if let Some(raster_image) = self.image_data().and_then(|img| img.as_raster_image()) {
+        let image_data = self.image_data();
+        if let Some(raster_image) = image_data.as_ref().and_then(|img| img.as_raster_image()) {
             return Some(raster_image.as_snapshot());
+        }
+        if let Some(Image::Vector(vector_image)) = image_data {
+            let metadata = vector_image.metadata;
+            let requested_size = DeviceIntSize::new(
+                metadata.width.min(i32::MAX as u32) as i32,
+                metadata.height.min(i32::MAX as u32) as i32,
+            );
+            let raster = self
+                .owner_window()
+                .image_cache()
+                .rasterize_vector_image_sync(vector_image.id, requested_size)?;
+            return Some(raster.as_snapshot());
         }
         if self.evicted_for_viewport.get() {
             let parsed_url = self.current_request.borrow().parsed_url.clone()?;
@@ -188,7 +202,6 @@ impl HTMLImageElement {
             )?;
             return Some(raster.as_snapshot());
         }
-        warn!("Vector image is not supported as raster image source");
         None
     }
 

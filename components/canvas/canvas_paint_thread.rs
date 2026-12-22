@@ -272,6 +272,11 @@ impl CanvasPaintThread {
                     canvas.clip_path(&path, fill_rule, transform);
                 }
             },
+            CanvasCommand::SetFilter(filter) => {
+                if let Some(canvas) = self.canvas(canvas_id) {
+                    canvas.set_filter(filter);
+                }
+            },
             CanvasCommand::DrawImage(
                 snapshot,
                 dest_rect,
@@ -663,6 +668,14 @@ impl Canvas {
             #[cfg(feature = "vello")]
             Canvas::Vello(canvas_data) => canvas_data.clip_path(path, fill_rule, transform),
             Canvas::VelloCPU(canvas_data) => canvas_data.clip_path(path, fill_rule, transform),
+        }
+    }
+
+    fn set_filter(&mut self, filter: Vec<CanvasFilterOp>) {
+        match self {
+            #[cfg(feature = "vello")]
+            Canvas::Vello(canvas_data) => canvas_data.set_filter(filter),
+            Canvas::VelloCPU(canvas_data) => canvas_data.set_filter(filter),
         }
     }
 

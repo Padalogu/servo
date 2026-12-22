@@ -7,7 +7,6 @@ use std::marker::PhantomData;
 use dom_struct::dom_struct;
 use js::context::{JSContext, NoGC};
 use jstraceable_derive::JSTraceable;
-use log::warn;
 use malloc_size_of_derive::MallocSizeOf;
 use script_bindings::DomTypes;
 use script_bindings::cell::DomRefCell;
@@ -31,16 +30,11 @@ struct DroppableGPURenderBundle {
 
 impl Drop for DroppableGPURenderBundle {
     fn drop(&mut self) {
-        if let Err(e) = self
-            .channel
-            .0
-            .send(WebGPURequest::DropRenderBundle(self.render_bundle.0))
-        {
-            warn!(
-                "Failed to send DropRenderBundle ({:?}) ({})",
-                self.render_bundle.0, e
-            );
-        }
+        crate::send_teardown_request(
+            &self.channel,
+            WebGPURequest::DropRenderBundle(self.render_bundle.0),
+            "WebGPURequest::DropRenderBundle",
+        );
     }
 }
 

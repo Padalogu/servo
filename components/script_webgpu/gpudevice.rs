@@ -119,13 +119,11 @@ struct DroppableGPUDevice {
 
 impl Drop for DroppableGPUDevice {
     fn drop(&mut self) {
-        if let Err(e) = self
-            .channel
-            .0
-            .send(WebGPURequest::DropDevice(self.device.0))
-        {
-            warn!("Failed to send DropDevice ({:?}) ({})", self.device.0, e);
-        }
+        crate::send_teardown_request(
+            &self.channel,
+            WebGPURequest::DropDevice(self.device.0),
+            "WebGPURequest::DropDevice",
+        );
     }
 }
 
@@ -695,14 +693,11 @@ where
         if self.valid.get() {
             self.valid.set(false);
 
-            if let Err(e) = self
-                .droppable
-                .channel
-                .0
-                .send(WebGPURequest::DestroyDevice(self.id().0))
-            {
-                warn!("Failed to send DestroyDevice ({:?}) ({})", self.id().0, e);
-            }
+            crate::send_teardown_request(
+                &self.droppable.channel,
+                WebGPURequest::DestroyDevice(self.id().0),
+                "WebGPURequest::DestroyDevice",
+            );
         }
     }
 }

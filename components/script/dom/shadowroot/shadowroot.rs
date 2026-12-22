@@ -636,6 +636,16 @@ impl ShadowRootMethods<crate::DomTypeHolder> for ShadowRoot {
         )
     }
 
+    /// <https://w3c.github.io/picture-in-picture/#dom-documentorshadowroot-pictureinpictureelement>
+    fn GetPictureInPictureElement(&self) -> Option<DomRoot<Element>> {
+        DocumentOrShadowRoot::get_fullscreen_element(
+            self.upcast::<Node>(),
+            self.document
+                .picture_in_picture_element()
+                .map(DomRoot::upcast::<Element>),
+        )
+    }
+
     /// <https://drafts.csswg.org/web-animations-1/#dom-documentorshadowroot-getanimations>
     fn GetAnimations(&self, cx: &mut JSContext) -> Vec<DomRoot<Animation>> {
         self.document

@@ -59,6 +59,37 @@ use webgpu_traits::id::PipelineLayoutId;
 
 pub(crate) use crate::dom::bindings::inheritance::HasParent;
 
+/// Returns `true` when an IPC send error indicates the peer WebGPU thread/process
+/// has already closed its channel during multiprocess teardown or GC.
+pub fn is_ipc_teardown_error(error: &servo_base::generic_channel::SendError) -> bool {
+    match error {
+        servo_base::generic_channel::SendError::Disconnected => true,
+        servo_base::generic_channel::SendError::SerializationError(message) => {
+            message.contains("Broken pipe") ||
+                message.contains("Connection reset by peer") ||
+                message.contains("os error 32") ||
+                message.contains("os error 104") ||
+                message.contains("Disconnected")
+        },
+    }
+}
+
+/// Sends a best-effort teardown/cleanup [`webgpu_traits::WebGPURequest`], downgrading
+/// expected peer-disconnected / broken-pipe IPC errors during shutdown to `debug!`.
+pub fn send_teardown_request(
+    channel: &webgpu_traits::WebGPU,
+    request: webgpu_traits::WebGPURequest,
+    context: &str,
+) {
+    if let Err(error) = channel.0.send(request) {
+        if is_ipc_teardown_error(&error) {
+            log::debug!("Ignoring {context} during WebGPU IPC teardown ({error})");
+        } else {
+            log::warn!("Failed to send {context} ({error})");
+        }
+    }
+}
+
 pub enum PipelineLayout {
     Implicit,
     Explicit(PipelineLayoutId),

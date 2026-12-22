@@ -55,13 +55,11 @@ pub struct GPUCommandEncoder<D: DomTypes> {
 
 impl Drop for DroppableGPUCommandEncoder {
     fn drop(&mut self) {
-        if let Err(e) = self
-            .channel
-            .0
-            .send(WebGPURequest::DropCommandEncoder(self.encoder.0))
-        {
-            warn!("Failed to send WebGPURequest::DropCommandEncoder with {e:?}");
-        }
+        crate::send_teardown_request(
+            &self.channel,
+            WebGPURequest::DropCommandEncoder(self.encoder.0),
+            "WebGPURequest::DropCommandEncoder",
+        );
     }
 }
 

@@ -5,7 +5,6 @@
 use dom_struct::dom_struct;
 use js::context::{JSContext, NoGC};
 use js::realm::CurrentRealm;
-use log::warn;
 use malloc_size_of_derive::MallocSizeOf;
 use script_bindings::DomTypes;
 use script_bindings::cell::DomRefCell;
@@ -35,16 +34,11 @@ struct DroppableGPUShaderModule {
 
 impl Drop for DroppableGPUShaderModule {
     fn drop(&mut self) {
-        if let Err(e) = self
-            .channel
-            .0
-            .send(WebGPURequest::DropShaderModule(self.shader_module.0))
-        {
-            warn!(
-                "Failed to send DropShaderModule ({:?}) ({})",
-                self.shader_module.0, e
-            );
-        }
+        crate::send_teardown_request(
+            &self.channel,
+            WebGPURequest::DropShaderModule(self.shader_module.0),
+            "WebGPURequest::DropShaderModule",
+        );
     }
 }
 

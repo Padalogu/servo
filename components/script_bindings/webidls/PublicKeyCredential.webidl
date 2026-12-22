@@ -16,6 +16,8 @@ interface PublicKeyCredential : Credential {
   static Promise<boolean> isUserVerifyingPlatformAuthenticatorAvailable();
   static Promise<boolean> isConditionalMediationAvailable();
   static Promise<record<DOMString, boolean>> getClientCapabilities();
+  [Throws] static object parseCreationOptionsFromJSON(PublicKeyCredentialCreationOptionsJSON options);
+  [Throws] static object parseRequestOptionsFromJSON(PublicKeyCredentialRequestOptionsJSON options);
   object toJSON();
 };
 
@@ -105,4 +107,44 @@ dictionary PublicKeyCredentialRequestOptions {
 
 // https://w3c.github.io/webauthn/#dictdef-authenticationextensionsclientoutputs
 dictionary AuthenticationExtensionsClientOutputs {
+};
+
+// https://w3c.github.io/webauthn/#dictdef-publickeycredentialuserentityjson
+dictionary PublicKeyCredentialUserEntityJSON {
+  required USVString id;
+  required DOMString name;
+  required DOMString displayName;
+};
+
+// https://w3c.github.io/webauthn/#dictdef-publickeycredentialdescriptorjson
+dictionary PublicKeyCredentialDescriptorJSON {
+  required USVString id;
+  required DOMString type;
+  sequence<DOMString> transports;
+};
+
+// https://w3c.github.io/webauthn/#dictdef-publickeycredentialcreationoptionsjson
+dictionary PublicKeyCredentialCreationOptionsJSON {
+  required PublicKeyCredentialRpEntity rp;
+  required PublicKeyCredentialUserEntityJSON user;
+  required USVString challenge;
+  required sequence<PublicKeyCredentialParameters> pubKeyCredParams;
+  unsigned long timeout;
+  sequence<PublicKeyCredentialDescriptorJSON> excludeCredentials = [];
+  AuthenticatorSelectionCriteria authenticatorSelection;
+  sequence<DOMString> hints = [];
+  DOMString attestation = "none";
+  sequence<DOMString> attestationFormats = [];
+  object extensions;
+};
+
+// https://w3c.github.io/webauthn/#dictdef-publickeycredentialrequestoptionsjson
+dictionary PublicKeyCredentialRequestOptionsJSON {
+  required USVString challenge;
+  unsigned long timeout;
+  DOMString rpId;
+  sequence<PublicKeyCredentialDescriptorJSON> allowCredentials = [];
+  DOMString userVerification = "preferred";
+  sequence<DOMString> hints = [];
+  object extensions;
 };

@@ -109,6 +109,10 @@ interface HTMLInputElement : HTMLElement {
 
   // also has obsolete members
 
+  // https://html.spec.whatwg.org/multipage/#popovertargetelement
+  [CEReactions] attribute Element? popoverTargetElement;
+  [CEReactions] attribute DOMString popoverTargetAction;
+
   // Select with file-system paths for testing purpose
   [Pref="dom_testing_html_input_element_select_files_enabled"]
   undefined selectFiles(sequence<DOMString> path);

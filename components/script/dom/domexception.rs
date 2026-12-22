@@ -270,11 +270,13 @@ impl Serializable<crate::DomTypeHolder> for DOMException {
     where
         Self: Sized,
     {
-        Ok(Self::new_with_custom_message(
+        Ok(reflect_dom_object(
             cx,
+            Box::new(DOMException::new_inherited(
+                DOMString::from(serialized.message),
+                DOMString::from(serialized.name),
+            )),
             owner,
-            DOMErrorName::from(&DOMString::from(serialized.name)).ok_or(())?,
-            serialized.message,
         ))
     }
 

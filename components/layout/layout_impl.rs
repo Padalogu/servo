@@ -495,6 +495,7 @@ impl Layout for LayoutThread {
             }
 
             let node = unsafe { ServoLayoutNode::new(&node) };
+            self.ensure_stacking_context_tree_if_dirty();
             let stacking_context_tree = self.stacking_context_tree.borrow();
             let stacking_context_tree = stacking_context_tree.as_ref()?;
             let inclusion = if exclude_transform_and_inline {
@@ -515,6 +516,7 @@ impl Layout for LayoutThread {
             }
 
             let node = unsafe { ServoLayoutNode::new(&node) };
+            self.ensure_stacking_context_tree_if_dirty();
             let stacking_context_tree = self.stacking_context_tree.borrow();
             let stacking_context_tree = stacking_context_tree.as_ref()?;
             process_node_to_root_transform_query(stacking_context_tree, node)
@@ -535,6 +537,7 @@ impl Layout for LayoutThread {
             }
 
             let node = unsafe { ServoLayoutNode::new(&node) };
+            self.ensure_stacking_context_tree_if_dirty();
             let stacking_context_tree = self.stacking_context_tree.borrow();
             let stacking_context_tree = stacking_context_tree.as_ref()?;
             Some(process_box_areas_request(
@@ -574,6 +577,7 @@ impl Layout for LayoutThread {
     fn query_offset_parent(&self, node: TrustedNodeAddress) -> OffsetParentResponse {
         with_layout_state(|| {
             let node = unsafe { ServoLayoutNode::new(&node) };
+            self.ensure_stacking_context_tree_if_dirty();
             let stacking_context_tree = self.stacking_context_tree.borrow();
             let stacking_context_tree = stacking_context_tree.as_ref()?;
             process_offset_parent_query(self, &stacking_context_tree.paint_info.scroll_tree, node)
@@ -945,6 +949,7 @@ impl Layout for LayoutThread {
             {
                 return;
             }
+            self.need_new_display_list.set(true);
             self.build_stacking_context_tree(viewport_details);
         })
     }
@@ -2176,7 +2181,10 @@ impl LayoutThread {
             return false;
         }
 
-        if self.stacking_context_tree.borrow().is_none() && self.fragment_tree.borrow().is_some() {
+        if (self.stacking_context_tree.borrow().is_none() ||
+            self.need_new_stacking_context_tree.get()) &&
+            self.fragment_tree.borrow().is_some()
+        {
             self.need_new_display_list.set(true);
             self.build_stacking_context_tree(reflow_request.viewport_details);
         }
@@ -2385,6 +2393,25 @@ impl LayoutThread {
 
         *self.fragment_tree.borrow_mut() = Some(fragment_tree);
         true
+    }
+
+    fn ensure_stacking_context_tree_if_dirty(&self) {
+        if !self.need_new_stacking_context_tree.get() {
+            return;
+        }
+        if self.fragment_tree.borrow().is_none() {
+            return;
+        }
+        let Some(viewport_details) = self
+            .stacking_context_tree
+            .borrow()
+            .as_ref()
+            .map(|tree| tree.paint_info.viewport_details)
+        else {
+            return;
+        };
+        self.need_new_display_list.set(true);
+        self.build_stacking_context_tree(viewport_details);
     }
 
     fn build_stacking_context_tree_for_reflow(&self, reflow_request: &ReflowRequest) -> bool {

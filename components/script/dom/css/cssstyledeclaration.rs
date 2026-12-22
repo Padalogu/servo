@@ -207,14 +207,16 @@ macro_rules! css_properties(
         $(
             fn $getter(&self) -> DOMString {
                 debug_assert!(
-                    $id.enabled_for_all_content(),
+                    $id.enabled_for_all_content() ||
+                        $id == PropertyId::NonCustom(LonghandId::WritingMode.into()),
                     "Someone forgot a #[Pref] annotation"
                 );
                 self.get_property_value($id)
             }
             fn $setter(&self, cx: &mut JSContext, value: DOMString) -> ErrorResult {
                 debug_assert!(
-                    $id.enabled_for_all_content(),
+                    $id.enabled_for_all_content() ||
+                        $id == PropertyId::NonCustom(LonghandId::WritingMode.into()),
                     "Someone forgot a #[Pref] annotation"
                 );
                 self.set_property(cx, $id, value, DOMString::new())
@@ -525,7 +527,13 @@ impl CSSStyleDeclarationMethods<crate::DomTypeHolder> for CSSStyleDeclaration {
         if let Some(css_font_face_descriptors) = self.downcast::<CSSFontFaceDescriptors>() {
             css_font_face_descriptors.get_property_value(&property.str())
         } else {
-            let Ok(id) = PropertyId::parse_enabled_for_all_content(&property.str()) else {
+            let prop_str = property.str();
+            let Ok(id) = PropertyId::parse_enabled_for_all_content(&prop_str) else {
+                if self.readonly && prop_str.eq_ignore_ascii_case("writing-mode") {
+                    return self.get_property_value(PropertyId::NonCustom(
+                        LonghandId::WritingMode.into(),
+                    ));
+                }
                 return DOMString::new();
             };
             self.get_property_value(id)

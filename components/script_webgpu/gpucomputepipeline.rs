@@ -37,16 +37,11 @@ struct DroppableGPUComputePipeline {
 
 impl Drop for DroppableGPUComputePipeline {
     fn drop(&mut self) {
-        if let Err(e) = self
-            .channel
-            .0
-            .send(WebGPURequest::DropComputePipeline(self.compute_pipeline.0))
-        {
-            warn!(
-                "Failed to send WebGPURequest::DropComputePipeline({:?}) ({})",
-                self.compute_pipeline.0, e
-            );
-        };
+        crate::send_teardown_request(
+            &self.channel,
+            WebGPURequest::DropComputePipeline(self.compute_pipeline.0),
+            "WebGPURequest::DropComputePipeline",
+        );
     }
 }
 

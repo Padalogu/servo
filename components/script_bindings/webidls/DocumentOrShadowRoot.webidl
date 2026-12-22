@@ -28,6 +28,11 @@ partial interface mixin DocumentOrShadowRoot {
   [LegacyLenientSetter] readonly attribute Element? fullscreenElement;
 };
 
+// https://w3c.github.io/picture-in-picture/#documentorshadowroot-extensions
+partial interface mixin DocumentOrShadowRoot {
+  readonly attribute Element? pictureInPictureElement;
+};
+
 partial interface mixin DocumentOrShadowRoot {
   [Pref="dom_web_animations_enabled"]
   sequence<Animation> getAnimations();

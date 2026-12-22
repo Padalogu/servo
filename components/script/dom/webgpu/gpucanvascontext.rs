@@ -59,14 +59,13 @@ struct DroppableGPUCanvasContext {
 
 impl Drop for DroppableGPUCanvasContext {
     fn drop(&mut self) {
-        if let Err(error) = self.channel.0.send(WebGPURequest::DestroyContext {
-            context_id: self.context_id,
-        }) {
-            warn!(
-                "Failed to send DestroyContext({:?}): {error}",
-                self.context_id,
-            );
-        }
+        script_webgpu::send_teardown_request(
+            &self.channel,
+            WebGPURequest::DestroyContext {
+                context_id: self.context_id,
+            },
+            "WebGPURequest::DestroyContext",
+        );
     }
 }
 

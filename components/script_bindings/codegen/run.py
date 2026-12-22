@@ -177,9 +177,19 @@ def generate(config: Configuration, name: str, filename: str) -> None:
 def add_css_properties_attributes(css_properties_json: str, parser: Parser) -> None:
     from codegen import STYLO_PREF_PREFIX
     css_properties = json.load(open(css_properties_json, "rb"))
+
+    def pref_for(property_name: str, data: dict) -> str:
+        # Expose `writing-mode` / `writingMode` unconditionally on CSSStyleDeclaration
+        # so `getComputedStyle(el).writingMode` returns the standard initial value
+        # `"horizontal-tb"` even while `layout_css_writing_mode_enabled` is false.
+        # `CSS.supports` and inline setters remain gated by Stylo's pref check.
+        if property_name == "writing-mode" or not data["pref"]:
+            return ""
+        return f'Pref="{STYLO_PREF_PREFIX + data["pref"]}", '
+
     idl = "partial interface CSSStyleDeclaration {\n%s\n};\n" % "\n".join(
         "  [%sCEReactions, SetterThrows] attribute [LegacyNullToEmptyString] DOMString %s;" % (
-            (f'Pref="{STYLO_PREF_PREFIX + data["pref"]}", ' if data["pref"] else ""),
+            pref_for(property_name, data),
             attribute_name
         )
         for (kind, properties_list) in sorted(css_properties.items())

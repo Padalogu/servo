@@ -127,12 +127,11 @@ where
 
 impl<D: DomTypes> Drop for PlanarTexture<D> {
     fn drop(&mut self) {
-        if let Err(error) = self.channel.0.send(WebGPURequest::DropPlanarTexture(
-            self.texture_id.0,
-            self.texture_view_id.0,
-        )) {
-            warn!("Failed to send DropPlanarTexture ({error})");
-        }
+        crate::send_teardown_request(
+            &self.channel,
+            WebGPURequest::DropPlanarTexture(self.texture_id.0, self.texture_view_id.0),
+            "WebGPURequest::DropPlanarTexture",
+        );
     }
 }
 
@@ -146,16 +145,11 @@ struct DroppableGPUExternalTexture {
 
 impl Drop for DroppableGPUExternalTexture {
     fn drop(&mut self) {
-        if let Err(error) = self
-            .channel
-            .0
-            .send(WebGPURequest::DropExternalTexture(self.external_texture.0))
-        {
-            warn!(
-                "Failed to send DropExternalTexture ({:?}) ({error})",
-                self.external_texture.0
-            );
-        }
+        crate::send_teardown_request(
+            &self.channel,
+            WebGPURequest::DropExternalTexture(self.external_texture.0),
+            "WebGPURequest::DropExternalTexture",
+        );
     }
 }
 

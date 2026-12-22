@@ -5,7 +5,7 @@
 use euclid::default::{Point2D, Rect, Size2D, Transform2D, Vector2D};
 use malloc_size_of::MallocSizeOfOps;
 use paint_api::CrossProcessPaintApi;
-use pixels::Snapshot;
+use pixels::{Snapshot, SnapshotAlphaMode, SnapshotPixelFormat};
 use profile_traits::mem::Report;
 use servo_base::Epoch;
 use servo_canvas_traits::canvas::*;
@@ -27,6 +27,7 @@ pub(crate) struct CanvasData<DrawTarget: GenericDrawTarget> {
     draw_target: DrawTarget,
     paint_api: CrossProcessPaintApi,
     image_key: Option<ImageKey>,
+    current_filter: Vec<CanvasFilterOp>,
 }
 
 impl<DrawTarget: GenericDrawTarget> CanvasData<DrawTarget> {
@@ -38,7 +39,12 @@ impl<DrawTarget: GenericDrawTarget> CanvasData<DrawTarget> {
             draw_target: DrawTarget::new(size.max(MIN_WR_IMAGE_SIZE).cast()),
             paint_api,
             image_key: None,
+            current_filter: Vec::new(),
         }
+    }
+
+    pub(crate) fn set_filter(&mut self, filter: Vec<CanvasFilterOp>) {
+        self.current_filter = filter;
     }
 
     pub(crate) fn set_image_key(&mut self, image_key: ImageKey) {
@@ -108,13 +114,13 @@ impl<DrawTarget: GenericDrawTarget> CanvasData<DrawTarget> {
             );
         };
 
-        if shadow_options.need_to_draw_shadow() {
+        if !self.current_filter.is_empty() || shadow_options.need_to_draw_shadow() {
             let rect = Rect::new(
                 Point2D::new(dest_rect.origin.x as f32, dest_rect.origin.y as f32),
                 Size2D::new(dest_rect.size.width as f32, dest_rect.size.height as f32),
             );
 
-            self.draw_with_shadow(
+            self.draw_with_filter_and_shadow(
                 &rect,
                 shadow_options,
                 composition_options,
@@ -287,6 +293,7 @@ impl<DrawTarget: GenericDrawTarget> CanvasData<DrawTarget> {
             .max(MIN_WR_IMAGE_SIZE);
 
         // Step 1. Clear canvas's bitmap to transparent black.
+        self.current_filter.clear();
         self.draw_target = self
             .draw_target
             .create_similar_draw_target(&Size2D::new(size.width, size.height).cast());
@@ -347,8 +354,8 @@ impl<DrawTarget: GenericDrawTarget> CanvasData<DrawTarget> {
         }
 
         let bound_box = bounds.cast();
-        if shadow_options.need_to_draw_shadow() {
-            self.draw_with_shadow(
+        if !self.current_filter.is_empty() || shadow_options.need_to_draw_shadow() {
+            self.draw_with_filter_and_shadow(
                 &bounds,
                 shadow_options,
                 composition_options,
@@ -374,6 +381,98 @@ impl<DrawTarget: GenericDrawTarget> CanvasData<DrawTarget> {
                 &bound_box,
                 transform,
                 |dt, bounded_style| draw_fn(dt, bounded_style, composition_options, transform),
+            );
+        }
+    }
+
+    fn draw_with_filter_and_shadow<F>(
+        &mut self,
+        rect: &Rect<f32>,
+        shadow_options: ShadowOptions,
+        composition_options: CompositionOptions,
+        transform: Transform2D<f64>,
+        draw_source: F,
+    ) where
+        F: FnOnce(&mut DrawTarget, Transform2D<f64>, CompositionOptions),
+    {
+        if self.current_filter.is_empty() {
+            self.draw_with_shadow(rect, shadow_options, composition_options, transform, draw_source);
+            return;
+        }
+
+        let raw_src_rect = transform.outer_transformed_rect(&rect.cast()).round_out();
+        if raw_src_rect.size.width <= 0.0 || raw_src_rect.size.height <= 0.0 {
+            return;
+        }
+        let filter_ops = self.current_filter.clone();
+        let (filter_pad_x, filter_pad_y) = filter_expansion_padding(&filter_ops);
+        let canvas_rect = Rect::from_size(self.draw_target.get_size().cast::<f64>());
+        let shadow_pad = if shadow_options.need_to_draw_shadow()
+            && shadow_options.blur > 0.0
+            && shadow_options.blur.is_finite()
+        {
+            (shadow_options.blur * 1.5).ceil().min(4096.0)
+        } else {
+            0.0
+        };
+        let shadow_needed_rect = if shadow_options.need_to_draw_shadow() {
+            canvas_rect
+                .translate(-Vector2D::new(
+                    shadow_options.offset_x,
+                    shadow_options.offset_y,
+                ))
+                .inflate(shadow_pad, shadow_pad)
+        } else {
+            canvas_rect
+        };
+        let needed_rect = canvas_rect
+            .union(&shadow_needed_rect)
+            .inflate(filter_pad_x, filter_pad_y);
+        let expanded_src = raw_src_rect.inflate(filter_pad_x, filter_pad_y);
+        let Some(scratch_rect) = expanded_src.intersection(&needed_rect) else {
+            return;
+        };
+        let scratch_rect = scratch_rect.round_out();
+        if scratch_rect.size.width <= 0.0 || scratch_rect.size.height <= 0.0 {
+            return;
+        }
+
+        let mut new_draw_target = self.create_draw_target_for_shadow(&scratch_rect.cast());
+        let scratch_transform = transform
+            .then(&Transform2D::identity().pre_translate(-scratch_rect.origin.to_vector()));
+        let scratch_composition = CompositionOptions {
+            alpha: if shadow_options.need_to_draw_shadow() {
+                composition_options.alpha
+            } else {
+                1.0
+            },
+            composition_operation: CompositionOrBlending::Composition(CompositionStyle::SourceOver),
+        };
+        draw_source(&mut new_draw_target, scratch_transform, scratch_composition);
+
+        let mut snapshot = new_draw_target.snapshot();
+        apply_canvas_filters(&mut snapshot, &filter_ops);
+        let Some(filtered_surface) = self.draw_target.create_source_surface_from_data(snapshot)
+        else {
+            return;
+        };
+
+        if shadow_options.need_to_draw_shadow() {
+            self.draw_target.draw_surface_with_shadow(
+                filtered_surface,
+                &Point2D::new(scratch_rect.origin.x as f32, scratch_rect.origin.y as f32),
+                shadow_options,
+                composition_options,
+            );
+        } else {
+            let src_rect = Rect::from_size(scratch_rect.size);
+            self.draw_target.draw_surface(
+                filtered_surface,
+                scratch_rect,
+                src_rect,
+                Filter::Nearest,
+                composition_options,
+                Transform2D::identity(),
             );
         }
     }
@@ -559,6 +658,329 @@ fn stroke_shadow_margin(line_options: &LineOptions) -> f32 {
         _ => base,
     };
     base.max(miter) as f32 + 2.0
+}
+
+fn filter_expansion_padding(ops: &[CanvasFilterOp]) -> (f64, f64) {
+    let mut pad_x = 0.0_f64;
+    let mut pad_y = 0.0_f64;
+    for op in ops {
+        match *op {
+            CanvasFilterOp::Blur(sigma) if sigma.is_finite() && sigma > 0.0 => {
+                let p = (sigma as f64 * 3.0).ceil().min(256.0);
+                pad_x += p;
+                pad_y += p;
+            },
+            CanvasFilterOp::DropShadow {
+                offset_x,
+                offset_y,
+                blur,
+                ..
+            } => {
+                let bp = if blur.is_finite() && blur > 0.0 {
+                    (blur as f64 * 3.0).ceil().min(256.0)
+                } else {
+                    0.0
+                };
+                pad_x += offset_x.abs() as f64 + bp;
+                pad_y += offset_y.abs() as f64 + bp;
+            },
+            _ => {},
+        }
+    }
+    (pad_x.min(512.0), pad_y.min(512.0))
+}
+
+fn apply_canvas_filters(snapshot: &mut Snapshot, ops: &[CanvasFilterOp]) {
+    if ops.is_empty() {
+        return;
+    }
+    let width = snapshot.size().width as usize;
+    let height = snapshot.size().height as usize;
+    if width == 0 || height == 0 {
+        return;
+    }
+    snapshot.transform(
+        SnapshotAlphaMode::Transparent {
+            premultiplied: false,
+        },
+        SnapshotPixelFormat::RGBA,
+    );
+    let data = snapshot.as_raw_bytes_mut();
+    if data.len() < width * height * 4 {
+        return;
+    }
+
+    for op in ops {
+        match *op {
+            CanvasFilterOp::Blur(sigma) => {
+                if sigma.is_finite() && sigma > 0.05 {
+                    blur_rgba_unpremul_in_place(data, width, height, sigma.min(128.0));
+                }
+            },
+            CanvasFilterOp::Brightness(amount) => {
+                let a = amount.max(0.0);
+                for px in data.chunks_exact_mut(4) {
+                    px[0] = ((px[0] as f32) * a).clamp(0.0, 255.0).round() as u8;
+                    px[1] = ((px[1] as f32) * a).clamp(0.0, 255.0).round() as u8;
+                    px[2] = ((px[2] as f32) * a).clamp(0.0, 255.0).round() as u8;
+                }
+            },
+            CanvasFilterOp::Contrast(amount) => {
+                let a = amount.max(0.0);
+                let intercept = 127.5 * (1.0 - a);
+                for px in data.chunks_exact_mut(4) {
+                    px[0] = ((px[0] as f32) * a + intercept).clamp(0.0, 255.0).round() as u8;
+                    px[1] = ((px[1] as f32) * a + intercept).clamp(0.0, 255.0).round() as u8;
+                    px[2] = ((px[2] as f32) * a + intercept).clamp(0.0, 255.0).round() as u8;
+                }
+            },
+            CanvasFilterOp::Grayscale(amount) => {
+                let t = amount.clamp(0.0, 1.0);
+                let inv = 1.0 - t;
+                let m = [
+                    0.2126 + 0.7874 * inv,
+                    0.7152 - 0.7152 * inv,
+                    0.0722 - 0.0722 * inv,
+                    0.2126 - 0.2126 * inv,
+                    0.7152 + 0.2848 * inv,
+                    0.0722 - 0.0722 * inv,
+                    0.2126 - 0.2126 * inv,
+                    0.7152 - 0.7152 * inv,
+                    0.0722 + 0.9278 * inv,
+                ];
+                apply_rgb_matrix(data, &m);
+            },
+            CanvasFilterOp::Sepia(amount) => {
+                let t = amount.clamp(0.0, 1.0);
+                let inv = 1.0 - t;
+                let m = [
+                    0.393 + 0.607 * inv,
+                    0.769 - 0.769 * inv,
+                    0.189 - 0.189 * inv,
+                    0.349 - 0.349 * inv,
+                    0.686 + 0.314 * inv,
+                    0.168 - 0.168 * inv,
+                    0.272 - 0.272 * inv,
+                    0.534 - 0.534 * inv,
+                    0.131 + 0.869 * inv,
+                ];
+                apply_rgb_matrix(data, &m);
+            },
+            CanvasFilterOp::Saturate(amount) => {
+                let s = amount.max(0.0);
+                let m = [
+                    0.213 + 0.787 * s,
+                    0.715 - 0.715 * s,
+                    0.072 - 0.072 * s,
+                    0.213 - 0.213 * s,
+                    0.715 + 0.285 * s,
+                    0.072 - 0.072 * s,
+                    0.213 - 0.213 * s,
+                    0.715 - 0.715 * s,
+                    0.072 + 0.928 * s,
+                ];
+                apply_rgb_matrix(data, &m);
+            },
+            CanvasFilterOp::HueRotate(rad) => {
+                let (sin_v, cos_v) = rad.sin_cos();
+                let m = [
+                    0.213 + cos_v * 0.787 - sin_v * 0.213,
+                    0.715 - cos_v * 0.715 - sin_v * 0.715,
+                    0.072 - cos_v * 0.072 + sin_v * 0.928,
+                    0.213 - cos_v * 0.213 + sin_v * 0.143,
+                    0.715 + cos_v * 0.285 + sin_v * 0.140,
+                    0.072 - cos_v * 0.072 - sin_v * 0.283,
+                    0.213 - cos_v * 0.213 - sin_v * 0.787,
+                    0.715 - cos_v * 0.715 + sin_v * 0.715,
+                    0.072 + cos_v * 0.928 + sin_v * 0.072,
+                ];
+                apply_rgb_matrix(data, &m);
+            },
+            CanvasFilterOp::Invert(amount) => {
+                let t = amount.clamp(0.0, 1.0);
+                let slope = 1.0 - 2.0 * t;
+                let offset = 255.0 * t;
+                for px in data.chunks_exact_mut(4) {
+                    px[0] = ((px[0] as f32) * slope + offset).clamp(0.0, 255.0).round() as u8;
+                    px[1] = ((px[1] as f32) * slope + offset).clamp(0.0, 255.0).round() as u8;
+                    px[2] = ((px[2] as f32) * slope + offset).clamp(0.0, 255.0).round() as u8;
+                }
+            },
+            CanvasFilterOp::Opacity(amount) => {
+                let a = amount.clamp(0.0, 1.0);
+                for px in data.chunks_exact_mut(4) {
+                    px[3] = ((px[3] as f32) * a).clamp(0.0, 255.0).round() as u8;
+                }
+            },
+            CanvasFilterOp::DropShadow {
+                offset_x,
+                offset_y,
+                blur,
+                color,
+            } => {
+                apply_drop_shadow_in_place(data, width, height, offset_x, offset_y, blur, color);
+            },
+        }
+    }
+}
+
+fn apply_rgb_matrix(data: &mut [u8], m: &[f32; 9]) {
+    for px in data.chunks_exact_mut(4) {
+        let r = px[0] as f32;
+        let g = px[1] as f32;
+        let b = px[2] as f32;
+        px[0] = (m[0] * r + m[1] * g + m[2] * b).clamp(0.0, 255.0).round() as u8;
+        px[1] = (m[3] * r + m[4] * g + m[5] * b).clamp(0.0, 255.0).round() as u8;
+        px[2] = (m[6] * r + m[7] * g + m[8] * b).clamp(0.0, 255.0).round() as u8;
+    }
+}
+
+fn blur_channel_separable(src: &[f32], width: usize, height: usize, sigma: f32) -> Vec<f32> {
+    let radius = (3.0 * sigma).ceil().min(128.0) as isize;
+    if radius <= 0 {
+        return src.to_vec();
+    }
+    let two_sigma_sq = 2.0 * sigma * sigma;
+    let mut kernel = Vec::with_capacity((2 * radius + 1) as usize);
+    let mut sum = 0.0_f32;
+    for k in -radius..=radius {
+        let w = (-((k * k) as f32) / two_sigma_sq).exp();
+        kernel.push(w);
+        sum += w;
+    }
+    for w in &mut kernel {
+        *w /= sum;
+    }
+
+    let mut tmp = vec![0.0_f32; width * height];
+    for y in 0..height {
+        let row = y * width;
+        for x in 0..width {
+            let mut acc = 0.0_f32;
+            for (ki, &kw) in kernel.iter().enumerate() {
+                let sx = x as isize + ki as isize - radius;
+                if sx >= 0 && (sx as usize) < width {
+                    acc += src[row + sx as usize] * kw;
+                }
+            }
+            tmp[row + x] = acc;
+        }
+    }
+
+    let mut out = vec![0.0_f32; width * height];
+    for y in 0..height {
+        for x in 0..width {
+            let mut acc = 0.0_f32;
+            for (ki, &kw) in kernel.iter().enumerate() {
+                let sy = y as isize + ki as isize - radius;
+                if sy >= 0 && (sy as usize) < height {
+                    acc += tmp[sy as usize * width + x] * kw;
+                }
+            }
+            out[y * width + x] = acc;
+        }
+    }
+    out
+}
+
+fn blur_rgba_unpremul_in_place(data: &mut [u8], width: usize, height: usize, sigma: f32) {
+    let n = width * height;
+    let mut pr = vec![0.0_f32; n];
+    let mut pg = vec![0.0_f32; n];
+    let mut pb = vec![0.0_f32; n];
+    let mut pa = vec![0.0_f32; n];
+    for i in 0..n {
+        let a = data[i * 4 + 3] as f32 / 255.0;
+        pr[i] = (data[i * 4] as f32 / 255.0) * a;
+        pg[i] = (data[i * 4 + 1] as f32 / 255.0) * a;
+        pb[i] = (data[i * 4 + 2] as f32 / 255.0) * a;
+        pa[i] = a;
+    }
+    let br = blur_channel_separable(&pr, width, height, sigma);
+    let bg = blur_channel_separable(&pg, width, height, sigma);
+    let bb = blur_channel_separable(&pb, width, height, sigma);
+    let ba = blur_channel_separable(&pa, width, height, sigma);
+    for i in 0..n {
+        let a = ba[i].clamp(0.0, 1.0);
+        if a > 1e-6 {
+            data[i * 4] = ((br[i] / a).clamp(0.0, 1.0) * 255.0).round() as u8;
+            data[i * 4 + 1] = ((bg[i] / a).clamp(0.0, 1.0) * 255.0).round() as u8;
+            data[i * 4 + 2] = ((bb[i] / a).clamp(0.0, 1.0) * 255.0).round() as u8;
+            data[i * 4 + 3] = (a * 255.0).round() as u8;
+        } else {
+            data[i * 4] = 0;
+            data[i * 4 + 1] = 0;
+            data[i * 4 + 2] = 0;
+            data[i * 4 + 3] = 0;
+        }
+    }
+}
+
+fn apply_drop_shadow_in_place(
+    data: &mut [u8],
+    width: usize,
+    height: usize,
+    offset_x: f32,
+    offset_y: f32,
+    blur: f32,
+    color: style::color::AbsoluteColor,
+) {
+    let srgb = color.into_srgb_legacy();
+    let sa = srgb.alpha.clamp(0.0, 1.0);
+    if sa <= 0.0 {
+        return;
+    }
+    let sr = srgb.components.0.clamp(0.0, 1.0);
+    let sg = srgb.components.1.clamp(0.0, 1.0);
+    let sb = srgb.components.2.clamp(0.0, 1.0);
+
+    let n = width * height;
+    let dx = offset_x.round() as isize;
+    let dy = offset_y.round() as isize;
+    let mut shifted_alpha = vec![0.0_f32; n];
+    for y in 0..height {
+        let sy = y as isize - dy;
+        if sy < 0 || sy as usize >= height {
+            continue;
+        }
+        for x in 0..width {
+            let sx = x as isize - dx;
+            if sx < 0 || sx as usize >= width {
+                continue;
+            }
+            shifted_alpha[y * width + x] =
+                data[(sy as usize * width + sx as usize) * 4 + 3] as f32 / 255.0;
+        }
+    }
+    let shadow_alpha = if blur.is_finite() && blur > 0.05 {
+        blur_channel_separable(&shifted_alpha, width, height, blur.min(128.0))
+    } else {
+        shifted_alpha
+    };
+
+    for i in 0..n {
+        let src_a = data[i * 4 + 3] as f32 / 255.0;
+        let src_r = data[i * 4] as f32 / 255.0;
+        let src_g = data[i * 4 + 1] as f32 / 255.0;
+        let src_b = data[i * 4 + 2] as f32 / 255.0;
+
+        let dst_a = (shadow_alpha[i] * sa).clamp(0.0, 1.0);
+        let out_a = src_a + dst_a * (1.0 - src_a);
+        if out_a > 1e-6 {
+            let out_r = (src_r * src_a + sr * dst_a * (1.0 - src_a)) / out_a;
+            let out_g = (src_g * src_a + sg * dst_a * (1.0 - src_a)) / out_a;
+            let out_b = (src_b * src_a + sb * dst_a * (1.0 - src_a)) / out_a;
+            data[i * 4] = (out_r.clamp(0.0, 1.0) * 255.0).round() as u8;
+            data[i * 4 + 1] = (out_g.clamp(0.0, 1.0) * 255.0).round() as u8;
+            data[i * 4 + 2] = (out_b.clamp(0.0, 1.0) * 255.0).round() as u8;
+            data[i * 4 + 3] = (out_a.clamp(0.0, 1.0) * 255.0).round() as u8;
+        } else {
+            data[i * 4] = 0;
+            data[i * 4 + 1] = 0;
+            data[i * 4 + 2] = 0;
+            data[i * 4 + 3] = 0;
+        }
+    }
 }
 
 pub(crate) trait RectToi32 {

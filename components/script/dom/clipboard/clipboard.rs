@@ -11,11 +11,15 @@ use js::context::JSContext;
 use js::realm::CurrentRealm;
 use js::rust::HandleValue as SafeHandleValue;
 use script_bindings::reflector::reflect_dom_object;
+use servo_base::generic_channel::GenericCallback;
 use servo_constellation_traits::BlobImpl;
 
-use super::clipboarditem::Representation;
+use super::clipboarditem::{ClipboardItem, Representation};
 use crate::dom::bindings::codegen::Bindings::ClipboardBinding::{
     ClipboardMethods, PresentationStyle,
+};
+use crate::dom::bindings::conversions::{
+    ConversionResult, FromJSValConvertible, StringificationBehavior,
 };
 use crate::dom::bindings::error::Error;
 use crate::dom::bindings::refcounted::TrustedPromise;
@@ -78,6 +82,56 @@ impl Callback for RepresentationDataPromiseRejectionHandler {
     }
 }
 
+/// The fulfillment handler for `Clipboard.write()`.
+#[derive(Clone, JSTraceable, MallocSizeOf)]
+#[cfg_attr(crown, crown::unrooted_must_root_lint::must_root)]
+struct WriteClipboardFulfillmentHandler {
+    promise: TracedPromise,
+}
+
+impl js::gc::Rootable for WriteClipboardFulfillmentHandler {}
+
+impl Callback for WriteClipboardFulfillmentHandler {
+    fn callback(&self, cx: &mut CurrentRealm, v: SafeHandleValue) {
+        let global = self.promise.global();
+        let text = if v.get().is_string() {
+            match DOMString::from_jsval(cx, v, StringificationBehavior::Default) {
+                Ok(ConversionResult::Success(s)) => Some(String::from(s)),
+                _ => None,
+            }
+        } else if let Ok(ConversionResult::Success(blob)) = DomRoot::<Blob>::from_jsval(cx, v, ()) {
+            blob.get_bytes()
+                .ok()
+                .map(|bytes| String::from_utf8_lossy(&bytes).into_owned())
+        } else {
+            None
+        };
+
+        if let Some(text) = text {
+            let window = global.as_window();
+            window.send_to_embedder(EmbedderMsg::SetClipboardText(window.webview_id(), text));
+            self.promise.resolve_native(cx, &());
+        } else {
+            self.promise.reject_error(cx, Error::Data(None));
+        }
+    }
+}
+
+/// The rejection handler for `Clipboard.write()`.
+#[derive(Clone, JSTraceable, MallocSizeOf)]
+#[cfg_attr(crown, crown::unrooted_must_root_lint::must_root)]
+struct WriteClipboardRejectionHandler {
+    promise: TracedPromise,
+}
+
+impl js::gc::Rootable for WriteClipboardRejectionHandler {}
+
+impl Callback for WriteClipboardRejectionHandler {
+    fn callback(&self, cx: &mut CurrentRealm, _v: SafeHandleValue) {
+        self.promise.reject_error(cx, Error::NotAllowed(None));
+    }
+}
+
 #[dom_struct]
 pub(crate) struct Clipboard {
     event_target: EventTarget,
@@ -96,6 +150,35 @@ impl Clipboard {
 }
 
 impl ClipboardMethods<crate::DomTypeHolder> for Clipboard {
+    /// <https://w3c.github.io/clipboard-apis/#dom-clipboard-read>
+    fn Read(&self, realm: &mut CurrentRealm) -> RootedPromise {
+        let global = self.global();
+        let p = Promise::new_in_realm(realm);
+        let window = global.as_window();
+        let mut trusted_promise = Some(TrustedPromise::from(&p));
+        let task_source = global.task_manager().clipboard_task_source().to_sendable();
+        let Ok(callback) = GenericCallback::new(move |result: Result<Result<String, String>, _>| {
+            let Some(trusted_promise) = trusted_promise.take() else {
+                return;
+            };
+            let clipboard_result = result.unwrap_or_else(|_| Err(String::new()));
+            task_source.queue(task!(read_clipboard_items: move |cx| {
+                let promise = trusted_promise.root(cx);
+                let global = promise.global();
+                let items: Vec<DomRoot<ClipboardItem>> = match clipboard_result {
+                    Ok(text) => vec![ClipboardItem::new_from_text(cx, global.as_window(), text)],
+                    Err(_) => Vec::new(),
+                };
+                promise.resolve_native(cx, &items);
+            }));
+        }) else {
+            p.reject_error(realm, Error::NotAllowed(None));
+            return p;
+        };
+        window.send_to_embedder(EmbedderMsg::GetClipboardText(window.webview_id(), callback));
+        p
+    }
+
     /// <https://w3c.github.io/clipboard-apis/#dom-clipboard-readtext>
     fn ReadText(&self, realm: &mut CurrentRealm) -> RootedPromise {
         // Step 1 Let realm be this's relevant realm.
@@ -121,6 +204,44 @@ impl ClipboardMethods<crate::DomTypeHolder> for Clipboard {
         // given realm’s global object, to perform the below steps:
         // NOTE: We queue the task inside route_promise and perform the steps inside handle_response
 
+        p
+    }
+
+    /// <https://w3c.github.io/clipboard-apis/#dom-clipboard-write>
+    fn Write(&self, realm: &mut CurrentRealm, data: Vec<DomRoot<ClipboardItem>>) -> RootedPromise {
+        let global = self.global();
+        let p = Promise::new_in_realm(realm);
+
+        if data.is_empty() {
+            p.resolve_native(realm, &());
+            return p;
+        }
+
+        let Some(rep_promise) = data
+            .iter()
+            .find_map(|item| item.find_text_representation(realm))
+        else {
+            p.reject_error(realm, Error::NotAllowed(None));
+            return p;
+        };
+
+        rooted!(&in(realm) let mut fulfillment_handler = Some(WriteClipboardFulfillmentHandler {
+            promise: p.to_traced(),
+        }));
+        rooted!(&in(realm) let mut rejection_handler = Some(WriteClipboardRejectionHandler {
+            promise: p.to_traced(),
+        }));
+        let handler = PromiseNativeHandler::new(
+            realm,
+            &global,
+            fulfillment_handler
+                .take()
+                .map(|handler| Box::new(handler) as Box<dyn Callback>),
+            rejection_handler
+                .take()
+                .map(|handler| Box::new(handler) as Box<dyn Callback>),
+        );
+        rep_promise.append_native_handler(realm, &handler);
         p
     }
 

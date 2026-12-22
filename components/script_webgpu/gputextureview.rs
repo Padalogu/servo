@@ -4,7 +4,6 @@
 
 use dom_struct::dom_struct;
 use js::context::{JSContext, NoGC};
-use log::warn;
 use malloc_size_of_derive::MallocSizeOf;
 use script_bindings::DomTypes;
 use script_bindings::cell::DomRefCell;
@@ -30,16 +29,11 @@ struct DroppableGPUTextureView {
 
 impl Drop for DroppableGPUTextureView {
     fn drop(&mut self) {
-        if let Err(e) = self
-            .channel
-            .0
-            .send(WebGPURequest::DropTextureView(self.texture_view.0))
-        {
-            warn!(
-                "Failed to send DropTextureView ({:?}) ({})",
-                self.texture_view.0, e
-            );
-        }
+        crate::send_teardown_request(
+            &self.channel,
+            WebGPURequest::DropTextureView(self.texture_view.0),
+            "WebGPURequest::DropTextureView",
+        );
     }
 }
 

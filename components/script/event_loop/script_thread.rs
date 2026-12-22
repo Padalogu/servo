@@ -787,19 +787,17 @@ impl ScriptThread {
     ) -> bool {
         // Step 6. If the result of should navigation request of type be blocked by Content
         // Security Policy? given request and cspNavigationType is "Blocked", then return.
-        if !Self::can_navigate_to_javascript_url(
+        // Step 7. Let newDocument be the result of evaluating a javascript: URL given targetNavigable,
+        // url, initiatorOrigin, and userInvolvement.
+        let created_new_document = Self::can_navigate_to_javascript_url(
             cx,
             initiator_global,
             target_global,
             load_data,
             container,
-        ) {
-            return false;
-        }
+        ) && Self::evaluate_a_javascript_url(cx, target_global, load_data);
 
-        // Step 7. Let newDocument be the result of evaluating a javascript: URL given targetNavigable,
-        // url, initiatorOrigin, and userInvolvement.
-        if !Self::evaluate_a_javascript_url(cx, target_global, load_data) {
+        if !created_new_document {
             // Step 8. If newDocument is null:
             let window_proxy = target_global.as_window().window_proxy();
             if let Some(frame_element) = window_proxy

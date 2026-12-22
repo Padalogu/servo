@@ -861,6 +861,7 @@ impl BoxFragment {
         self.set_cumulative_content_rect(&cumulative_containing_block);
 
         if self.base.flags.contains(FragmentFlags::IS_COLLAPSED) {
+            self.clear_stacking_context_tree_traversal_data_recursively();
             return false;
         }
 
@@ -1982,6 +1983,13 @@ impl BoxFragment {
                         clear_stacking_context_tree_traversal_data_on_fragments(
                             &positioning_fragment.children,
                         );
+                    },
+                    Fragment::AbsoluteOrFixedPositionedPlaceholder(hoisted_shared_fragment) => {
+                        if let Some(ref inner) = hoisted_shared_fragment.borrow().fragment {
+                            clear_stacking_context_tree_traversal_data_on_fragments(
+                                std::slice::from_ref(inner),
+                            );
+                        }
                     },
                     _ => {},
                 }

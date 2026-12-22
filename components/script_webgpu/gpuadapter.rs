@@ -43,16 +43,11 @@ struct DroppableGPUAdapter {
 
 impl Drop for DroppableGPUAdapter {
     fn drop(&mut self) {
-        if let Err(e) = self
-            .channel
-            .0
-            .send(WebGPURequest::DropAdapter(self.adapter.0))
-        {
-            warn!(
-                "Failed to send WebGPURequest::DropAdapter({:?}) ({})",
-                self.adapter.0, e
-            );
-        };
+        crate::send_teardown_request(
+            &self.channel,
+            WebGPURequest::DropAdapter(self.adapter.0),
+            "WebGPURequest::DropAdapter",
+        );
     }
 }
 

@@ -568,7 +568,8 @@ impl<'dom> style::dom::TElement for ServoDangerousStyleElement<'dom> {
 
             if old_box.display != new_box.display ||
                 old_box.float != new_box.float ||
-                old_box.position != new_box.position
+                old_box.position != new_box.position ||
+                old_box.content_visibility != new_box.content_visibility
             {
                 return true;
             }

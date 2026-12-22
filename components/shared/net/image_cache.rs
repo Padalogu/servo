@@ -390,4 +390,16 @@ pub trait ImageCache: Sync + Send {
     ) -> Option<Arc<RasterImage>> {
         None
     }
+
+    /// Synchronously rasterizes a cached vector image (`SVG`) into a [`RasterImage`] at
+    /// `requested_size` (falling back to the SVG's natural size when either dimension is 0).
+    /// Used by synchronous JS APIs such as `CanvasRenderingContext2D.drawImage`,
+    /// `createImageBitmap`, and WebGL/WebGPU texture uploads for SVG `<img>` sources.
+    fn rasterize_vector_image_sync(
+        &self,
+        _image_id: VectorImageId,
+        _requested_size: DeviceIntSize,
+    ) -> Option<RasterImage> {
+        None
+    }
 }

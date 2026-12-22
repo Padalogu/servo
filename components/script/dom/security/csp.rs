@@ -13,6 +13,7 @@ use content_security_policy::{
     Origin, ParserMetadata, PolicyDisposition, PolicySource, Request, Response as CspResponse,
     ViolationResource,
 };
+use html5ever::local_name;
 use http::header::{HeaderMap, HeaderValue, ValueIter};
 use hyper_serde::Serde;
 use js::context::JSContext;
@@ -291,9 +292,17 @@ impl CspReporting for Option<CspList> {
         let Some(csp_list) = self else {
             return false;
         };
+        let nonce_val = el.nonce_value();
+        let trimmed_nonce = nonce_val.trim();
+        // Match HTMLScriptElement external nonce handling: elements with a `nonce` content
+        // attribute must pass `is_nonceable()` (dangling-markup check), while elements whose
+        // `[[CryptographicNonce]]` internal slot was set via JS `.nonce = ...` without a
+        // content attribute use the internal slot directly.
         let element = CspElement {
-            nonce: if el.is_nonceable() {
-                Some(Cow::Owned(el.nonce_value().trim().to_owned()))
+            nonce: if !trimmed_nonce.is_empty() &&
+                (el.is_nonceable() || !el.has_attribute(&local_name!("nonce")))
+            {
+                Some(Cow::Owned(trimmed_nonce.to_owned()))
             } else {
                 None
             },

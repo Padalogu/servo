@@ -65,7 +65,7 @@ use style::shared_lock::Locked;
 use style::str::string_as_ascii_lowercase;
 use style::stylesheets::layer_rule::LayerOrder;
 use style::stylesheets::{CssRuleType, UrlExtraData};
-use style::values::computed::{Overflow, UserSelect};
+use style::values::computed::{ContentVisibility, Overflow, UserSelect};
 use style::values::generics::NonNegative;
 use style::values::generics::position::PreferredRatio;
 use style::values::generics::ratio::Ratio;
@@ -5093,6 +5093,11 @@ impl ElementMethods<crate::DomTypeHolder> for Element {
                 return false;
             };
             if s.get_display().is_none() {
+                return false;
+            }
+            if elem.upcast::<Node>() != node &&
+                s.get_box().content_visibility == ContentVisibility::Hidden
+            {
                 return false;
             }
             if check_opacity && s.get_effects().opacity == 0.0 {

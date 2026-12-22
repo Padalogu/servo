@@ -101,6 +101,7 @@ use style::stylesheet_set::DocumentStylesheetSet;
 use style::stylesheets::{Origin, OriginSet, Stylesheet};
 use style::stylist::Stylist;
 use stylo_atoms::Atom;
+use stylo_dom::ElementState;
 use time::Duration as TimeDuration;
 use url::{Host, Position};
 use webrender_api::ExternalScrollId;
@@ -682,6 +683,9 @@ pub(crate) struct Document {
 
     /// Entry node for fullscreen.
     fullscreen_element: MutNullableDom<Element>,
+    /// Active Picture-in-Picture video element and window for this document.
+    picture_in_picture_element: MutNullableDom<crate::dom::html::htmlvideoelement::HTMLVideoElement>,
+    picture_in_picture_window: MutNullableDom<crate::dom::pictureinpicture::PictureInPictureWindow>,
     /// <https://drafts.csswg.org/css-view-transitions-1/#document-active-view-transition>
     active_view_transition: MutNullableDom<ViewTransition>,
     /// <https://fullscreen.spec.whatwg.org/#top-layer>
@@ -5818,6 +5822,8 @@ impl Document {
             ignore_opens_during_unload_counter: Default::default(),
             spurious_animation_frames: Cell::new(0),
             fullscreen_element: MutNullableDom::new(None),
+            picture_in_picture_element: MutNullableDom::new(None),
+            picture_in_picture_window: MutNullableDom::new(None),
             top_layer_elements: Default::default(),
             showing_auto_popovers: Default::default(),
             popover_pointerdown_target: MutNullableDom::new(None),
@@ -6528,6 +6534,50 @@ impl Document {
         self.fullscreen_element.set(element);
     }
 
+    pub(crate) fn picture_in_picture_element(
+        &self,
+    ) -> Option<DomRoot<crate::dom::html::htmlvideoelement::HTMLVideoElement>> {
+        self.picture_in_picture_element.get()
+    }
+
+    pub(crate) fn picture_in_picture_window(
+        &self,
+    ) -> Option<DomRoot<crate::dom::pictureinpicture::PictureInPictureWindow>> {
+        self.picture_in_picture_window.get()
+    }
+
+    pub(crate) fn set_picture_in_picture_state(
+        &self,
+        video: Option<&crate::dom::html::htmlvideoelement::HTMLVideoElement>,
+        window: Option<&crate::dom::pictureinpicture::PictureInPictureWindow>,
+    ) {
+        self.picture_in_picture_element.set(video);
+        self.picture_in_picture_window.set(window);
+    }
+
+    pub(crate) fn clear_picture_in_picture(&self, cx: &mut JSContext) -> bool {
+        let Some(video) = self.picture_in_picture_element.get() else {
+            return false;
+        };
+        let pip_window = self.picture_in_picture_window.get();
+        self.picture_in_picture_element.set(None);
+        self.picture_in_picture_window.set(None);
+        if let Some(pip_window) = pip_window {
+            let event = crate::dom::pictureinpicture::PictureInPictureEvent::new(
+                cx,
+                &self.global(),
+                Atom::from("leavepictureinpicture"),
+                EventBubbles::Bubbles,
+                EventCancelable::NotCancelable,
+                &pip_window,
+            );
+            event
+                .upcast::<Event>()
+                .fire(cx, video.upcast::<EventTarget>());
+        }
+        true
+    }
+
     /// <https://fullscreen.spec.whatwg.org/#add-an-element-to-the-top-layer>
     pub(crate) fn add_to_top_layer(&self, element: &Element) {
         let mut top_layer = self.top_layer_elements.borrow_mut();
@@ -6541,6 +6591,20 @@ impl Document {
         self.top_layer_elements
             .borrow_mut()
             .retain(|el| &**el != element);
+    }
+
+    /// Returns the topmost open modal `<dialog>` blocking this document, if any.
+    /// <https://html.spec.whatwg.org/multipage/#blocked-by-a-modal-dialog>
+    pub(crate) fn blocking_modal_dialog(&self) -> Option<DomRoot<Element>> {
+        self.top_layer_elements
+            .borrow()
+            .iter()
+            .rev()
+            .find(|el| {
+                el.is::<crate::dom::html::interactive::htmldialogelement::HTMLDialogElement>() &&
+                    el.state().contains(ElementState::MODAL)
+            })
+            .map(|el| DomRoot::from_ref(&**el))
     }
 
     pub(crate) fn push_showing_auto_popover(&self, popover: &HTMLElement) {
@@ -10419,6 +10483,37 @@ impl DocumentMethods<crate::DomTypeHolder> for Document {
     /// <https://fullscreen.spec.whatwg.org/#dom-document-exitfullscreen>
     fn ExitFullscreen(&self, cx: &mut CurrentRealm) -> RootedPromise {
         self.exit_fullscreen(cx)
+    }
+
+    /// <https://w3c.github.io/picture-in-picture/#dom-document-pictureinpictureenabled>
+    fn PictureInPictureEnabled(&self) -> bool {
+        self.is_fully_active()
+    }
+
+    /// <https://w3c.github.io/picture-in-picture/#dom-documentorshadowroot-pictureinpictureelement>
+    fn GetPictureInPictureElement(&self) -> Option<DomRoot<Element>> {
+        DocumentOrShadowRoot::get_fullscreen_element(
+            &self.node,
+            self.picture_in_picture_element
+                .get()
+                .map(DomRoot::upcast::<Element>),
+        )
+    }
+
+    /// <https://w3c.github.io/picture-in-picture/#dom-document-exitpictureinpicture>
+    fn ExitPictureInPicture(&self, cx: &mut CurrentRealm) -> RootedPromise {
+        let promise = Promise::new_in_realm(cx);
+        if !self.clear_picture_in_picture(cx) {
+            promise.reject_error(
+                cx,
+                Error::InvalidState(Some(
+                    "There is no Picture-in-Picture element in this document.".to_owned(),
+                )),
+            );
+            return promise;
+        }
+        promise.resolve_native(cx, &());
+        promise
     }
 
     /// <https://privacycg.github.io/storage-access/#dom-document-hasstorageaccess>

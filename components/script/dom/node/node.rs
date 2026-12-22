@@ -2396,8 +2396,17 @@ impl Node {
     /// <https://html.spec.whatwg.org/multipage/#inert>
     /// A node (in particular elements and text nodes) can be inert.
     ///
-    /// Inertness is propagated using the internal `-moz-inert` property.
+    /// Inertness is propagated using the internal `-moz-inert` property and
+    /// modal `<dialog>` blocking (`showModal()`).
     pub(crate) fn is_inert(&self) -> bool {
+        if let Some(modal_dialog) = self.owner_doc().blocking_modal_dialog() {
+            if !self
+                .inclusive_ancestors(ShadowIncluding::Yes)
+                .any(|ancestor| &*ancestor == modal_dialog.upcast::<Node>())
+            {
+                return true;
+            }
+        }
         self.downcast::<Element>()
             .and_then(Element::style)
             .is_some_and(|style| {
