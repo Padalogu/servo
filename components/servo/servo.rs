@@ -33,7 +33,8 @@ use layout_api::ScriptThreadFactory;
 use log::{Log, Metadata, Record, debug, warn};
 use media::{GlApi, NativeDisplay, WindowGLContext};
 use net::connector::{
-    CnameBlockFilter, clear_dns_cache, set_cname_block_filter, set_cname_test_overrides,
+    CnameBlockFilter, clear_dns_cache, clear_tls_certificate_overrides,
+    has_tls_certificate_override, set_cname_block_filter, set_cname_test_overrides,
 };
 use net::embedder::NetToEmbedderMsg;
 use net::request_interceptor::{
@@ -1272,6 +1273,27 @@ impl Servo {
         clear_dns_cache();
     }
 
+    /// Returns `true` if `host` currently has an active user-accepted TLS certificate error override.
+    pub fn has_tls_certificate_override(&self, host: &str) -> bool {
+        has_tls_certificate_override(host)
+    }
+
+    /// Clears all active user-accepted TLS certificate error overrides.
+    pub fn clear_tls_certificate_overrides(&self) {
+        clear_tls_certificate_overrides();
+    }
+
+    /// Registers a one-shot embedder sandbox hook invoked inside `run_content_process`
+    /// immediately after IPC bootstrap (`unprivileged_content_receiver.recv()` and `prefs::set`),
+    /// before `script::init()` and `media_platform::init()`.
+    ///
+    /// If the hook returns `Err(msg)`, `run_content_process` logs to stderr and terminates
+    /// fail-closed with exit code 1.
+    #[cfg(feature = "multiprocess")]
+    pub fn set_content_process_sandbox_hook(hook: fn() -> Result<(), String>) {
+        let _ = CONTENT_PROCESS_SANDBOX_HOOK.set(hook);
+    }
+
     /// Registers or clears the global HTTP trace observer invoked by `net::http_loader`.
     pub fn set_http_trace_observer(&self, observer: Option<HttpTraceObserver>) {
         set_http_trace_observer(observer);
@@ -1613,6 +1635,10 @@ fn set_logger(script_to_constellation_sender: ScriptToConstellationSender) {
     log::set_max_level(filter);
 }
 
+#[cfg(feature = "multiprocess")]
+static CONTENT_PROCESS_SANDBOX_HOOK: std::sync::OnceLock<fn() -> Result<(), String>> =
+    std::sync::OnceLock::new();
+
 /// Content process entry point.
 #[cfg(feature = "multiprocess")]
 pub fn run_content_process(token: String) {
@@ -1627,6 +1653,14 @@ pub fn run_content_process(token: String) {
     let unprivileged_content = unprivileged_content_receiver.recv().unwrap();
     opts::initialize_options(unprivileged_content.opts());
     prefs::set(unprivileged_content.prefs().clone());
+
+    // Enter embedder-provided content-process sandbox before script/media initialization (fail-closed).
+    if let Some(hook) = CONTENT_PROCESS_SANDBOX_HOOK.get() {
+        if let Err(err) = hook() {
+            eprintln!("content-process sandbox hook failed (fail-closed): {err}");
+            std::process::exit(1);
+        }
+    }
 
     // Enter the sandbox if necessary.
     if opts::get().sandbox {
