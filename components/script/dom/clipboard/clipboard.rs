@@ -10,6 +10,8 @@ use embedder_traits::EmbedderMsg;
 use js::context::JSContext;
 use js::realm::CurrentRealm;
 use js::rust::HandleValue as SafeHandleValue;
+use script_bindings::codegen::GenericBindings::DocumentBinding::DocumentMethods;
+use script_bindings::codegen::GenericBindings::WindowBinding::WindowMethods;
 use script_bindings::reflector::reflect_dom_object;
 use servo_base::generic_channel::GenericCallback;
 use servo_constellation_traits::BlobImpl;
@@ -147,6 +149,24 @@ impl Clipboard {
     pub(crate) fn new(cx: &mut JSContext, global: &GlobalScope) -> DomRoot<Clipboard> {
         reflect_dom_object(cx, Box::new(Clipboard::new_inherited()), global)
     }
+
+    /// Enforces Secure Context, active focused document, and transient user activation
+    /// before permitting OS clipboard reads or writes.
+    fn has_authorized_clipboard_access(&self, require_strict_focus: bool) -> bool {
+        let global = self.global();
+        if !global.is_secure_context() {
+            return false;
+        }
+        let window = global.as_window();
+        let document = window.Document();
+        if !document.is_fully_active() || !document.HasFocus() {
+            return false;
+        }
+        if require_strict_focus && !window.webview_state().has_system_focus.get() {
+            return false;
+        }
+        window.has_transient_activation()
+    }
 }
 
 impl ClipboardMethods<crate::DomTypeHolder> for Clipboard {
@@ -154,6 +174,10 @@ impl ClipboardMethods<crate::DomTypeHolder> for Clipboard {
     fn Read(&self, realm: &mut CurrentRealm) -> RootedPromise {
         let global = self.global();
         let p = Promise::new_in_realm(realm);
+        if !self.has_authorized_clipboard_access(true) {
+            p.reject_error(realm, Error::NotAllowed(None));
+            return p;
+        }
         let window = global.as_window();
         let mut trusted_promise = Some(TrustedPromise::from(&p));
         let task_source = global.task_manager().clipboard_task_source().to_sendable();
@@ -187,13 +211,11 @@ impl ClipboardMethods<crate::DomTypeHolder> for Clipboard {
         // Step 2 Let p be a new promise in realm.
         let p = Promise::new_in_realm(realm);
 
-        // Step 3 Run the following steps in parallel:
-
-        // TODO Step 3.1 Let r be the result of running check clipboard read permission.
-        // Step 3.2 If r is false, then:
-        // Step 3.2.1 Queue a global task on the permission task source, given realm’s global object,
-        // to reject p with "NotAllowedError" DOMException in realm.
-        // Step 3.2.2 Abort these steps.
+        // Step 3.1/3.2 Enforce Secure Context + focused active document + transient user activation.
+        if !self.has_authorized_clipboard_access(true) {
+            p.reject_error(realm, Error::NotAllowed(None));
+            return p;
+        }
 
         // Step 3.3 Let data be a copy of the system clipboard data.
         let window = global.as_window();
@@ -211,6 +233,11 @@ impl ClipboardMethods<crate::DomTypeHolder> for Clipboard {
     fn Write(&self, realm: &mut CurrentRealm, data: Vec<DomRoot<ClipboardItem>>) -> RootedPromise {
         let global = self.global();
         let p = Promise::new_in_realm(realm);
+
+        if !self.has_authorized_clipboard_access(false) {
+            p.reject_error(realm, Error::NotAllowed(None));
+            return p;
+        }
 
         if data.is_empty() {
             p.resolve_native(realm, &());
@@ -252,14 +279,11 @@ impl ClipboardMethods<crate::DomTypeHolder> for Clipboard {
         // Step 2 Let p be a new promise in realm.
         let p = Promise::new_in_realm(realm);
 
-        // Step 3 Run the following steps in parallel:
-
-        // TODO write permission could be removed from spec
-        // Step 3.1 Let r be the result of running check clipboard write permission.
-        // Step 3.2 If r is false, then:
-        // Step 3.2.1 Queue a global task on the permission task source, given realm’s global object,
-        // to reject p with "NotAllowedError" DOMException in realm.
-        // Step 3.2.2 Abort these steps.
+        // Step 3.1/3.2 Enforce Secure Context + focused active document + transient user activation.
+        if !self.has_authorized_clipboard_access(false) {
+            p.reject_error(realm, Error::NotAllowed(None));
+            return p;
+        }
 
         let trusted_promise = TrustedPromise::from(&p);
         let bytes = Vec::from(data);
