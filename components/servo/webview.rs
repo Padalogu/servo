@@ -127,6 +127,7 @@ pub(crate) struct WebViewInner {
 
     rendering_context: Rc<dyn RenderingContext>,
     user_content_manager: Option<Rc<UserContentManager>>,
+    is_private: bool,
     hidpi_scale_factor: Scale<f32, DeviceIndependentPixel, DevicePixel>,
     load_status: LoadStatus,
     status_text: Option<String>,
@@ -192,6 +193,7 @@ impl WebView {
             back_forward_list: Default::default(),
             back_forward_list_index: 0,
             user_content_manager: builder.user_content_manager.clone(),
+            is_private: builder.is_private,
         })));
 
         let viewport_details = webview.viewport_details();
@@ -216,6 +218,7 @@ impl WebView {
             webview_id: webview.id(),
             viewport_details,
             user_content_manager_id,
+            is_private: builder.is_private,
         };
 
         // There are two possibilities here. Either the WebView is a new toplevel
@@ -297,6 +300,11 @@ impl WebView {
     /// Get the [`WebViewDelegate`] associated with this [`WebView`].
     pub fn delegate(&self) -> Rc<dyn WebViewDelegate> {
         self.inner().delegate.clone()
+    }
+
+    /// Returns `true` if this [`WebView`] was created in isolated private browsing mode.
+    pub fn is_private(&self) -> bool {
+        self.inner().is_private
     }
 
     /// Get the [`ClipboardDelegate`] associated with this [`WebView`].
@@ -1138,6 +1146,7 @@ pub struct WebViewBuilder {
     #[cfg(feature = "gamepad")]
     gamepad_delegate: Option<Rc<dyn GamepadDelegate>>,
     geolocation_delegate: Option<Rc<dyn GeolocationDelegate>>,
+    is_private: bool,
 }
 
 impl WebViewBuilder {
@@ -1158,6 +1167,7 @@ impl WebViewBuilder {
             #[cfg(feature = "gamepad")]
             gamepad_delegate: None,
             geolocation_delegate: None,
+            is_private: false,
         }
     }
 
@@ -1223,6 +1233,12 @@ impl WebViewBuilder {
         geolocation_delegate: Rc<dyn GeolocationDelegate>,
     ) -> Self {
         self.geolocation_delegate = Some(geolocation_delegate);
+        self
+    }
+
+    /// Configure whether this [`WebView`] runs in isolated private browsing mode.
+    pub fn is_private(mut self, is_private: bool) -> Self {
+        self.is_private = is_private;
         self
     }
 

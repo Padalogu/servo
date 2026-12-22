@@ -1170,6 +1170,9 @@ impl IndexedDBManager {
             };
             match message {
                 IndexedDBThreadMsg::Sync(SyncOperation::Exit(sender)) => {
+                    // Explicitly drop all SQLite database connections before acknowledging Exit
+                    // so temporary/private storage directories can be deleted cleanly without open handles.
+                    self.databases.clear();
                     return Some(sender);
                 },
                 IndexedDBThreadMsg::Sync(operation) => {
@@ -2014,9 +2017,28 @@ impl IndexedDBManager {
                         return;
                     },
                 };
+                #[cfg(unix)]
+                let db_dir = path.clone();
                 let engine = match SqliteEngine::new(path, created, &key, self.thread_pool.clone())
                 {
-                    Ok(engine) => engine,
+                    Ok(engine) => {
+                        #[cfg(unix)]
+                        {
+                            use std::os::unix::fs::PermissionsExt;
+                            let _ = std::fs::set_permissions(
+                                &db_dir,
+                                std::fs::Permissions::from_mode(0o700),
+                            );
+                            let sqlite_file = db_dir.join("indexeddb.sqlite");
+                            if sqlite_file.exists() {
+                                let _ = std::fs::set_permissions(
+                                    &sqlite_file,
+                                    std::fs::Permissions::from_mode(0o600),
+                                );
+                            }
+                        }
+                        engine
+                    },
                     Err(err) => {
                         let error = backend_error_from_sqlite_error(err);
                         if let Err(e) = sender.send(ConnectionMsg::DatabaseError {

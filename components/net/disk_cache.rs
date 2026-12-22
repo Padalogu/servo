@@ -134,19 +134,14 @@ impl Iden for DiskCacheTable {
     }
 }
 
-/// Get the storage path out of `network_http_disk_cache` preference and `temporary_storage` option.
-fn storage_dir() -> Option<PathBuf> {
-    let disk_storage_path = pref!(network_http_disk_cache);
-    match (
-        servo_config::opts::get().temporary_storage,
-        disk_storage_path.is_empty(),
-    ) {
+fn storage_dir_for(temporary_storage: bool, disk_storage_path: &str) -> Option<PathBuf> {
+    match (temporary_storage, disk_storage_path.is_empty()) {
         (false, false) => Some(disk_storage_path.into()),
         (true, true) => {
-            let tmp_dir = tempfile::tempdir().unwrap();
-            let mut path = tmp_dir.path().to_path_buf();
-            path.set_file_name("cache.sqlite3");
-            Some(path)
+            // Security/privacy (HIGH-12): never spill temporary/private HTTP cache onto a
+            // predictable `/tmp/cache.sqlite3` file. Keep cache strictly in-memory when
+            // `temporary_storage` is enabled and no explicit disk cache path is configured.
+            None
         },
         (true, false) => {
             error!(
@@ -156,6 +151,15 @@ fn storage_dir() -> Option<PathBuf> {
         },
         (false, true) => None,
     }
+}
+
+/// Get the storage path out of `network_http_disk_cache` preference and `temporary_storage` option.
+fn storage_dir() -> Option<PathBuf> {
+    let disk_storage_path = pref!(network_http_disk_cache);
+    storage_dir_for(
+        servo_config::opts::get().temporary_storage,
+        &disk_storage_path,
+    )
 }
 
 impl DiskCache {
@@ -635,5 +639,16 @@ mod tests {
             .query_row("SELECT COUNT(*) FROM disk_cache", (), |r| r.get(0))
             .unwrap();
         assert_eq!(count, 1);
+    }
+
+    #[test]
+    fn test_temporary_storage_disables_disk_cache_without_tmp_leak() {
+        assert_eq!(storage_dir_for(true, ""), None);
+        assert_eq!(storage_dir_for(true, "/var/tmp/explicit.sqlite3"), None);
+        assert_eq!(storage_dir_for(false, ""), None);
+        assert_eq!(
+            storage_dir_for(false, "/profile/http_cache.sqlite3"),
+            Some(PathBuf::from("/profile/http_cache.sqlite3"))
+        );
     }
 }

@@ -41,7 +41,7 @@ use rustls_pki_types::CertificateDer;
 use serde::{Deserialize, Serialize};
 use servo_base::generic_channel::CallbackSetter;
 use servo_base::id::PipelineId;
-use servo_url::{Host, ServoUrl};
+use servo_url::{Host, ImmutableOrigin, ServoUrl};
 use tokio::sync::Mutex as TokioMutex;
 use tokio::sync::mpsc::{UnboundedReceiver as TokioReceiver, UnboundedSender as TokioSender};
 
@@ -1094,10 +1094,25 @@ fn handle_allowcert_request(request: &mut Request, context: &FetchContext) -> io
         Err(_) => return error("Could not decode certificate base64"),
     };
 
-    context
+    let origin_host = match &request.origin {
+        Origin::Origin(ImmutableOrigin::Tuple(_, host, _)) => Some(host.to_string()),
+        _ => None,
+    };
+    let referrer_host = match &request.referrer {
+        Referrer::ReferrerUrl(url) | Referrer::Client(url) => url.host_str().map(str::to_owned),
+        _ => None,
+    };
+    let Some(host) = origin_host.or(referrer_host).filter(|h| !h.is_empty()) else {
+        return error("Missing origin hostname for allowcert request");
+    };
+
+    if !context
         .state
         .override_manager
-        .add_override(&CertificateDer::from_slice(&cert_bytes).into_owned());
+        .add_override(&host, &CertificateDer::from_slice(&cert_bytes).into_owned())
+    {
+        return error("Invalid origin hostname for allowcert request");
+    }
     Ok(())
 }
 

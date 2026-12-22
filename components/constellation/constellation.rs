@@ -3522,6 +3522,7 @@ where
         };
         let viewport_details = browsing_context.viewport_details;
         let pipeline_id = browsing_context.pipeline_id;
+        let is_private = browsing_context.is_private;
 
         let Some(pipeline) = self.pipelines.get(&pipeline_id) else {
             return warn!("failed pipeline is missing");
@@ -3558,7 +3559,8 @@ where
             ..old_load_data.clone()
         };
 
-        let is_private = false;
+        // Preserve the crashed browsing context's privacy isolation across crash recovery
+        // so a crashed private tab is never silently downgraded to public mode.
         self.new_pipeline(
             new_pipeline_id,
             browsing_context_id,
@@ -3798,12 +3800,12 @@ where
             webview_id,
             viewport_details,
             user_content_manager_id,
+            is_private,
         }: NewWebViewDetails,
     ) {
         let pipeline_id = PipelineId::new();
         let browsing_context_id = BrowsingContextId::from(webview_id);
         let load_data = LoadData::new_for_new_unrelated_webview(url);
-        let is_private = false;
 
         // Register this new top-level browsing context id as a webview and set
         // its focused browsing context to be itself.
@@ -4192,6 +4194,7 @@ where
             webview_id: new_webview_id,
             viewport_details,
             user_content_manager_id,
+            is_private: requested_private,
         } = match webview_id_receiver.recv() {
             Ok(Some(new_webview_details)) => new_webview_details,
             Ok(None) | Err(_) => {
@@ -4273,7 +4276,7 @@ where
             new_browsing_context_info: Some(NewBrowsingContextInfo {
                 // Auxiliary browsing contexts are always top-level.
                 parent_pipeline_id: None,
-                is_private: is_opener_private,
+                is_private: is_opener_private || requested_private,
                 inherited_secure_context: is_opener_secure,
                 name: String::new(),
                 opener_disowned: noopener,

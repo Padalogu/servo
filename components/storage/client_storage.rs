@@ -56,29 +56,60 @@ trait RegistryEngine {
     ) -> Result<ClientStorageEstimate, String>;
 }
 
+#[cfg(unix)]
+fn restrict_dir_permissions_0700(path: &std::path::Path) {
+    use std::os::unix::fs::PermissionsExt;
+    let _ = fs::set_permissions(path, fs::Permissions::from_mode(0o700));
+}
+
+#[cfg(not(unix))]
+fn restrict_dir_permissions_0700(_path: &std::path::Path) {}
+
+#[cfg(unix)]
+fn restrict_file_permissions_0600(path: &std::path::Path) {
+    use std::os::unix::fs::PermissionsExt;
+    let _ = fs::set_permissions(path, fs::Permissions::from_mode(0o600));
+}
+
+#[cfg(not(unix))]
+fn restrict_file_permissions_0600(_path: &std::path::Path) {}
+
 struct SqliteEngine {
     connection: Connection,
     base_dir: PathBuf,
+    _ephemeral_fallback_dir: Option<tempfile::TempDir>,
 }
 
 impl SqliteEngine {
     fn new(base_dir: PathBuf) -> rusqlite::Result<Self> {
         let _ = fs::create_dir_all(&base_dir);
+        restrict_dir_permissions_0700(&base_dir);
         let db_path = base_dir.join("reg.sqlite");
-        let connection = Connection::open(db_path)?;
+        let connection = Connection::open(&db_path)?;
+        restrict_file_permissions_0600(&db_path);
         Self::init(&connection)?;
         Ok(SqliteEngine {
             connection,
             base_dir,
+            _ephemeral_fallback_dir: None,
         })
     }
 
     fn memory() -> rusqlite::Result<Self> {
         let connection = Connection::open_in_memory()?;
         Self::init(&connection)?;
+        let ephemeral_dir = tempfile::tempdir().ok();
+        let base_dir = ephemeral_dir
+            .as_ref()
+            .map(|dir| {
+                restrict_dir_permissions_0700(dir.path());
+                dir.path().to_path_buf()
+            })
+            .unwrap_or_default();
         Ok(SqliteEngine {
             connection,
-            base_dir: PathBuf::new(),
+            base_dir,
+            _ephemeral_fallback_dir: ephemeral_dir,
         })
     }
 
@@ -470,6 +501,10 @@ impl RegistryEngine for SqliteEngine {
             return Ok((PathBuf::from(p), false));
         }
 
+        if self.base_dir.as_os_str().is_empty() {
+            return Err(ClientStorageErrorr::DirectoryCreationFailed);
+        }
+
         let dir = Uuid::new_v4().to_string();
         let cluster = dir.chars().last().unwrap();
         let path = self
@@ -493,6 +528,7 @@ impl RegistryEngine for SqliteEngine {
         tx.commit().map_err(ClientStorageErrorr::Internal)?;
 
         std::fs::create_dir_all(&path).map_err(|_| ClientStorageErrorr::DirectoryCreationFailed)?;
+        restrict_dir_permissions_0700(&path);
 
         Ok((path, true))
     }
@@ -718,15 +754,41 @@ impl ClientStorageThreadFactory for ClientStorageThreadHandle {
                 "Failed to create ClientStorage storage directory {:?}: {error:?}",
                 storage_dir
             );
+        } else {
+            if temporary_storage {
+                if let Some(parent) = storage_dir.parent() {
+                    restrict_dir_permissions_0700(parent);
+                }
+                restrict_dir_permissions_0700(&base_dir);
+            }
+            restrict_dir_permissions_0700(&storage_dir);
         }
         let cleanup_temporary_dir = temporary_storage && temp_dir.is_none();
         let cleanup_dir = cleanup_temporary_dir.then(|| storage_dir.clone());
+        struct TemporaryStorageCleanupGuard {
+            dir: Option<PathBuf>,
+            _temp_dir: Option<tempfile::TempDir>,
+        }
+        impl Drop for TemporaryStorageCleanupGuard {
+            fn drop(&mut self) {
+                if let Some(dir) = self.dir.take() {
+                    let _ = std::fs::remove_dir_all(&dir);
+                    if let Some(parent) = dir.parent() {
+                        let _ = std::fs::remove_dir(parent);
+                    }
+                }
+            }
+        }
         let sender_clone = generic_sender.clone();
         thread::Builder::new()
             .name("ClientStorageThread".to_owned())
             .spawn(move || {
-                // Keep temp_dir alive until the SQLite engine has been dropped on shutdown.
-                let _temp_dir = temp_dir;
+                // Ensure temporary storage directories are always cleaned up on Drop,
+                // even if the thread exits without an explicit `Exit` message.
+                let cleanup_guard = TemporaryStorageCleanupGuard {
+                    dir: cleanup_dir,
+                    _temp_dir: temp_dir,
+                };
                 let exit_sender = {
                     let engine = SqliteEngine::new(storage_dir).unwrap_or_else(|error| {
                         warn!(
@@ -738,10 +800,7 @@ impl ClientStorageThreadFactory for ClientStorageThreadHandle {
                 };
                 // SQLite connection is closed now; clean up temporary storage directory before
                 // acknowledging Exit so callers see a clean filesystem immediately.
-                if let Some(dir) = cleanup_dir {
-                    let _ = std::fs::remove_dir_all(&dir);
-                }
-                drop(_temp_dir);
+                drop(cleanup_guard);
                 if let Some(sender) = exit_sender {
                     let _ = sender.send(());
                 }

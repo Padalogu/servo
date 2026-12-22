@@ -51,7 +51,8 @@ use tokio::sync::Mutex as TokioMutex;
 
 use crate::async_runtime::{init_async_runtime, spawn_task};
 use crate::connector::{
-    CACertificates, CertificateErrorOverrideManager, create_http_client, create_tls_config,
+    CACertificates, CertificateErrorOverrideManager, create_http_client,
+    create_private_http_client, create_tls_config,
 };
 use crate::cookie::{CookieRequestContext, SameSiteContext, ServoCookie};
 use crate::cookie_storage::CookieStorage;
@@ -297,7 +298,7 @@ fn create_http_states(
         cors_cache: RwLock::new(CorsCache::default()),
         history_states: RwLock::new(FxHashMap::default()),
         http_cache: HttpCache::new(HttpCacheAssignment::Private),
-        client: create_http_client(create_tls_config(
+        client: create_private_http_client(create_tls_config(
             ca_certificates,
             ignore_certificate_errors,
             override_manager.clone(),
@@ -390,13 +391,14 @@ impl ResourceChannelManager {
                                 log::error!("memory reporter should only send CollectMemoryReport");
                             }
                         } else {
-                            let group = if id == private_id {
+                            let is_private = id == private_id;
+                            let group = if is_private {
                                 &private_http_state
                             } else {
                                 assert_eq!(id, public_id);
                                 &public_http_state
                             };
-                            if !self.process_msg(msg, group, Arc::clone(&protocols)) {
+                            if !self.process_msg(msg, group, is_private, Arc::clone(&protocols)) {
                                 return;
                             }
                         }
@@ -480,6 +482,7 @@ impl ResourceChannelManager {
         &mut self,
         msg: CoreResourceMsg,
         http_state: &Arc<HttpState>,
+        is_private: bool,
         protocols: Arc<ProtocolRegistry>,
     ) -> bool {
         match msg {
@@ -595,6 +598,9 @@ impl ResourceChannelManager {
                 )
             },
             CoreResourceMsg::WarmupOrigin { webview_id, url } => {
+                if is_private {
+                    return true;
+                }
                 let scheme = url.scheme();
                 let Some(host) = url
                     .host_str()

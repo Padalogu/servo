@@ -30,7 +30,7 @@ use hyper_util::client::legacy::connect::{
 use hyper_util::rt::{TokioIo, TokioTimer};
 use log::warn;
 use parking_lot::Mutex;
-use rustc_hash::FxHashMap;
+use rustc_hash::{FxHashMap, FxHashSet};
 use rustls::client::danger::ServerCertVerifier;
 use rustls::client::{ClientConnection, EchStatus};
 use rustls::crypto::{CryptoProvider, aws_lc_rs};
@@ -67,6 +67,48 @@ enum DnsCacheEntry {
 
 static DNS_CACHE: LazyLock<Mutex<FxHashMap<String, (DnsCacheEntry, Instant)>>> =
     LazyLock::new(|| Mutex::new(FxHashMap::default()));
+
+static ACTIVE_TLS_OVERRIDE_HOSTS: LazyLock<Mutex<FxHashSet<String>>> =
+    LazyLock::new(|| Mutex::new(FxHashSet::default()));
+
+fn canonical_server_name(server_name: &ServerName<'_>) -> String {
+    match server_name {
+        ServerName::DnsName(dns) => dns
+            .as_ref()
+            .trim()
+            .trim_end_matches('.')
+            .to_ascii_lowercase(),
+        ServerName::IpAddress(ip) => IpAddr::from(*ip).to_string(),
+        _ => format!("{server_name:?}").to_ascii_lowercase(),
+    }
+}
+
+fn canonical_host_str(host: &str) -> Option<String> {
+    let trimmed = host
+        .trim()
+        .trim_start_matches('[')
+        .trim_end_matches(']')
+        .trim_end_matches('.');
+    if trimmed.is_empty() {
+        return None;
+    }
+    let server_name = ServerName::try_from(trimmed).ok()?;
+    Some(canonical_server_name(&server_name))
+}
+
+/// Returns `true` if `host` currently has an active TLS certificate verification override
+/// (e.g. granted via `chrome:allowcert`).
+pub fn has_tls_certificate_override(host: &str) -> bool {
+    let Some(canonical) = canonical_host_str(host) else {
+        return false;
+    };
+    ACTIVE_TLS_OVERRIDE_HOSTS.lock().contains(&canonical)
+}
+
+/// Clears the global index of hosts with active TLS certificate verification overrides.
+pub fn clear_tls_certificate_overrides() {
+    ACTIVE_TLS_OVERRIDE_HOSTS.lock().clear();
+}
 
 static CNAME_BLOCK_FILTER_ENABLED: AtomicBool = AtomicBool::new(false);
 static CNAME_BLOCK_FILTER: RwLock<Option<CnameBlockFilter>> = RwLock::new(None);
@@ -250,6 +292,7 @@ fn resolve_with_canonname_blocking(host: &str) -> io::Result<(Vec<SocketAddr>, O
 async fn resolve_host_with_cname_check(
     host_key: String,
     name: Name,
+    cache_in_global_dns: bool,
 ) -> io::Result<Vec<SocketAddr>> {
     let trimmed = host_key.trim_start_matches('[').trim_end_matches(']');
     let is_ip_literal = trimmed.parse::<IpAddr>().is_ok();
@@ -260,7 +303,9 @@ async fn resolve_host_with_cname_check(
         if let Some(override_cname) = lookup_cname_test_override(&host_lower) &&
             should_block_cname(&host_lower, &override_cname)
         {
-            insert_dns_cache_entry(host_key, DnsCacheEntry::CnameBlocked);
+            if cache_in_global_dns {
+                insert_dns_cache_entry(host_key, DnsCacheEntry::CnameBlocked);
+            }
             return Err(cname_blocked_io_error(&host_lower, &override_cname));
         }
 
@@ -276,10 +321,12 @@ async fn resolve_host_with_cname_check(
             if let Some(ref cname) = canonical &&
                 should_block_cname(&host_lower, cname)
             {
-                insert_dns_cache_entry(host_key, DnsCacheEntry::CnameBlocked);
+                if cache_in_global_dns {
+                    insert_dns_cache_entry(host_key, DnsCacheEntry::CnameBlocked);
+                }
                 return Err(cname_blocked_io_error(&host_lower, cname));
             }
-            if !addrs.is_empty() {
+            if cache_in_global_dns && !addrs.is_empty() {
                 insert_dns_cache_entry(host_key, DnsCacheEntry::Resolved(addrs.clone()));
             }
             return Ok(addrs);
@@ -289,14 +336,34 @@ async fn resolve_host_with_cname_check(
     let mut gai = GaiResolver::new();
     let resolved = gai.call(name).await?;
     let addrs: Vec<SocketAddr> = resolved.collect();
-    if !addrs.is_empty() {
+    if cache_in_global_dns && !addrs.is_empty() {
         insert_dns_cache_entry(host_key, DnsCacheEntry::Resolved(addrs.clone()));
     }
     Ok(addrs)
 }
 
-#[derive(Clone, Default)]
-struct CachingDnsResolver;
+#[derive(Clone)]
+struct CachingDnsResolver {
+    /// When `false` (private browsing HTTP state), never read from or populate the global
+    /// `DNS_CACHE`, preventing cross-context hostname leakage while still running CNAME checks.
+    use_global_cache: bool,
+}
+
+impl Default for CachingDnsResolver {
+    fn default() -> Self {
+        Self {
+            use_global_cache: true,
+        }
+    }
+}
+
+impl CachingDnsResolver {
+    fn private() -> Self {
+        Self {
+            use_global_cache: false,
+        }
+    }
+}
 
 impl Service<Name> for CachingDnsResolver {
     type Response = std::vec::IntoIter<SocketAddr>;
@@ -310,8 +377,9 @@ impl Service<Name> for CachingDnsResolver {
 
     fn call(&mut self, name: Name) -> Self::Future {
         let host = name.as_str().to_owned();
-        let now = Instant::now();
-        {
+        let use_global_cache = self.use_global_cache;
+        if use_global_cache {
+            let now = Instant::now();
             let mut cache = DNS_CACHE.lock();
             if let Some((entry, inserted_at)) = cache.get(&host) {
                 if now.duration_since(*inserted_at) < DNS_CACHE_TTL {
@@ -332,7 +400,7 @@ impl Service<Name> for CachingDnsResolver {
         }
 
         Box::pin(async move {
-            let addrs = resolve_host_with_cname_check(host, name).await?;
+            let addrs = resolve_host_with_cname_check(host, name, use_global_cache).await?;
             Ok(addrs.into_iter())
         })
     }
@@ -350,7 +418,7 @@ pub(crate) async fn resolve_host_for_connect(
     }
     let name = Name::from_str(trimmed)
         .map_err(|err| io::Error::new(io::ErrorKind::InvalidInput, err.to_string()))?;
-    let mut resolver = CachingDnsResolver;
+    let mut resolver = CachingDnsResolver::default();
     let mut addrs: Vec<SocketAddr> = resolver.call(name).await?.collect();
     for addr in &mut addrs {
         addr.set_port(port);
@@ -375,7 +443,7 @@ pub(crate) async fn warmup_dns(host: &str) {
         }
     }
     if let Ok(name) = Name::from_str(trimmed) {
-        let mut resolver = CachingDnsResolver;
+        let mut resolver = CachingDnsResolver::default();
         let _ = resolver.call(name).await;
     }
 }
@@ -386,8 +454,8 @@ pub struct ServoHttpConnector {
 }
 
 impl ServoHttpConnector {
-    fn new() -> ServoHttpConnector {
-        let mut inner = HyperHttpConnector::new_with_resolver(CachingDnsResolver);
+    fn with_resolver(resolver: CachingDnsResolver) -> ServoHttpConnector {
+        let mut inner = HyperHttpConnector::new_with_resolver(resolver);
         inner.enforce_http(false);
         inner.set_happy_eyeballs_timeout(Some(Duration::from_millis(250)));
         inner.set_nodelay(true);
@@ -396,6 +464,14 @@ impl ServoHttpConnector {
             pref!(network_connection_timeout).max(1),
         )));
         ServoHttpConnector { inner }
+    }
+
+    fn new() -> ServoHttpConnector {
+        Self::with_resolver(CachingDnsResolver::default())
+    }
+
+    fn new_private() -> ServoHttpConnector {
+        Self::with_resolver(CachingDnsResolver::private())
     }
 }
 
@@ -646,15 +722,16 @@ struct CertificateErrorOverrideManagerInternal {
     /// A mapping of certificates and their hosts, which have seen certificate errors.
     /// This is used to later create an override in this [CertificateErrorOverrideManager].
     certificates_failing_to_verify: HashMap<ServerName<'static>, CertificateDer<'static>>,
-    /// A list of certificates that should be accepted despite encountering verification
-    /// errors.
-    overrides: Vec<CertificateDer<'static>>,
+    /// Host-bound certificate overrides `(canonical_server_name, certificate)` that should
+    /// be accepted despite verification errors ONLY when connecting to that exact server name.
+    overrides: Vec<(String, CertificateDer<'static>)>,
 }
 
 /// This data structure is used to track certificate verification errors and overrides.
 /// It tracks:
 ///  - A list of [Certificate]s with verification errors mapped by their [ServerName]
-///  - A list of [Certificate]s for which to ignore verification errors.
+///  - A list of host-bound `(canonical_server_name, Certificate)` pairs for which to ignore
+///    verification errors.
 #[derive(Clone, Debug, Default)]
 pub struct CertificateErrorOverrideManager(Arc<Mutex<CertificateErrorOverrideManagerInternal>>);
 
@@ -663,10 +740,37 @@ impl CertificateErrorOverrideManager {
         Self(Default::default())
     }
 
-    /// Add a certificate to this manager's list of certificates for which to ignore
-    /// validation errors.
-    pub fn add_override(&self, certificate: &CertificateDer<'static>) {
-        self.0.lock().overrides.push(certificate.clone());
+    /// Add a certificate override strictly bound to `host` (canonicalized `ServerName`).
+    /// Returns `false` if `host` is empty or cannot be parsed as a valid TLS `ServerName`.
+    pub fn add_override(&self, host: &str, certificate: &CertificateDer<'static>) -> bool {
+        let Some(canonical) = canonical_host_str(host) else {
+            warn!("Refusing TLS certificate override for invalid host: {host:?}");
+            return false;
+        };
+        let mut inner = self.0.lock();
+        if !inner
+            .overrides
+            .iter()
+            .any(|(existing_host, existing_cert)| {
+                existing_host == &canonical && existing_cert == certificate
+            })
+        {
+            inner.overrides.push((canonical.clone(), certificate.clone()));
+        }
+        ACTIVE_TLS_OVERRIDE_HOSTS.lock().insert(canonical);
+        true
+    }
+
+    /// Returns `true` if this manager has an active certificate override bound to `host`.
+    pub fn has_override_for_host(&self, host: &str) -> bool {
+        let Some(canonical) = canonical_host_str(host) else {
+            return false;
+        };
+        self.0
+            .lock()
+            .overrides
+            .iter()
+            .any(|(existing_host, _)| existing_host == &canonical)
     }
 
     /// Given the a string representation of a sever host name, remove information about
@@ -900,9 +1004,11 @@ impl rustls::client::danger::ServerCertVerifier for CertificateVerificationOverr
             return Ok(rustls::client::danger::ServerCertVerified::assertion());
         }
 
-        // If there's an override for this certificate, just accept it.
-        for cert_with_exception in &*self.override_manager.0.lock().overrides {
-            if *end_entity == *cert_with_exception {
+        // Accept an explicit certificate override ONLY if both the canonical `ServerName`
+        // AND the leaf certificate DER match (HIGH-13: prevents cross-host cert reuse).
+        let canonical_name = canonical_server_name(server_name);
+        for (override_host, cert_with_exception) in &*self.override_manager.0.lock().overrides {
+            if *override_host == canonical_name && *end_entity == *cert_with_exception {
                 return Ok(rustls::client::danger::ServerCertVerified::assertion());
             }
         }
@@ -951,15 +1057,23 @@ pub struct ProxyConnector {
 }
 
 impl ProxyConnector {
-    fn new() -> Self {
+    fn with_http_connector(client: ServoHttpConnector) -> Self {
         let matcher_builder = hyper_util::client::proxy::matcher::Matcher::builder()
             .http(servo_config::pref!(network_http_proxy_uri))
             .https(servo_config::pref!(network_https_proxy_uri))
             .no(servo_config::pref!(network_http_no_proxy));
         ProxyConnector {
-            client: ServoHttpConnector::new(),
+            client,
             matcher: std::sync::Arc::new(matcher_builder.build()),
         }
+    }
+
+    fn new() -> Self {
+        Self::with_http_connector(ServoHttpConnector::new())
+    }
+
+    fn new_private() -> Self {
+        Self::with_http_connector(ServoHttpConnector::new_private())
     }
 }
 
@@ -1001,12 +1115,25 @@ impl Service<Destination> for ProxyConnector {
 pub type ServoClient = Client<InstrumentedConnector<ProxyConnector>, BoxedBody>;
 
 pub fn create_http_client(tls_config: TlsConfig) -> ServoClient {
+    create_http_client_with_connector(tls_config, ProxyConnector::new())
+}
+
+/// Creates an HTTP client for private browsing that bypasses the global `DNS_CACHE`
+/// so visited private hostnames never leak to or from public browsing contexts.
+pub fn create_private_http_client(tls_config: TlsConfig) -> ServoClient {
+    create_http_client_with_connector(tls_config, ProxyConnector::new_private())
+}
+
+fn create_http_client_with_connector(
+    tls_config: TlsConfig,
+    proxy_connector: ProxyConnector,
+) -> ServoClient {
     let connector = hyper_rustls::HttpsConnectorBuilder::new()
         .with_tls_config(tls_config)
         .https_or_http()
         .enable_http1()
         .enable_http2()
-        .wrap_connector(ProxyConnector::new());
+        .wrap_connector(proxy_connector);
 
     Client::builder(TokioExecutor {})
         .http1_title_case_headers(true)
@@ -1030,4 +1157,69 @@ pub fn create_http_client(tls_config: TlsConfig) -> ServoClient {
         // without bound.
         .pool_max_idle_per_host(6)
         .build(InstrumentedConnector::from(connector))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn cert_override_is_strictly_bound_to_server_name() {
+        clear_tls_certificate_overrides();
+        let manager = CertificateErrorOverrideManager::new();
+        let cert = CertificateDer::from(vec![0x30, 0x82, 0x01, 0x0a]);
+        let other_cert = CertificateDer::from(vec![0x30, 0x82, 0x01, 0x0b]);
+
+        assert!(!manager.add_override("", &cert));
+        assert!(manager.add_override("Bad.Example.", &cert));
+        assert!(manager.has_override_for_host("bad.example"));
+        assert!(!manager.has_override_for_host("bank.example"));
+        assert!(has_tls_certificate_override("bad.example"));
+        assert!(!has_tls_certificate_override("bank.example"));
+
+        let verifier = CertificateVerificationOverrideVerifier::new(
+            CACertificates::Default,
+            false,
+            manager.clone(),
+        );
+        let bad_name = ServerName::try_from("bad.example").unwrap();
+        let bank_name = ServerName::try_from("bank.example").unwrap();
+        let now = UnixTime::now();
+
+        assert!(
+            verifier
+                .verify_server_cert(&cert, &[], &bad_name, &[], now)
+                .is_ok(),
+            "matching host + matching cert must be accepted by override"
+        );
+        assert!(
+            verifier
+                .verify_server_cert(&cert, &[], &bank_name, &[], now)
+                .is_err(),
+            "same bad cert MUST be rejected for a different server_name (bank.example)"
+        );
+        assert!(
+            verifier
+                .verify_server_cert(&other_cert, &[], &bad_name, &[], now)
+                .is_err(),
+            "different cert MUST be rejected even for the overridden host"
+        );
+    }
+
+    #[tokio::test]
+    async fn private_dns_resolver_does_not_pollute_global_dns_cache() {
+        clear_dns_cache();
+        let mut private_resolver = CachingDnsResolver::private();
+        let name = Name::from_str("localhost").expect("localhost name");
+        let addrs: Vec<SocketAddr> = private_resolver
+            .call(name)
+            .await
+            .expect("private localhost resolve")
+            .collect();
+        assert!(!addrs.is_empty());
+        assert!(
+            !DNS_CACHE.lock().contains_key("localhost"),
+            "private DNS resolver must not populate global DNS_CACHE"
+        );
+    }
 }
