@@ -52,12 +52,18 @@ impl IndexedDBThreadFactory for GenericSender<IndexedDBThreadMsg> {
         thread::Builder::new()
             .name("IndexedDBManager".to_owned())
             .spawn(move || {
-                mem_profiler_chan.run_with_memory_reporting(
-                    || IndexedDBManager::new(port, manager_sender).start(),
+                let registration = mem_profiler_chan.prepare_memory_reporting(
                     reporter_name,
                     chan2,
                     IndexedDBThreadMsg::CollectMemoryReport,
                 );
+                let exit_sender = IndexedDBManager::new(port, manager_sender).start();
+                // Drop registration (unregistering from memory profiler) and all SQLite
+                // connections before acknowledging Exit to avoid shutdown races.
+                drop(registration);
+                if let Some(sender) = exit_sender {
+                    let _ = sender.send(());
+                }
             })
             .expect("Thread spawning failed");
 
@@ -1148,14 +1154,14 @@ impl IndexedDBManager {
 }
 
 impl IndexedDBManager {
-    fn start(&mut self) {
+    fn start(mut self) -> Option<GenericSender<()>> {
         loop {
             // FIXME:(arihant2math) No message *most likely* means that
             // the ipc sender has been dropped, so we break the look
             let message = match self.port.recv() {
                 Ok(msg) => msg,
                 Err(ReceiveError::Disconnected) => {
-                    break;
+                    return None;
                 },
                 Err(e) => {
                     warn!("Error in IndexedDB thread: {e:?}");
@@ -1164,8 +1170,7 @@ impl IndexedDBManager {
             };
             match message {
                 IndexedDBThreadMsg::Sync(SyncOperation::Exit(sender)) => {
-                    let _ = sender.send(());
-                    break;
+                    return Some(sender);
                 },
                 IndexedDBThreadMsg::Sync(operation) => {
                     self.handle_sync_operation(operation);

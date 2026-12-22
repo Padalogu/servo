@@ -315,3 +315,87 @@ fn test_storage_manager_operations_fail_for_opaque_origins() {
     handle.estimate(origin, cb).unwrap();
     assert!(rx.recv().unwrap().is_err());
 }
+
+#[test]
+fn test_temporary_storage_without_config_dir_uses_disk_and_cleans_up_on_exit() {
+    install_test_namespace();
+    let handle: ClientStorageThreadHandle = ClientStorageThreadFactory::new(None, true);
+    let origin = ServoUrl::parse("https://ephemeral.example").unwrap().origin();
+    let webview = WebViewId::new(servo_base::id::TEST_PAINTER_ID);
+    let proxy = obtain_bottle_map(
+        &handle,
+        StorageType::Local,
+        Some(webview),
+        StorageIdentifier::IndexedDB,
+        origin,
+    );
+
+    let (db_path, created) = handle
+        .create_database(proxy.bottle_id, "ephemeral_db".to_owned())
+        .recv()
+        .unwrap()
+        .expect("temporary client storage should create on-disk db directory");
+    assert!(created);
+    assert!(db_path.exists());
+    // Verify reg.sqlite was initialized on disk (not fallen back to in-memory with empty base_dir).
+    let temp_storage_root = db_path
+        .parent()
+        .and_then(|p| p.parent())
+        .and_then(|p| p.parent())
+        .expect("db path should live under <temp>/clientstorage/temporary/<uuid>/bottles/<c>/<id>");
+    assert!(temp_storage_root.join("reg.sqlite").is_file());
+
+    let (sender, receiver) = generic_channel::channel().unwrap();
+    handle
+        .send(ClientStorageThreadMessage::Exit(sender))
+        .unwrap();
+    receiver.recv().unwrap();
+
+    assert!(
+        !db_path.exists(),
+        "temporary db dir should be cleaned up on Exit"
+    );
+    assert!(
+        !temp_storage_root.exists(),
+        "temporary storage root should be cleaned up on Exit"
+    );
+}
+
+#[test]
+fn test_temporary_storage_under_profile_dir_cleans_up_on_exit() {
+    install_test_namespace();
+    let tmp_dir = tempfile::tempdir().unwrap();
+    let handle: ClientStorageThreadHandle =
+        ClientStorageThreadFactory::new(Some(tmp_dir.path().to_path_buf()), true);
+    let origin = ServoUrl::parse("https://temp-profile.example")
+        .unwrap()
+        .origin();
+    let webview = WebViewId::new(servo_base::id::TEST_PAINTER_ID);
+    let proxy = obtain_bottle_map(
+        &handle,
+        StorageType::Local,
+        Some(webview),
+        StorageIdentifier::IndexedDB,
+        origin,
+    );
+
+    let (db_path, created) = handle
+        .create_database(proxy.bottle_id, "temp_db".to_owned())
+        .recv()
+        .unwrap()
+        .expect("temporary profile storage should create db directory");
+    assert!(created);
+    assert!(db_path.starts_with(tmp_dir.path().join("clientstorage").join("temporary")));
+    assert!(db_path.exists());
+
+    let (sender, receiver) = generic_channel::channel().unwrap();
+    handle
+        .send(ClientStorageThreadMessage::Exit(sender))
+        .unwrap();
+    receiver.recv().unwrap();
+
+    assert!(
+        !db_path.exists(),
+        "profile temporary storage subdir should be removed on clean Exit"
+    );
+}

@@ -63,6 +63,7 @@ struct SqliteEngine {
 
 impl SqliteEngine {
     fn new(base_dir: PathBuf) -> rusqlite::Result<Self> {
+        let _ = fs::create_dir_all(&base_dir);
         let db_path = base_dir.join("reg.sqlite");
         let connection = Connection::open(db_path)?;
         Self::init(&connection)?;
@@ -712,19 +713,38 @@ impl ClientStorageThreadFactory for ClientStorageThreadHandle {
         } else {
             base_dir.join("default_v1")
         };
-        std::fs::create_dir_all(&storage_dir)
-            .expect("Failed to create ClientStorage storage directory");
+        if let Err(error) = std::fs::create_dir_all(&storage_dir) {
+            warn!(
+                "Failed to create ClientStorage storage directory {:?}: {error:?}",
+                storage_dir
+            );
+        }
+        let cleanup_temporary_dir = temporary_storage && temp_dir.is_none();
+        let cleanup_dir = cleanup_temporary_dir.then(|| storage_dir.clone());
         let sender_clone = generic_sender.clone();
         thread::Builder::new()
             .name("ClientStorageThread".to_owned())
             .spawn(move || {
-                // Keep temp_dir alive while the thread runs.
-                let _ = temp_dir;
-                let engine = SqliteEngine::new(storage_dir).unwrap_or_else(|error| {
-                    warn!("Failed to initialize ClientStorage engine into storage dir: {error:?}");
-                    SqliteEngine::memory().unwrap()
-                });
-                ClientStorageThread::new(sender_clone, generic_receiver, engine).start();
+                // Keep temp_dir alive until the SQLite engine has been dropped on shutdown.
+                let _temp_dir = temp_dir;
+                let exit_sender = {
+                    let engine = SqliteEngine::new(storage_dir).unwrap_or_else(|error| {
+                        warn!(
+                            "Failed to initialize ClientStorage engine into storage dir: {error:?}"
+                        );
+                        SqliteEngine::memory().unwrap()
+                    });
+                    ClientStorageThread::new(sender_clone, generic_receiver, engine).start()
+                };
+                // SQLite connection is closed now; clean up temporary storage directory before
+                // acknowledging Exit so callers see a clean filesystem immediately.
+                if let Some(dir) = cleanup_dir {
+                    let _ = std::fs::remove_dir_all(&dir);
+                }
+                drop(_temp_dir);
+                if let Some(sender) = exit_sender {
+                    let _ = sender.send(());
+                }
             })
             .expect("Thread spawning failed");
 
@@ -754,7 +774,7 @@ where
         }
     }
 
-    pub fn start(&mut self) {
+    pub fn start(mut self) -> Option<GenericSender<()>> {
         while let Ok(message) = self.receiver.recv() {
             match message {
                 ClientStorageThreadMessage::ObtainBottleMap {
@@ -806,10 +826,10 @@ where
                     let _ = sender.send(self.engine.estimate_details(origin));
                 },
                 ClientStorageThreadMessage::Exit(sender) => {
-                    let _ = sender.send(());
-                    break;
+                    return Some(sender);
                 },
             }
         }
+        None
     }
 }

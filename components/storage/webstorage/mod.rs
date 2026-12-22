@@ -54,12 +54,18 @@ impl WebStorageThreadFactory for GenericSender<WebStorageThreadMsg> {
         thread::Builder::new()
             .name("WebStorageManager".to_owned())
             .spawn(move || {
-                mem_profiler_chan.run_with_memory_reporting(
-                    || WebStorageManager::new(port, config_dir).start(),
+                let registration = mem_profiler_chan.prepare_memory_reporting(
                     reporter_name,
                     chan2,
                     WebStorageThreadMsg::CollectMemoryReport,
                 );
+                let exit_sender = WebStorageManager::new(port, config_dir).start();
+                // Drop registration (unregistering from memory profiler) and all SQLite
+                // environments before acknowledging Exit to avoid shutdown races.
+                drop(registration);
+                if let Some(sender) = exit_sender {
+                    let _ = sender.send(());
+                }
             })
             .expect("Thread spawning failed");
         chan
@@ -242,9 +248,9 @@ impl WebStorageManager {
 }
 
 impl WebStorageManager {
-    fn start(&mut self) {
-        loop {
-            match self.port.recv().unwrap() {
+    fn start(mut self) -> Option<GenericSender<()>> {
+        while let Ok(msg) = self.port.recv() {
+            match msg {
                 WebStorageThreadMsg::Length(sender, storage_type, webview_id, url) => {
                     self.length(sender, storage_type, webview_id, url)
                 },
@@ -294,11 +300,11 @@ impl WebStorageManager {
                 },
                 WebStorageThreadMsg::Exit(sender) => {
                     // Nothing to do since we save localstorage set eagerly.
-                    let _ = sender.send(());
-                    break;
+                    return Some(sender);
                 },
             }
         }
+        None
     }
 
     fn collect_memory_reports(&self) -> Vec<Report> {
@@ -490,9 +496,7 @@ impl WebStorageManager {
         origin: ImmutableOrigin,
     ) {
         let data = self.select_data(storage_type, webview_id, origin);
-        sender
-            .send(data.map_or(0, |entry| entry.inner().len()))
-            .unwrap();
+        let _ = sender.send(data.map_or(0, |entry| entry.inner().len()));
     }
 
     fn key(
@@ -507,7 +511,7 @@ impl WebStorageManager {
         let key = data
             .and_then(|entry| entry.inner().keys().nth(index as usize))
             .cloned();
-        sender.send(key).unwrap();
+        let _ = sender.send(key);
     }
 
     fn keys(
@@ -520,7 +524,7 @@ impl WebStorageManager {
         let data = self.select_data(storage_type, webview_id, origin);
         let keys = data.map_or(vec![], |entry| entry.inner().keys().cloned().collect());
 
-        sender.send(keys).unwrap();
+        let _ = sender.send(keys);
     }
 
     /// Sends Ok(changed, Some(old_value)) in case there was a previous
@@ -539,7 +543,7 @@ impl WebStorageManager {
         let message = match storage_type {
             WebStorageType::Session => {
                 let Some(entry) = self.ensure_data_mut(storage_type, webview_id, origin) else {
-                    sender.send(Err(())).unwrap();
+                    let _ = sender.send(Err(()));
                     return;
                 };
                 Self::try_insert_entry_with_key_status(entry, &name, &value).1
@@ -549,7 +553,7 @@ impl WebStorageManager {
                     self.save_local_storage_origins();
                 }
                 let Ok(env) = self.get_environment_mut(&origin) else {
-                    sender.send(Err(())).unwrap();
+                    let _ = sender.send(Err(()));
                     return;
                 };
                 let (was_new, result) =
@@ -560,7 +564,7 @@ impl WebStorageManager {
                 result
             },
         };
-        sender.send(message).unwrap();
+        let _ = sender.send(message);
     }
 
     fn try_insert_entry_with_key_status(
@@ -598,9 +602,7 @@ impl WebStorageManager {
         name: String,
     ) {
         let data = self.select_data(storage_type, webview_id, origin);
-        sender
-            .send(data.and_then(|entry| entry.inner().get(&name)).cloned())
-            .unwrap();
+        let _ = sender.send(data.and_then(|entry| entry.inner().get(&name)).cloned());
     }
 
     /// Sends Some(old_value) in case there was a previous value with the key name, otherwise sends None
@@ -615,7 +617,7 @@ impl WebStorageManager {
         let data = self.select_data_mut(storage_type, webview_id, origin.clone());
         let old_value = data.and_then(|entry| entry.remove(&name));
         let removed = old_value.is_some();
-        sender.send(old_value).unwrap();
+        let _ = sender.send(old_value);
         if removed &&
             storage_type == WebStorageType::Local &&
             let Ok(env) = self.get_environment_mut(&origin)
@@ -640,7 +642,7 @@ impl WebStorageManager {
                 false
             }
         });
-        sender.send(cleared).unwrap();
+        let _ = sender.send(cleared);
         if cleared &&
             storage_type == WebStorageType::Local &&
             let Ok(env) = self.get_environment_mut(&origin)

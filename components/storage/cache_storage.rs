@@ -6,7 +6,7 @@ use std::collections::HashMap;
 use std::path::PathBuf;
 use std::thread;
 
-use log::error;
+use log::{debug, warn};
 use net_traits::pub_domains::registered_domain_name;
 use serde::{Deserialize, Serialize};
 use servo_base::generic_channel::{self, GenericReceiver, GenericSender};
@@ -691,32 +691,42 @@ impl CacheStorageThreadFactory for CacheStorageThreadHandle {
     fn new(config_dir: Option<PathBuf>, temporary_storage: bool) -> CacheStorageThreadHandle {
         let (generic_sender, generic_receiver) = generic_channel::channel().unwrap();
         let mut temp_dir: Option<tempfile::TempDir> = None;
-        let base_dir = config_dir
-            .unwrap_or_else(|| {
-                let tmp_dir = tempfile::tempdir().unwrap();
-                let path = tmp_dir.path().to_path_buf();
-                temp_dir = Some(tmp_dir);
-                path
-            })
-            .join("cachestorage");
         let persist_dir = if temporary_storage {
             None
         } else {
+            let base_dir = config_dir
+                .unwrap_or_else(|| {
+                    let tmp_dir = tempfile::tempdir().unwrap();
+                    let path = tmp_dir.path().to_path_buf();
+                    temp_dir = Some(tmp_dir);
+                    path
+                })
+                .join("cachestorage");
             let storage_dir = base_dir.join("default_v1");
-            std::fs::create_dir_all(&storage_dir)
-                .expect("Failed to create CacheStorage storage directory");
+            if let Err(error) = std::fs::create_dir_all(&storage_dir) {
+                warn!(
+                    "Failed to create CacheStorage storage directory {:?}: {error:?}",
+                    storage_dir
+                );
+            }
             Some(storage_dir)
         };
         let sender_clone = generic_sender.clone();
         thread::Builder::new()
             .name("CacheStorageThread".to_owned())
             .spawn(move || {
-                // Keep temp_dir alive while the thread runs.
-                let _ = temp_dir;
-                let engine = MemCacheStorageEngine::new(persist_dir);
-                let mut cache_storage_thread =
-                    CacheStorageThread::new(sender_clone, generic_receiver, engine);
-                cache_storage_thread.start();
+                // Keep temp_dir alive until the thread finishes shutting down.
+                let _temp_dir = temp_dir;
+                let exit_sender = {
+                    let engine = MemCacheStorageEngine::new(persist_dir);
+                    let cache_storage_thread =
+                        CacheStorageThread::new(sender_clone, generic_receiver, engine);
+                    cache_storage_thread.start()
+                };
+                drop(_temp_dir);
+                if let Some(sender) = exit_sender {
+                    let _ = sender.send(());
+                }
             })
             .expect("Thread spawning failed");
 
@@ -746,7 +756,7 @@ where
         }
     }
 
-    pub fn start(&mut self) {
+    pub fn start(mut self) -> Option<GenericSender<()>> {
         while let Ok(message) = self.receiver.recv() {
             match message {
                 CacheStorageThreadMessage::HasCache {
@@ -761,7 +771,7 @@ where
                         .send(CacheStorageThreadResponse::HasCacheResult { op_id, result })
                         .is_err()
                     {
-                        error!("Failed to send response to script for HasCache message.");
+                        debug!("Failed to send response to script for HasCache message.");
                     }
                 },
                 CacheStorageThreadMessage::OpenCache {
@@ -784,7 +794,7 @@ where
                         })
                         .is_err()
                     {
-                        error!("Failed to send response to script for OpenCache message.");
+                        debug!("Failed to send response to script for OpenCache message.");
                     }
                 },
                 CacheStorageThreadMessage::StorageKeys {
@@ -797,7 +807,7 @@ where
                         .send(CacheStorageThreadResponse::StorageKeysResult { op_id, result })
                         .is_err()
                     {
-                        error!("Failed to send response to script for StorageKeys message.");
+                        debug!("Failed to send response to script for StorageKeys message.");
                     }
                 },
                 CacheStorageThreadMessage::StorageMatch {
@@ -822,7 +832,7 @@ where
                         .send(CacheStorageThreadResponse::MatchResult { op_id, result })
                         .is_err()
                     {
-                        error!("Failed to send response to script for StorageMatch message.");
+                        debug!("Failed to send response to script for StorageMatch message.");
                     }
                 },
                 CacheStorageThreadMessage::Match {
@@ -849,7 +859,7 @@ where
                         .send(CacheStorageThreadResponse::MatchResult { op_id, result })
                         .is_err()
                     {
-                        error!("Failed to send response to script for Match message.");
+                        debug!("Failed to send response to script for Match message.");
                     }
                 },
                 CacheStorageThreadMessage::MatchAll {
@@ -876,7 +886,7 @@ where
                         .send(CacheStorageThreadResponse::MatchAllResult { op_id, result })
                         .is_err()
                     {
-                        error!("Failed to send response to script for MatchAll message.");
+                        debug!("Failed to send response to script for MatchAll message.");
                     }
                 },
                 CacheStorageThreadMessage::Put {
@@ -892,7 +902,7 @@ where
                         .send(CacheStorageThreadResponse::PutResult { op_id, result })
                         .is_err()
                     {
-                        error!("Failed to send response to script for Put message.");
+                        debug!("Failed to send response to script for Put message.");
                     }
                 },
                 CacheStorageThreadMessage::Delete {
@@ -919,7 +929,7 @@ where
                         .send(CacheStorageThreadResponse::DeleteResult { op_id, result })
                         .is_err()
                     {
-                        error!("Failed to send response to script for Delete message.");
+                        debug!("Failed to send response to script for Delete message.");
                     }
                 },
                 CacheStorageThreadMessage::Keys {
@@ -946,7 +956,7 @@ where
                         .send(CacheStorageThreadResponse::KeysResult { op_id, result })
                         .is_err()
                     {
-                        error!("Failed to send response to script for Keys message.");
+                        debug!("Failed to send response to script for Keys message.");
                     }
                 },
                 CacheStorageThreadMessage::DeleteCache {
@@ -961,7 +971,7 @@ where
                         .send(CacheStorageThreadResponse::DeleteCacheResult { op_id, result })
                         .is_err()
                     {
-                        error!("Failed to send response to script for DeleteCache message.");
+                        debug!("Failed to send response to script for DeleteCache message.");
                     }
                 },
                 CacheStorageThreadMessage::ClearDataForSites { sites, sender } => {
@@ -979,10 +989,10 @@ where
                     let _ = sender.send(self.engine.origin_usage(&origin));
                 },
                 CacheStorageThreadMessage::Exit(sender) => {
-                    let _ = sender.send(());
-                    break;
+                    return Some(sender);
                 },
             }
         }
+        None
     }
 }
