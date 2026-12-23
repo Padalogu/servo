@@ -3101,10 +3101,9 @@ impl GlobalScope {
         };
         if let Some(device) = self
             .gpu_devices
-            .borrow_mut()
-            .get_mut(&device)
-            .expect("GPUDevice should still be in devices hashmap")
-            .root()
+            .borrow()
+            .get(&device)
+            .and_then(|device| device.root())
         {
             device.lose(reason, msg);
         }
