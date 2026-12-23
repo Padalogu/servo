@@ -5,6 +5,7 @@
 //! Preferences are the global configuration options that can be changed at runtime.
 
 use std::env::consts::ARCH;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{RwLock, RwLockReadGuard};
 use std::time::Duration;
 
@@ -24,7 +25,8 @@ pub trait PreferencesObserver: Send + Sync {
     fn prefs_changed(&self, _changes: &[(&'static str, PrefValue)]) {}
 }
 
-static OBSERVERS: RwLock<Vec<Box<dyn PreferencesObserver>>> = RwLock::new(Vec::new());
+static NEXT_OBSERVER_ID: AtomicU64 = AtomicU64::new(1);
+static OBSERVERS: RwLock<Vec<(u64, Box<dyn PreferencesObserver>)>> = RwLock::new(Vec::new());
 
 #[inline]
 /// Get the current set of global preferences for Servo.
@@ -34,7 +36,20 @@ pub fn get() -> RwLockReadGuard<'static, Preferences> {
 
 /// Subscribe to notifications about changes to the global preferences for the current process.
 pub fn add_observer(observer: Box<dyn PreferencesObserver>) {
-    OBSERVERS.write().unwrap().push(observer);
+    let _ = add_removable_observer(observer);
+}
+
+/// Subscribe to preference change notifications and return a handle that can be passed to
+/// [`remove_observer`] when the subscriber shuts down.
+pub fn add_removable_observer(observer: Box<dyn PreferencesObserver>) -> u64 {
+    let id = NEXT_OBSERVER_ID.fetch_add(1, Ordering::Relaxed);
+    OBSERVERS.write().unwrap().push((id, observer));
+    id
+}
+
+/// Unsubscribe a previously registered observer handle.
+pub fn remove_observer(id: u64) {
+    OBSERVERS.write().unwrap().retain(|(entry_id, _)| *entry_id != id);
 }
 
 /// Update the values of the global preferences for the current process. This also notifies the
@@ -83,7 +98,7 @@ pub fn set(preferences: Preferences) {
 
     *PREFERENCES.write().unwrap() = preferences;
 
-    for observer in &*OBSERVERS.read().unwrap() {
+    for (_, observer) in &*OBSERVERS.read().unwrap() {
         observer.prefs_changed(&changed);
     }
 }
@@ -397,6 +412,11 @@ pub struct Preferences {
     pub network_use_webpki_roots: bool,
     /// The maximum content size we will forward for preallocation, defaults to 5MB
     pub network_max_content_length: u64,
+    /// Whether multiprocess mode should keep one pre-warmed, already-sandboxed spare
+    /// `--content-process` ready once at least one WebView is active.
+    pub multiprocess_warm_spare_enabled: bool,
+    /// Maximum number of frozen live BFCache pipelines retained per WebView session history.
+    pub bfcache_max_pipelines: i64,
     /// Experimental option. If enabled servo will attempt to optimize thread placement
     /// and/or priority of critical servo threads to optimize performance.
     #[doc(hidden)]
@@ -625,6 +645,8 @@ impl Preferences {
             network_local_directory_listing_enabled: true,
             network_use_webpki_roots: false,
             network_max_content_length: 5 * 1024 * 1024,
+            multiprocess_warm_spare_enabled: false,
+            bfcache_max_pipelines: 2,
             perf_thread_boost_enabled: true,
             session_history_max_length: 20,
             shell_background_color_rgba: [1.0, 1.0, 1.0, 1.0],

@@ -52,7 +52,8 @@ use encoding_rs::Encoding;
 use fonts::{FontContext, SystemFontServiceProxy, WebFontLoadEvent};
 use headers::{HeaderMapExt, LastModified, ReferrerPolicy as ReferrerPolicyHeader};
 use http::header::{
-    AUTHORIZATION, CONTENT_ENCODING, CONTENT_LANGUAGE, CONTENT_LOCATION, CONTENT_TYPE, REFRESH,
+    AUTHORIZATION, CACHE_CONTROL, CONTENT_ENCODING, CONTENT_LANGUAGE, CONTENT_LOCATION,
+    CONTENT_TYPE, REFRESH,
 };
 use http::{Method, StatusCode};
 use hyper_serde::Serde;
@@ -520,6 +521,20 @@ pub struct ScriptThread {
     /// also do this when animating. Renderer-based calls always take precedence.
     #[no_trace]
     scheduled_update_the_rendering: RefCell<Option<TimerId>>,
+
+    /// Last instant of meaningful page/user activity (input, scroll, rendering, load, timers).
+    /// Used to trigger incremental Idle-Time GC slices (`<= 6 ms`) after `> 500 ms` idle.
+    last_activity_instant: Cell<Instant>,
+
+    /// Whether new JS/DOM activity has occurred since the last completed idle GC cycle.
+    idle_gc_needed: Cell<bool>,
+
+    /// Pending one-shot wake timer scheduled to run the next Idle-Time GC slice.
+    #[no_trace]
+    scheduled_idle_gc_timer: RefCell<Option<TimerId>>,
+
+    /// Timestamp of the last executed Idle-Time GC slice (used to pace slices cleanly).
+    last_idle_gc_slice: Cell<Option<Instant>>,
 
     /// Whether an animation tick or ScriptThread-triggered rendering update is pending. This might
     /// either be because the Servo renderer is managing animations and the [`ScriptThread`] has
@@ -1117,6 +1132,10 @@ impl ScriptThread {
                     gpu_id_hub,
                     layout_factory,
                     scheduled_update_the_rendering: Default::default(),
+                    last_activity_instant: Cell::new(Instant::now()),
+                    idle_gc_needed: Cell::new(false),
+                    scheduled_idle_gc_timer: Default::default(),
+                    last_idle_gc_slice: Cell::new(None),
                     needs_rendering_update: Arc::new(AtomicBool::new(false)),
                     #[cfg(feature = "devtools")]
                     debugger_global: debugger_global.as_traced(),
@@ -1213,6 +1232,7 @@ impl ScriptThread {
     pub(crate) fn update_the_rendering(&self, cx: &mut JSContext) -> bool {
         self.last_render_opportunity_time.set(Some(Instant::now()));
         self.last_rendering_update.set(Some(Instant::now()));
+        self.record_activity();
         self.cancel_scheduled_update_the_rendering();
         self.needs_rendering_update.store(false, Ordering::Relaxed);
 
@@ -1657,7 +1677,83 @@ impl ScriptThread {
             built_any_display_lists,
         );
 
+        self.maybe_run_or_schedule_idle_gc(cx);
+
         ControlFlow::Continue(())
+    }
+
+    fn record_activity(&self) {
+        self.last_activity_instant.set(Instant::now());
+        self.idle_gc_needed.set(true);
+        if let Some(timer_id) = self.scheduled_idle_gc_timer.borrow_mut().take() {
+            self.timer_scheduler.borrow_mut().cancel_timer(timer_id);
+        }
+    }
+
+    fn maybe_run_or_schedule_idle_gc(&self, cx: &mut JSContext) {
+        const IDLE_GC_DELAY: Duration = Duration::from_millis(500);
+        const IDLE_GC_SLICE_INTERVAL: Duration = Duration::from_millis(16);
+        const IDLE_GC_SLICE_BUDGET_MS: i64 = 6;
+
+        if !self.idle_gc_needed.get() ||
+            !pref!(js_mem_gc_incremental_enabled) ||
+            self.needs_rendering_update.load(Ordering::Relaxed)
+        {
+            return;
+        }
+
+        let has_active_animations = self.documents.borrow().iter().any(|(_, doc)| {
+            doc.is_fully_active() &&
+                !doc.window().throttled() &&
+                (doc.has_active_request_animation_frame_callbacks() ||
+                    doc.animation_manager().running_animation_count() != 0 ||
+                    doc.has_active_web_animations())
+        });
+        if has_active_animations {
+            return;
+        }
+
+        let elapsed = self.last_activity_instant.get().elapsed();
+        if elapsed < IDLE_GC_DELAY {
+            if self.scheduled_idle_gc_timer.borrow().is_none() {
+                let delay = (IDLE_GC_DELAY - elapsed).saturating_add(Duration::from_millis(10));
+                let timer_id = self.schedule_timer(TimerEventRequest {
+                    callback: Box::new(|| {}),
+                    duration: delay,
+                });
+                *self.scheduled_idle_gc_timer.borrow_mut() = Some(timer_id);
+            }
+            return;
+        }
+
+        // Clear any fired idle timer handle before running or rescheduling a slice.
+        let _ = self.scheduled_idle_gc_timer.borrow_mut().take();
+
+        if let Some(last_slice) = self.last_idle_gc_slice.get() {
+            let since_slice = last_slice.elapsed();
+            if since_slice < IDLE_GC_SLICE_INTERVAL {
+                let timer_id = self.schedule_timer(TimerEventRequest {
+                    callback: Box::new(|| {}),
+                    duration: IDLE_GC_SLICE_INTERVAL - since_slice,
+                });
+                *self.scheduled_idle_gc_timer.borrow_mut() = Some(timer_id);
+                return;
+            }
+        }
+
+        let still_in_progress =
+            crate::runtime::script_runtime::run_idle_gc_slice(cx, IDLE_GC_SLICE_BUDGET_MS, true);
+        self.last_idle_gc_slice.set(Some(Instant::now()));
+
+        if still_in_progress {
+            let timer_id = self.schedule_timer(TimerEventRequest {
+                callback: Box::new(|| {}),
+                duration: IDLE_GC_SLICE_INTERVAL,
+            });
+            *self.scheduled_idle_gc_timer.borrow_mut() = Some(timer_id);
+        } else {
+            self.idle_gc_needed.set(false);
+        }
     }
 
     fn handle_message(&self, cx: &mut JSContext, message: MixedMessage) -> ControlFlow<()> {
@@ -1688,6 +1784,9 @@ impl ScriptThread {
         }
 
         let category = self.categorize_msg(&message);
+        if !matches!(message, MixedMessage::TimerFired) {
+            self.record_activity();
+        }
         let result = self.profile_event(category, message.pipeline_id(), || {
             match message {
                 MixedMessage::FromConstellation(ScriptThreadMessage::ExitScriptThread) => {
@@ -2055,6 +2154,12 @@ impl ScriptThread {
             },
             ScriptThreadMessage::SetThrottled(pipeline_id, throttled) => {
                 self.handle_set_throttled_msg(cx, pipeline_id, throttled)
+            },
+            ScriptThreadMessage::SetFrozen(pipeline_id, frozen) => {
+                self.handle_set_frozen_msg(cx, pipeline_id, frozen)
+            },
+            ScriptThreadMessage::EnterBFCache(pipeline_id) => {
+                self.handle_enter_bfcache_msg(cx, pipeline_id)
             },
             ScriptThreadMessage::SetDocumentMuted(pipeline_id, muted) => {
                 self.handle_set_document_muted_msg(pipeline_id, muted)
@@ -2697,6 +2802,12 @@ impl ScriptThread {
                     window.handle_image_rasterization_complete_notification(cx.no_gc(), response);
                 }
             },
+            ImageCacheResponseMessage::RasterImageResized(response) => {
+                let window = self.documents.borrow().find_window(response.pipeline_id);
+                if let Some(ref window) = window {
+                    window.handle_raster_image_resized(cx.no_gc(), response.url, response.image);
+                }
+            },
         };
     }
 
@@ -3224,6 +3335,18 @@ impl ScriptThread {
         }
 
         warn!("SetThrottled sent to nonexistent pipeline");
+    }
+
+    fn handle_set_frozen_msg(&self, cx: &mut JSContext, pipeline_id: PipelineId, frozen: bool) {
+        if let Some(window) = self.documents.borrow().find_window(pipeline_id) {
+            window.set_frozen(cx, frozen);
+        }
+    }
+
+    fn handle_enter_bfcache_msg(&self, cx: &mut JSContext, pipeline_id: PipelineId) {
+        if let Some(document) = self.documents.borrow().find_document(pipeline_id) {
+            document.enter_bfcache(cx);
+        }
     }
 
     fn handle_set_document_muted_msg(&self, pipeline_id: PipelineId, muted: bool) {
@@ -4111,12 +4234,27 @@ impl ScriptThread {
             .into();
         document.set_referrer_policy(referrer_policy);
 
+        let has_no_store = metadata.headers.as_deref().is_some_and(|headers| {
+            headers
+                .get_all(CACHE_CONTROL)
+                .iter()
+                .filter_map(|value| value.to_str().ok())
+                .any(|value| {
+                    value
+                        .split(',')
+                        .any(|directive| directive.trim().eq_ignore_ascii_case("no-store"))
+                })
+        });
         self.documents
             .borrow_mut()
             .insert(incomplete.pipeline_id, &document);
 
         // Step 10. Set window's associated Document to document.
         window.init_document(&document);
+
+        if has_no_store {
+            document.set_has_no_store_cache_control(true);
+        }
 
         let iframe = incomplete.parent_info.and_then(|parent_id| {
             self.documents

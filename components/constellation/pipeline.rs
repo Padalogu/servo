@@ -98,6 +98,10 @@ pub struct Pipeline {
     /// Whether this child `<iframe>` pipeline is currently throttled by its parent's
     /// bidirectional viewport active band.
     pub(crate) viewport_throttled: bool,
+
+    /// Whether this pipeline's document is eligible for Frozen BFCache archival when
+    /// navigated away from (`false` on `Cache-Control: no-store`, open WebSockets, or `unload`).
+    pub(crate) bfcache_eligible: bool,
 }
 
 impl Pipeline {
@@ -211,6 +215,7 @@ impl Pipeline {
             // Assume that every new Pipeline has an active document until told otherwise.
             has_active_document: true,
             viewport_throttled: false,
+            bfcache_eligible: true,
         };
 
         if webview_hidden {
@@ -321,6 +326,24 @@ impl Pipeline {
             .send(ScriptThreadMessage::SetDocumentMuted(self.id, muted))
         {
             warn!("Sending SetDocumentMuted to script failed ({error}).");
+        }
+    }
+
+    /// Notify this pipeline's script thread (and Paint when freezing) of a Page Lifecycle
+    /// `Frozen` state transition.
+    pub(crate) fn send_frozen_message(&self, frozen: bool) {
+        if let Err(error) = self
+            .event_loop
+            .send(ScriptThreadMessage::SetFrozen(self.id, frozen))
+        {
+            warn!("Sending SetFrozen to script failed ({error}).");
+        }
+        if frozen {
+            self.paint_proxy.send(PaintMessage::SetThrottled(
+                self.webview_id,
+                self.id,
+                true,
+            ));
         }
     }
 }

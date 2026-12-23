@@ -45,9 +45,9 @@ use net_traits::pub_domains::{Site, is_same_site, reg_suffix};
 use net_traits::request::{
     BodyChunkRequest, BodyChunkResponse, CacheMode, CredentialsMode, Destination, Initiator,
     Origin, RedirectMode, Referrer, Request, RequestBuilder, RequestClient, RequestMode,
-    ResponseTainting, ServiceWorkersMode, TraversableForUserPrompts, get_cors_unsafe_header_names,
-    is_cors_non_wildcard_request_header_name, is_cors_safelisted_method,
-    is_cors_safelisted_request_header,
+    RequestPriority, ResponseTainting, ServiceWorkersMode, TraversableForUserPrompts,
+    get_cors_unsafe_header_names, is_cors_non_wildcard_request_header_name,
+    is_cors_safelisted_method, is_cors_safelisted_request_header,
 };
 use net_traits::response::{CacheState, RedirectTaint, Response, ResponseBody, ResponseType};
 use net_traits::{
@@ -99,7 +99,7 @@ use crate::fetch::methods::{Data, DoneChannel, FetchContext, Target, fetch, main
 use crate::hsts::HstsList;
 use crate::http_cache::{
     CacheKey, CachedResourcesOrGuard, HttpCache, ValidationStatus, construct_response,
-    invalidate_cached_resources, refresh,
+    invalidate_cached_resources,
 };
 use crate::request_interceptor::{
     HttpTraceEvent, emit_http_trace_event, is_http_trace_enabled, sanitize_headers_for_trace,
@@ -125,22 +125,166 @@ pub enum HttpCacheEntryState {
 }
 
 const MAX_CONCURRENT_REQUESTS_PER_HOST: usize = 8;
+/// Anti-starvation age boost interval: every 150 ms spent queued elevates a waiter's
+/// effective priority by +1 level (up to `RequestPriority::Critical`), bounding tail latency.
+const PRIORITY_GATE_AGE_BOOST_STEP_MS: u128 = 150;
 
-pub struct HostRequestGate {
-    warmed: AtomicBool,
-    warm_lock: tokio::sync::Mutex<()>,
-    in_flight: StdArc<tokio::sync::Semaphore>,
+struct PriorityWaiter {
+    seq: u64,
+    priority: RequestPriority,
+    enqueued_at: Instant,
+    tx: tokio::sync::oneshot::Sender<()>,
 }
 
-impl Default for HostRequestGate {
+struct PriorityGateState {
+    active: usize,
+    next_seq: u64,
+    waiters: Vec<PriorityWaiter>,
+}
+
+impl Default for PriorityGateState {
     fn default() -> Self {
+        Self {
+            active: 0,
+            next_seq: 0,
+            waiters: Vec::new(),
+        }
+    }
+}
+
+/// Priority-ordered per-host concurrency gate (`MAX_CONCURRENT_REQUESTS_PER_HOST = 8`)
+/// replacing FIFO semaphores so `Critical` (HTML/CSS/WebFonts) > `High` (`fetchpriority="high"` /
+/// LCP / preloads) > `Normal` > `Low` (`defer`/`async`) > `Idle` (off-screen/prefetch),
+/// with anti-starvation age boost and cancellation-safe permit release.
+pub struct PriorityHostGate {
+    warmed: AtomicBool,
+    warm_lock: tokio::sync::Mutex<()>,
+    max_concurrent: usize,
+    state: Mutex<PriorityGateState>,
+}
+
+/// Type alias preserving compatibility with existing `HttpState::host_gates` references.
+pub type HostRequestGate = PriorityHostGate;
+
+impl Default for PriorityHostGate {
+    fn default() -> Self {
+        Self::with_limit(MAX_CONCURRENT_REQUESTS_PER_HOST)
+    }
+}
+
+pub(crate) struct PriorityHostPermit {
+    gate: StdArc<PriorityHostGate>,
+}
+
+impl Drop for PriorityHostPermit {
+    fn drop(&mut self) {
+        self.gate.release();
+    }
+}
+
+struct PriorityWaiterCleanup<'a> {
+    gate: &'a StdArc<PriorityHostGate>,
+    seq: u64,
+    armed: bool,
+    rx: tokio::sync::oneshot::Receiver<()>,
+}
+
+impl Drop for PriorityWaiterCleanup<'_> {
+    fn drop(&mut self) {
+        if !self.armed {
+            return;
+        }
+        let mut removed = false;
+        {
+            let mut state = self.gate.state.lock();
+            if let Some(pos) = state.waiters.iter().position(|w| w.seq == self.seq) {
+                state.waiters.remove(pos);
+                removed = true;
+            }
+        }
+        if !removed && self.rx.try_recv().is_ok() {
+            // A permit was handed off to us just as this future was cancelled; release it
+            // immediately so no concurrency slot is ever leaked.
+            self.gate.release();
+        }
+    }
+}
+
+impl PriorityHostGate {
+    fn with_limit(max_concurrent: usize) -> Self {
         Self {
             warmed: AtomicBool::new(false),
             warm_lock: tokio::sync::Mutex::new(()),
-            in_flight: StdArc::new(tokio::sync::Semaphore::new(
-                MAX_CONCURRENT_REQUESTS_PER_HOST,
-            )),
+            max_concurrent: max_concurrent.max(1),
+            state: Mutex::new(PriorityGateState::default()),
         }
+    }
+
+    fn effective_rank(waiter: &PriorityWaiter, now: Instant) -> (u8, u8, std::cmp::Reverse<u64>) {
+        let base = waiter.priority as u8;
+        let age_steps = (now
+            .saturating_duration_since(waiter.enqueued_at)
+            .as_millis() /
+            PRIORITY_GATE_AGE_BOOST_STEP_MS)
+            .min(RequestPriority::Critical as u128) as u8;
+        let boosted = base
+            .saturating_add(age_steps)
+            .min(RequestPriority::Critical as u8);
+        (boosted, base, std::cmp::Reverse(waiter.seq))
+    }
+
+    async fn acquire(self: &StdArc<Self>, priority: RequestPriority) -> PriorityHostPermit {
+        let (seq, rx) = {
+            let mut state = self.state.lock();
+            if state.active < self.max_concurrent && state.waiters.is_empty() {
+                state.active += 1;
+                return PriorityHostPermit {
+                    gate: StdArc::clone(self),
+                };
+            }
+            let seq = state.next_seq;
+            state.next_seq = state.next_seq.wrapping_add(1);
+            let (tx, rx) = tokio::sync::oneshot::channel();
+            state.waiters.push(PriorityWaiter {
+                seq,
+                priority,
+                enqueued_at: Instant::now(),
+                tx,
+            });
+            (seq, rx)
+        };
+
+        let mut cleanup = PriorityWaiterCleanup {
+            gate: self,
+            seq,
+            armed: true,
+            rx,
+        };
+        let _ = (&mut cleanup.rx).await;
+        cleanup.armed = false;
+        PriorityHostPermit {
+            gate: StdArc::clone(self),
+        }
+    }
+
+    fn release(&self) {
+        let now = Instant::now();
+        let mut state = self.state.lock();
+        while !state.waiters.is_empty() {
+            let best_idx = state
+                .waiters
+                .iter()
+                .enumerate()
+                .max_by_key(|(_, w)| Self::effective_rank(w, now))
+                .map(|(idx, _)| idx)
+                .unwrap();
+            let waiter = state.waiters.swap_remove(best_idx);
+            if waiter.tx.send(()).is_ok() {
+                // Transfer our active concurrency slot directly to the woken waiter.
+                return;
+            }
+        }
+        state.active = state.active.saturating_sub(1);
     }
 }
 
@@ -1008,7 +1152,7 @@ async fn obtain_response(
     request_id: Option<&Uuid>,
     context: &FetchContext,
     fetch_terminated: UnboundedSender<bool>,
-) -> Result<(HyperResponse<Decoder>, DevtoolsResponse, tokio::sync::OwnedSemaphorePermit), NetworkError> {
+) -> Result<(HyperResponse<Decoder>, DevtoolsResponse, PriorityHostPermit), NetworkError> {
     #[cfg(feature = "devtools")]
     let (destination, pipeline_id, browsing_context_id) = {
         let request = &fetch_params.request;
@@ -1311,6 +1455,7 @@ async fn obtain_response(
         ))
     };
 
+    let request_priority = fetch_params.request.effective_priority();
     let gate = context.state.host_gate(url);
 
     let _warm_guard = if !gate.warmed.load(Ordering::Acquire) {
@@ -1324,12 +1469,7 @@ async fn obtain_response(
         None
     };
 
-    let permit = gate
-        .in_flight
-        .clone()
-        .acquire_owned()
-        .await
-        .map_err(|_| NetworkError::ConnectionFailure)?;
+    let permit = gate.acquire(request_priority).await;
 
     #[cfg(feature = "tracing")]
     let client_future = client_future.instrument(trace_span!("HyperRequest"));
@@ -2371,14 +2511,11 @@ async fn http_network_or_cache_fetch(
                             // Ensure done_chan is None,
                             // since the network response will be replaced by the revalidated stored one.
                             *done_chan = None;
-                            if let Some(guard) = cache_guard.try_as_mut() {
-                                response = refresh(
-                                    http_request,
-                                    forward_response.clone(),
-                                    done_chan,
-                                    guard,
-                                );
-                            }
+                            response = cache_guard.refresh_and_persist(
+                                http_request,
+                                forward_response.clone(),
+                                done_chan,
+                            );
 
                             match &mut response {
                                 Some(response) => {
@@ -2390,10 +2527,8 @@ async fn http_network_or_cache_fetch(
                                     return Response::network_error(NetworkError::CacheError);
                                 },
                             }
-                        }
-
-                        // Step 10.5 If response is null, then:
-                        if response.is_none() {
+                        } else if response.is_none() {
+                            // Step 10.5 If response is null, then:
                             // Step 10.5.1 Set response to forwardResponse.
                             let forward_response = response.insert(forward_response);
 
@@ -3905,5 +4040,89 @@ fn set_requests_referrer_policy_on_redirect(request: &mut Request, response: &Re
     // Step 2: If policy is not the empty string, then set request’s referrer policy to policy.
     if referrer_policy != ReferrerPolicy::EmptyString {
         request.referrer_policy = referrer_policy;
+    }
+}
+
+#[cfg(test)]
+mod priority_host_gate_tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn priority_host_gate_orders_waiters_by_priority_and_respects_cancellation() {
+        let gate = StdArc::new(PriorityHostGate::with_limit(1));
+        let initial_permit = gate.acquire(RequestPriority::Normal).await;
+
+        let order = StdArc::new(Mutex::new(Vec::<RequestPriority>::new()));
+        let priorities = [
+            RequestPriority::Idle,
+            RequestPriority::Low,
+            RequestPriority::Normal,
+            RequestPriority::High,
+            RequestPriority::Critical,
+        ];
+
+        let mut handles = Vec::new();
+        for prio in priorities {
+            let g = StdArc::clone(&gate);
+            let ord = StdArc::clone(&order);
+            handles.push(tokio::spawn(async move {
+                let _permit = g.acquire(prio).await;
+                ord.lock().push(prio);
+            }));
+            // Yield so every task registers in `gate.waiters` before release.
+            tokio::task::yield_now().await;
+        }
+
+        // Also register and cancel a waiter to verify zero permit leaks.
+        let cancelled = {
+            let g = StdArc::clone(&gate);
+            tokio::spawn(async move {
+                let _p = g.acquire(RequestPriority::Critical).await;
+            })
+        };
+        tokio::task::yield_now().await;
+        cancelled.abort();
+        let _ = cancelled.await;
+
+        drop(initial_permit);
+        for handle in handles {
+            handle.await.expect("task completed");
+        }
+
+        assert_eq!(
+            *order.lock(),
+            vec![
+                RequestPriority::Critical,
+                RequestPriority::High,
+                RequestPriority::Normal,
+                RequestPriority::Low,
+                RequestPriority::Idle,
+            ]
+        );
+        assert_eq!(gate.state.lock().active, 0);
+    }
+
+    #[test]
+    fn priority_host_gate_anti_starvation_boosts_aged_idle_waiters() {
+        let now = Instant::now();
+        let (tx1, _rx1) = tokio::sync::oneshot::channel();
+        let (tx2, _rx2) = tokio::sync::oneshot::channel();
+        let aged_idle = PriorityWaiter {
+            seq: 1,
+            priority: RequestPriority::Idle,
+            enqueued_at: now - Duration::from_millis(650),
+            tx: tx1,
+        };
+        let fresh_high = PriorityWaiter {
+            seq: 2,
+            priority: RequestPriority::High,
+            enqueued_at: now,
+            tx: tx2,
+        };
+        assert!(
+            PriorityHostGate::effective_rank(&aged_idle, now) >
+                PriorityHostGate::effective_rank(&fresh_high, now),
+            "aged Idle waiter (>600ms) must overtake fresh High waiter to prevent starvation"
+        );
     }
 }

@@ -11,7 +11,7 @@ use embedder_traits::{GenericEmbedderProxy, WebResourceRequest, WebResourceRespo
 use http::{HeaderMap, HeaderValue, StatusCode, header};
 use log::error;
 use net_traits::http_status::HttpStatus;
-use net_traits::request::{Origin, Request, RequestMode};
+use net_traits::request::{Origin, Request, RequestBuilder, RequestMode};
 use net_traits::response::{Response, ResponseBody};
 use net_traits::{NetworkError, ResourceFetchTimingContainer};
 use servo_base::id::WebViewId;
@@ -176,7 +176,7 @@ pub(crate) fn evaluate_fast_web_resource_filter(
     }
 }
 
-/// Evaluates the fast filter for a DNS warmup hint without allocating a `Request`.
+/// Evaluates the fast filter for a DNS/preconnect warmup hint without allocating a `Request`.
 pub(crate) fn evaluate_fast_warmup_url(
     webview_id: Option<WebViewId>,
     url: &ServoUrl,
@@ -198,6 +198,66 @@ pub(crate) fn evaluate_fast_warmup_url(
         is_websocket: false,
     };
     Some(fast_filter(webview_id, &view))
+}
+
+/// Evaluates the fast filter for a subframe (`<iframe>`) navigation before Constellation
+/// spawns a child pipeline or `--content-process`.
+pub fn evaluate_fast_subframe_url(
+    webview_id: Option<WebViewId>,
+    url: &ServoUrl,
+    initiator_url: Option<&ServoUrl>,
+) -> Option<FastWebResourceDecision> {
+    if !FAST_WEB_RESOURCE_FILTER_ENABLED.load(Ordering::Acquire) {
+        return None;
+    }
+    let fast_filter = FAST_WEB_RESOURCE_FILTER
+        .read()
+        .unwrap_or_else(|e| e.into_inner())
+        .clone()?;
+    let view = FastWebResourceRequestView {
+        url,
+        destination: Destination::IFrame,
+        initiator_host: initiator_url.and_then(|u| u.host_str()).map(Cow::Borrowed),
+        referrer_url: initiator_url,
+        is_for_main_frame: false,
+        is_redirect: false,
+        is_websocket: false,
+    };
+    Some(fast_filter(webview_id, &view))
+}
+
+/// Evaluates the fast filter for a speculative prefetch request in `resource_thread`
+/// before spawning a Tokio fetch task or queueing on `PriorityHostGate`.
+pub(crate) fn evaluate_fast_prefetch_request(
+    request: &RequestBuilder,
+) -> Option<FastWebResourceDecision> {
+    if !FAST_WEB_RESOURCE_FILTER_ENABLED.load(Ordering::Acquire) {
+        return None;
+    }
+    let fast_filter = FAST_WEB_RESOURCE_FILTER
+        .read()
+        .unwrap_or_else(|e| e.into_inner())
+        .clone()?;
+    let url: &ServoUrl = &request.url;
+    let referrer_url = request.referrer.to_url();
+    let initiator_host = extract_origin_host(&request.origin)
+        .or_else(|| {
+            request
+                .client
+                .as_ref()
+                .and_then(|client| extract_origin_host(&client.origin))
+        })
+        .or_else(|| referrer_url.and_then(|r| r.host_str()).map(Cow::Borrowed));
+    let view = FastWebResourceRequestView {
+        url,
+        destination: request.destination,
+        initiator_host,
+        referrer_url,
+        is_for_main_frame: false,
+        is_redirect: false,
+        is_websocket: false,
+    };
+    Some(fast_filter(request.target_webview_id, &view))
 }
 
 #[derive(Clone, Debug)]

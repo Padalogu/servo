@@ -93,6 +93,9 @@ pub(crate) struct ConstellationWebView {
     /// are hidden will be throttled.
     hidden: bool,
 
+    /// Whether or not this entire [`ConstellationWebView`] is in the Page Lifecycle `Frozen` state.
+    frozen: bool,
+
     /// Whether or not this entire [`ConstellationWebView`] has its audio output muted.
     muted: bool,
 
@@ -145,6 +148,7 @@ impl ConstellationWebView {
             pending_viewport_details: Default::default(),
             theme: Theme::Light,
             hidden: false,
+            frozen: false,
             muted: false,
             has_system_focus: true,
             accessibility_active: false,
@@ -204,6 +208,13 @@ impl ConstellationWebView {
     pub(crate) fn set_hidden(&mut self, hidden: bool) -> bool {
         let old_hidden = std::mem::replace(&mut self.hidden, hidden);
         old_hidden != self.hidden
+    }
+
+    /// Set whether or not this [`ConstellationWebView`] is frozen, returning true if the
+    /// value changed.
+    pub(crate) fn set_frozen(&mut self, frozen: bool) -> bool {
+        let old_frozen = std::mem::replace(&mut self.frozen, frozen);
+        old_frozen != self.frozen
     }
 
     /// Set whether or not this [`ConstellationWebView`] is muted, returning true if the

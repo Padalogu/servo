@@ -51,8 +51,8 @@ use tokio::sync::Mutex as TokioMutex;
 
 use crate::async_runtime::{init_async_runtime, spawn_task};
 use crate::connector::{
-    CACertificates, CertificateErrorOverrideManager, create_http_client,
-    create_private_http_client, create_tls_config,
+    CACertificates, CertificateErrorOverrideManager, PreconnectHandle,
+    create_http_client_with_preconnect, create_private_http_client, create_tls_config,
 };
 use crate::cookie::{CookieRequestContext, SameSiteContext, ServoCookie};
 use crate::cookie_storage::CookieStorage;
@@ -70,7 +70,8 @@ use crate::http_cache::{HttpCache, HttpCacheAssignment};
 use crate::http_loader::{HttpState, http_redirect_fetch};
 use crate::protocols::ProtocolRegistry;
 use crate::request_interceptor::{
-    FastWebResourceDecision, RequestInterceptor, evaluate_fast_warmup_url,
+    FastWebResourceDecision, RequestInterceptor, evaluate_fast_prefetch_request,
+    evaluate_fast_warmup_url,
 };
 use crate::websocket_loader::create_handshake_request;
 
@@ -245,7 +246,7 @@ struct ResourceChannelManager {
     cancellation_listeners: FxHashMap<RequestId, Weak<CancellationListener>>,
 }
 
-/// This returns a tuple HttpState and a private HttpState.
+/// This returns a tuple `(public_http_state, private_http_state, public_preconnect)`.
 fn create_http_states(
     config_dir: Option<&Path>,
     ca_certificates: CACertificates<'static>,
@@ -253,7 +254,7 @@ fn create_http_states(
     embedder_proxy: GenericEmbedderProxy<NetToEmbedderMsg>,
     public_cookie_version: SharedCookieVersion,
     private_cookie_version: SharedCookieVersion,
-) -> (Arc<HttpState>, Arc<HttpState>) {
+) -> (Arc<HttpState>, Arc<HttpState>, PreconnectHandle) {
     let mut hsts_list = HstsList::default();
     let mut auth_cache = AuthCache::default();
     let mut cookie_jar = CookieStorage::new(150);
@@ -267,6 +268,11 @@ fn create_http_states(
     }
 
     let override_manager = CertificateErrorOverrideManager::new();
+    let (public_client, public_preconnect) = create_http_client_with_preconnect(create_tls_config(
+        ca_certificates.clone(),
+        ignore_certificate_errors,
+        override_manager.clone(),
+    ));
     let http_state = HttpState {
         hsts_list: RwLock::new(hsts_list),
         cookie_jar: RwLock::new(cookie_jar),
@@ -275,11 +281,7 @@ fn create_http_states(
         cors_cache: RwLock::new(CorsCache::default()),
         history_states: RwLock::new(FxHashMap::default()),
         http_cache: HttpCache::new(HttpCacheAssignment::Public),
-        client: create_http_client(create_tls_config(
-            ca_certificates.clone(),
-            ignore_certificate_errors,
-            override_manager.clone(),
-        )),
+        client: public_client,
         override_manager,
         embedder_proxy: embedder_proxy.clone(),
         host_gates: Default::default(),
@@ -312,7 +314,7 @@ fn create_http_states(
         sw_managers: Default::default(),
     };
 
-    (Arc::new(http_state), Arc::new(private_http_state))
+    (Arc::new(http_state), Arc::new(private_http_state), public_preconnect)
 }
 
 impl ResourceChannelManager {
@@ -329,7 +331,7 @@ impl ResourceChannelManager {
         public_cookie_version: SharedCookieVersion,
         private_cookie_version: SharedCookieVersion,
     ) {
-        let (public_http_state, private_http_state) = create_http_states(
+        let (public_http_state, private_http_state, public_preconnect) = create_http_states(
             self.config_dir.as_deref(),
             self.ca_certificates.clone(),
             self.ignore_certificate_errors,
@@ -392,13 +394,19 @@ impl ResourceChannelManager {
                             }
                         } else {
                             let is_private = id == private_id;
-                            let group = if is_private {
-                                &private_http_state
+                            let (group, preconnect) = if is_private {
+                                (&private_http_state, None)
                             } else {
                                 assert_eq!(id, public_id);
-                                &public_http_state
+                                (&public_http_state, Some(&public_preconnect))
                             };
-                            if !self.process_msg(msg, group, is_private, Arc::clone(&protocols)) {
+                            if !self.process_msg(
+                                msg,
+                                group,
+                                is_private,
+                                preconnect,
+                                Arc::clone(&protocols),
+                            ) {
                                 return;
                             }
                         }
@@ -483,6 +491,7 @@ impl ResourceChannelManager {
         msg: CoreResourceMsg,
         http_state: &Arc<HttpState>,
         is_private: bool,
+        public_preconnect: Option<&PreconnectHandle>,
         protocols: Arc<ProtocolRegistry>,
     ) -> bool {
         match msg {
@@ -515,14 +524,39 @@ impl ResourceChannelManager {
                         protocols,
                     )
                 },
-                FetchChannels::Prefetch => self.resource_manager.fetch(
-                    request_builder,
-                    None,
-                    DiscardFetch,
-                    http_state,
-                    Arc::new(Default::default()),
-                    protocols,
-                ),
+                FetchChannels::Prefetch => {
+                    // Drop ad/tracker speculative prefetches via `FAST_WEB_RESOURCE_FILTER`
+                    // before spawning a Tokio task or queueing on `PriorityHostGate`.
+                    match evaluate_fast_prefetch_request(&request_builder) {
+                        Some(FastWebResourceDecision::Cancel) |
+                        Some(FastWebResourceDecision::RedirectSynthetic { .. }) => {
+                            return true;
+                        },
+                        Some(FastWebResourceDecision::RewriteUrl(rewritten)) => {
+                            let mut rewritten_builder = request_builder;
+                            rewritten_builder.url =
+                                UrlWithBlobClaim::from_url_without_having_claimed_blob(rewritten);
+                            self.resource_manager.fetch(
+                                rewritten_builder,
+                                None,
+                                DiscardFetch,
+                                http_state,
+                                Arc::new(Default::default()),
+                                protocols,
+                            );
+                        },
+                        Some(FastWebResourceDecision::Allow) |
+                        Some(FastWebResourceDecision::DelegateToEmbedder) |
+                        None => self.resource_manager.fetch(
+                            request_builder,
+                            None,
+                            DiscardFetch,
+                            http_state,
+                            Arc::new(Default::default()),
+                            protocols,
+                        ),
+                    }
+                },
             },
             CoreResourceMsg::Cancel(request_ids) => {
                 for cancellation_listener in request_ids
@@ -597,18 +631,21 @@ impl ResourceChannelManager {
                     protocols,
                 )
             },
-            CoreResourceMsg::WarmupOrigin { webview_id, url } => {
+            CoreResourceMsg::WarmupOrigin {
+                webview_id,
+                url,
+                preconnect,
+            } => {
                 if is_private {
                     return true;
                 }
-                let scheme = url.scheme();
-                let Some(host) = url
-                    .host_str()
-                    .map(str::to_owned)
-                    .filter(|h| !h.is_empty())
-                else {
+                let Some(preconnect_handle) = public_preconnect.cloned() else {
                     return true;
                 };
+                let scheme = url.scheme();
+                if url.host_str().is_none_or(str::is_empty) {
+                    return true;
+                }
                 if !scheme.eq_ignore_ascii_case("http") && !scheme.eq_ignore_ascii_case("https") {
                     return true;
                 }
@@ -619,18 +656,22 @@ impl ResourceChannelManager {
                     },
                     Some(FastWebResourceDecision::Allow) => {
                         spawn_task(async move {
-                            crate::connector::warmup_dns(&host).await;
+                            preconnect_handle.warmup_origin(&url, preconnect).await;
                         });
                         return true;
                     },
                     Some(FastWebResourceDecision::RewriteUrl(rewritten)) => {
-                        let warmup_host = rewritten
-                            .host_str()
-                            .filter(|h| !h.is_empty())
-                            .map(str::to_owned)
-                            .unwrap_or(host);
+                        let warmup_url = if rewritten.host_str().is_some_and(|h| !h.is_empty()) &&
+                            matches!(rewritten.scheme(), "http" | "https")
+                        {
+                            rewritten
+                        } else {
+                            url
+                        };
                         spawn_task(async move {
-                            crate::connector::warmup_dns(&warmup_host).await;
+                            preconnect_handle
+                                .warmup_origin(&warmup_url, preconnect)
+                                .await;
                         });
                         return true;
                     },
@@ -640,7 +681,7 @@ impl ResourceChannelManager {
                 spawn_task(async move {
                     let mut req = RequestBuilder::new(
                         webview_id,
-                        UrlWithBlobClaim::from_url_without_having_claimed_blob(url),
+                        UrlWithBlobClaim::from_url_without_having_claimed_blob(url.clone()),
                         Referrer::NoReferrer,
                     )
                     .destination(Destination::None)
@@ -657,7 +698,8 @@ impl ResourceChannelManager {
                     {
                         return;
                     }
-                    crate::connector::warmup_dns(&host).await;
+                    let final_url = req.current_url();
+                    preconnect_handle.warmup_origin(&final_url, preconnect).await;
                 });
             },
             CoreResourceMsg::SetCookieForUrl(request, cookie, source, sender) => {

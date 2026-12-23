@@ -189,9 +189,17 @@ pub struct RasterizationCompleteResponse {
 }
 
 #[derive(Clone, Debug)]
+pub struct RasterImageResizedResponse {
+    pub pipeline_id: PipelineId,
+    pub url: ServoUrl,
+    pub image: Image,
+}
+
+#[derive(Clone, Debug)]
 pub enum ImageCacheResponseMessage {
     NotifyPendingImageLoadStatus(PendingImageResponse),
     VectorImageRasterizationComplete(RasterizationCompleteResponse),
+    RasterImageResized(RasterImageResizedResponse),
 }
 
 // ======================================================================
@@ -401,5 +409,29 @@ pub trait ImageCache: Sync + Send {
         _requested_size: DeviceIntSize,
     ) -> Option<RasterImage> {
         None
+    }
+
+    /// Registers a pipeline-level callback invoked when a cached raster image is asynchronously
+    /// re-decoded to a different display size (downscale or zoom upscale) so live DOM elements
+    /// can drop old full-resolution buffers and re-display the updated `Arc<RasterImage>`.
+    fn set_raster_resize_callback(&self, _callback: ImageCacheResponseCallback) {}
+
+    /// Hints the target device-pixel display size for a cached raster image identified by its
+    /// WebRender [`ImageKey`]. When the image has retained compressed bytes (`<= 16 MiB`) and
+    /// needs downscaling (`intrinsic_area >= 2.0 * target_area`) or upscaling on zoom/resize
+    /// (`target_w > decoded_w * 1.1 || target_h > decoded_h * 1.1`), schedules an async
+    /// zero-network re-decode and updates the WebRender texture in place.
+    fn hint_raster_display_size(&self, _image_key: ImageKey, _target_size: DeviceIntSize) {}
+
+    /// Pre-decode display size hint keyed by `(url, origin, cors_setting)` so images whose
+    /// rendered dimensions are known before decode completes can downscale directly on the
+    /// decode thread without ever allocating or uploading a full-resolution bitmap.
+    fn hint_raster_display_size_for_url(
+        &self,
+        _url: &ServoUrl,
+        _origin: &ImmutableOrigin,
+        _cors_setting: &Option<CorsSettings>,
+        _target_size: DeviceIntSize,
+    ) {
     }
 }

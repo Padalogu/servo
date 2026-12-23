@@ -3,6 +3,7 @@
  * file, You can obtain one at https://mozilla.org/MPL/2.0/. */
 
 use std::cell::RefCell;
+use std::collections::VecDeque;
 use std::collections::hash_map::HashMap;
 use std::convert::TryFrom;
 use std::error::Error;
@@ -50,6 +51,18 @@ pub const ALPN_H2: &str = "h2";
 
 const DNS_CACHE_TTL: Duration = Duration::from_secs(60);
 const DNS_CACHE_MAX_ENTRIES: usize = 512;
+
+/// Speculative preconnect guardrails:
+/// - `<= 4` handshakes started per second
+/// - `<= 6` concurrent TCP/TLS handshakes in flight
+/// - `30 s` idle TTL for unused preconnected sockets
+/// - `<= 16` warm preconnected origins cached at once
+const PRECONNECT_MAX_PER_SEC: usize = 4;
+const PRECONNECT_RATE_WINDOW: Duration = Duration::from_secs(1);
+const PRECONNECT_MAX_CONCURRENT: usize = 6;
+const PRECONNECT_IDLE_TTL: Duration = Duration::from_secs(30);
+const PRECONNECT_MAX_ORIGINS: usize = 16;
+const PRECONNECT_CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// Marker embedded in `io::Error` messages when CNAME uncloaking blocks a host,
 /// allowing `http_loader` to classify the failure as `NetworkError::BlockedByFilter`.
@@ -518,14 +531,247 @@ impl Service<Destination> for ServoHttpConnector {
 
 type BoxError = Box<dyn std::error::Error + Send + Sync>;
 
+#[derive(Clone, Debug, Eq, Hash, PartialEq)]
+struct PreconnectOriginKey {
+    is_https: bool,
+    host: String,
+    port: u16,
+}
+
+impl PreconnectOriginKey {
+    fn from_uri(uri: &Destination) -> Option<Self> {
+        let scheme = uri.scheme_str()?;
+        let is_https = if scheme.eq_ignore_ascii_case("https") {
+            true
+        } else if scheme.eq_ignore_ascii_case("http") {
+            false
+        } else {
+            return None;
+        };
+        let host = uri.host()?;
+        if host.is_empty() {
+            return None;
+        }
+        let port = uri.port_u16().unwrap_or(if is_https { 443 } else { 80 });
+        Some(Self {
+            is_https,
+            host: host.to_ascii_lowercase(),
+            port,
+        })
+    }
+
+    fn from_servo_url(url: &servo_url::ServoUrl) -> Option<Self> {
+        let scheme = url.scheme();
+        let is_https = if scheme.eq_ignore_ascii_case("https") {
+            true
+        } else if scheme.eq_ignore_ascii_case("http") {
+            false
+        } else {
+            return None;
+        };
+        let host = url.host_str()?;
+        if host.is_empty() {
+            return None;
+        }
+        let port = url
+            .port_or_known_default()
+            .unwrap_or(if is_https { 443 } else { 80 });
+        Some(Self {
+            is_https,
+            host: host.to_ascii_lowercase(),
+            port,
+        })
+    }
+
+    fn to_uri(&self) -> Option<Destination> {
+        let scheme = if self.is_https { "https" } else { "http" };
+        let uri_str = format!("{scheme}://{}:{}/", self.host, self.port);
+        uri_str.parse::<Destination>().ok()
+    }
+}
+
+struct WarmPreconnectStream {
+    stream: InstrumentedStream<TokioIo<TcpStream>>,
+    created_at: Instant,
+}
+
+struct PreconnectPoolInner {
+    ready: FxHashMap<PreconnectOriginKey, WarmPreconnectStream>,
+    in_flight: FxHashSet<PreconnectOriginKey>,
+    recent_attempts: VecDeque<Instant>,
+}
+
+impl Default for PreconnectPoolInner {
+    fn default() -> Self {
+        Self {
+            ready: FxHashMap::default(),
+            in_flight: FxHashSet::default(),
+            recent_attempts: VecDeque::new(),
+        }
+    }
+}
+
+pub(crate) struct PreconnectPool {
+    inner: Mutex<PreconnectPoolInner>,
+    concurrency: Arc<tokio::sync::Semaphore>,
+}
+
+impl PreconnectPool {
+    fn new() -> Self {
+        Self {
+            inner: Mutex::new(PreconnectPoolInner::default()),
+            concurrency: Arc::new(tokio::sync::Semaphore::new(PRECONNECT_MAX_CONCURRENT)),
+        }
+    }
+
+    fn prune_expired_locked(inner: &mut PreconnectPoolInner, now: Instant) {
+        inner
+            .ready
+            .retain(|_, entry| now.duration_since(entry.created_at) < PRECONNECT_IDLE_TTL);
+        while let Some(&front) = inner.recent_attempts.front() {
+            if now.duration_since(front) >= PRECONNECT_RATE_WINDOW {
+                inner.recent_attempts.pop_front();
+            } else {
+                break;
+            }
+        }
+    }
+
+    fn try_begin_preconnect(
+        self: &Arc<Self>,
+        key: &PreconnectOriginKey,
+    ) -> Option<(tokio::sync::OwnedSemaphorePermit, PreconnectInFlightGuard)> {
+        let now = Instant::now();
+        let mut inner = self.inner.lock();
+        Self::prune_expired_locked(&mut inner, now);
+        if inner.ready.contains_key(key) || inner.in_flight.contains(key) {
+            return None;
+        }
+        if inner.recent_attempts.len() >= PRECONNECT_MAX_PER_SEC {
+            return None;
+        }
+        let permit = self.concurrency.clone().try_acquire_owned().ok()?;
+        inner.recent_attempts.push_back(now);
+        inner.in_flight.insert(key.clone());
+        let guard = PreconnectInFlightGuard {
+            pool: Arc::clone(self),
+            key: key.clone(),
+        };
+        Some((permit, guard))
+    }
+
+    fn insert_warm(
+        &self,
+        key: PreconnectOriginKey,
+        stream: InstrumentedStream<TokioIo<TcpStream>>,
+    ) {
+        let now = Instant::now();
+        let mut inner = self.inner.lock();
+        Self::prune_expired_locked(&mut inner, now);
+        if inner.ready.len() >= PRECONNECT_MAX_ORIGINS && !inner.ready.contains_key(&key) {
+            if let Some(oldest_key) = inner
+                .ready
+                .iter()
+                .min_by_key(|(_, entry)| entry.created_at)
+                .map(|(k, _)| k.clone())
+            {
+                inner.ready.remove(&oldest_key);
+            }
+        }
+        inner.ready.insert(
+            key,
+            WarmPreconnectStream {
+                stream,
+                created_at: now,
+            },
+        );
+    }
+
+    fn take_warm(&self, key: &PreconnectOriginKey) -> Option<InstrumentedStream<TokioIo<TcpStream>>> {
+        let now = Instant::now();
+        let mut inner = self.inner.lock();
+        let entry = inner.ready.remove(key)?;
+        if now.duration_since(entry.created_at) < PRECONNECT_IDLE_TTL {
+            Some(entry.stream)
+        } else {
+            None
+        }
+    }
+}
+
+struct PreconnectInFlightGuard {
+    pool: Arc<PreconnectPool>,
+    key: PreconnectOriginKey,
+}
+
+impl Drop for PreconnectInFlightGuard {
+    fn drop(&mut self) {
+        self.pool.inner.lock().in_flight.remove(&self.key);
+    }
+}
+
+/// Public-context handle for speculative DNS + TCP + TLS 1.3 preconnect.
+///
+/// Shares the exact same `TlsConfig` (and rustls session ticket cache), `ProxyConnector`,
+/// `CachingDnsResolver` (CNAME uncloaking), and `PreconnectPool` as the public `ServoClient`.
+/// Never sends cookies or HTTP requests, and is never instantiated for private browsing.
+#[derive(Clone)]
+pub(crate) struct PreconnectHandle {
+    connector: HyperRustlsHttpsConnector<ProxyConnector>,
+    pool: Arc<PreconnectPool>,
+}
+
+impl PreconnectHandle {
+    /// Performs DNS warmup (`preconnect == false`) or full speculative DNS + TCP + TLS 1.3
+    /// preconnect (`preconnect == true`) for `url`.
+    pub(crate) async fn warmup_origin(&self, url: &servo_url::ServoUrl, preconnect: bool) {
+        let Some(key) = PreconnectOriginKey::from_servo_url(url) else {
+            return;
+        };
+        if !preconnect {
+            warmup_dns(&key.host).await;
+            return;
+        }
+        let Some(uri) = key.to_uri() else {
+            return;
+        };
+        let Some((_permit, _in_flight_guard)) = self.pool.try_begin_preconnect(&key) else {
+            // Even when rate-limited or already preconnecting, ensure DNS is warm if cheap.
+            warmup_dns(&key.host).await;
+            return;
+        };
+        let mut connector = self.connector.clone();
+        if let Ok(Ok(stream)) =
+            tokio::time::timeout(PRECONNECT_CONNECT_TIMEOUT, connector.call(uri)).await
+        {
+            let instrumented = InstrumentedStream::from_maybe_https_stream(stream);
+            self.pool.insert_warm(key, instrumented);
+        }
+    }
+}
+
 #[derive(Clone)]
 pub struct InstrumentedConnector<T> {
     inner: HyperRustlsHttpsConnector<T>,
+    preconnect_pool: Option<Arc<PreconnectPool>>,
 }
 
 impl<T> InstrumentedConnector<T> {
     fn new(inner: HyperRustlsHttpsConnector<T>) -> Self {
-        Self { inner }
+        Self {
+            inner,
+            preconnect_pool: None,
+        }
+    }
+
+    fn with_preconnect_pool(
+        inner: HyperRustlsHttpsConnector<T>,
+        pool: Arc<PreconnectPool>,
+    ) -> Self {
+        Self {
+            inner,
+            preconnect_pool: Some(pool),
+        }
     }
 }
 
@@ -690,15 +936,14 @@ where
 
 impl<T> Service<Destination> for InstrumentedConnector<T>
 where
-    T: Service<Destination>,
-    T::Response: Connection + hyper::rt::Read + hyper::rt::Write + Send + Unpin + 'static,
+    T: Service<Destination, Response = TokioIo<TcpStream>>,
     T::Future: Send + 'static,
     T::Error: Into<BoxError>,
 {
-    type Response = InstrumentedStream<T::Response>;
+    type Response = InstrumentedStream<TokioIo<TcpStream>>;
     type Error = BoxError;
     type Future = std::pin::Pin<
-        Box<dyn Future<Output = Result<InstrumentedStream<T::Response>, BoxError>> + Send>,
+        Box<dyn Future<Output = Result<InstrumentedStream<TokioIo<TcpStream>>, BoxError>> + Send>,
     >;
 
     fn poll_ready(&mut self, cx: &mut Context<'_>) -> Poll<Result<(), Self::Error>> {
@@ -706,6 +951,12 @@ where
     }
 
     fn call(&mut self, dst: Destination) -> Self::Future {
+        if let Some(ref pool) = self.preconnect_pool &&
+            let Some(key) = PreconnectOriginKey::from_uri(&dst) &&
+            let Some(warm_stream) = pool.take_warm(&key)
+        {
+            return Box::pin(std::future::ready(Ok(warm_stream)));
+        }
         let future = self.inner.call(dst);
         Box::pin(async move {
             let stream = future.await.map_err(|error| -> BoxError { error })?;
@@ -1115,19 +1366,33 @@ impl Service<Destination> for ProxyConnector {
 pub type ServoClient = Client<InstrumentedConnector<ProxyConnector>, BoxedBody>;
 
 pub fn create_http_client(tls_config: TlsConfig) -> ServoClient {
-    create_http_client_with_connector(tls_config, ProxyConnector::new())
+    create_http_client_with_connector(tls_config, ProxyConnector::new(), None).0
+}
+
+/// Creates a public HTTP client paired with a [`PreconnectHandle`] that warms DNS, TCP, and
+/// TLS 1.3 connections into the client's `PreconnectPool` without sending cookies or HTTP bytes.
+pub(crate) fn create_http_client_with_preconnect(
+    tls_config: TlsConfig,
+) -> (ServoClient, PreconnectHandle) {
+    let pool = Arc::new(PreconnectPool::new());
+    let (client, connector) =
+        create_http_client_with_connector(tls_config, ProxyConnector::new(), Some(pool.clone()));
+    let handle = PreconnectHandle { connector, pool };
+    (client, handle)
 }
 
 /// Creates an HTTP client for private browsing that bypasses the global `DNS_CACHE`
-/// so visited private hostnames never leak to or from public browsing contexts.
+/// and disables speculative preconnect pooling so visited private hostnames never leak
+/// to or from public browsing contexts.
 pub fn create_private_http_client(tls_config: TlsConfig) -> ServoClient {
-    create_http_client_with_connector(tls_config, ProxyConnector::new_private())
+    create_http_client_with_connector(tls_config, ProxyConnector::new_private(), None).0
 }
 
 fn create_http_client_with_connector(
     tls_config: TlsConfig,
     proxy_connector: ProxyConnector,
-) -> ServoClient {
+    preconnect_pool: Option<Arc<PreconnectPool>>,
+) -> (ServoClient, HyperRustlsHttpsConnector<ProxyConnector>) {
     let connector = hyper_rustls::HttpsConnectorBuilder::new()
         .with_tls_config(tls_config)
         .https_or_http()
@@ -1135,7 +1400,12 @@ fn create_http_client_with_connector(
         .enable_http2()
         .wrap_connector(proxy_connector);
 
-    Client::builder(TokioExecutor {})
+    let instrumented = match preconnect_pool {
+        Some(pool) => InstrumentedConnector::with_preconnect_pool(connector.clone(), pool),
+        None => InstrumentedConnector::from(connector.clone()),
+    };
+
+    let client = Client::builder(TokioExecutor {})
         .http1_title_case_headers(true)
         // This is necessary to allow hyper to perform various background tasks for HTTP/2.
         .timer(TokioTimer::new())
@@ -1156,7 +1426,9 @@ fn create_http_client_with_connector(
         // limit controls the maximum idle connections per host, which we still don't want to grow
         // without bound.
         .pool_max_idle_per_host(6)
-        .build(InstrumentedConnector::from(connector))
+        .build(instrumented);
+
+    (client, connector)
 }
 
 #[cfg(test)]
@@ -1221,5 +1493,72 @@ mod tests {
             !DNS_CACHE.lock().contains_key("localhost"),
             "private DNS resolver must not populate global DNS_CACHE"
         );
+    }
+
+    #[tokio::test]
+    async fn preconnect_establishes_tcp_without_sending_http_or_cookies_and_rate_limits() {
+        let _ = aws_lc_rs::default_provider().install_default();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind test listener");
+        let port = listener.local_addr().expect("local addr").port();
+
+        let accept_task = tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.expect("accept preconnect");
+            let read_res =
+                tokio::time::timeout(Duration::from_millis(120), stream.readable()).await;
+            // Must time out (0 bytes sent — no HTTP request, no Cookie header).
+            assert!(
+                read_res.is_err(),
+                "speculative preconnect must never send HTTP bytes or cookies"
+            );
+            stream
+        });
+
+        let tls_config = create_tls_config(
+            CACertificates::Default,
+            false,
+            CertificateErrorOverrideManager::new(),
+        );
+        let (_client, handle) = create_http_client_with_preconnect(tls_config);
+        let url = servo_url::ServoUrl::parse(&format!("http://127.0.0.1:{port}/index.html"))
+            .expect("valid url");
+        handle.warmup_origin(&url, true).await;
+
+        let _server_socket = accept_task.await.expect("accept task completed");
+        let key = PreconnectOriginKey::from_servo_url(&url).expect("origin key");
+        assert!(
+            handle.pool.take_warm(&key).is_some(),
+            "warm preconnected stream should be queued in PreconnectPool"
+        );
+        assert!(
+            handle.pool.take_warm(&key).is_none(),
+            "popping a warm stream should consume it"
+        );
+
+        // Verify rate limiter caps at PRECONNECT_MAX_PER_SEC (4/s).
+        let pool = Arc::new(PreconnectPool::new());
+        let mut guards = Vec::new();
+        for idx in 0..PRECONNECT_MAX_PER_SEC {
+            let k = PreconnectOriginKey {
+                is_https: true,
+                host: format!("rate-{idx}.example"),
+                port: 443,
+            };
+            guards.push(
+                pool.try_begin_preconnect(&k)
+                    .expect("within 4/s rate limit"),
+            );
+        }
+        let extra = PreconnectOriginKey {
+            is_https: true,
+            host: "rate-overflow.example".to_owned(),
+            port: 443,
+        };
+        assert!(
+            pool.try_begin_preconnect(&extra).is_none(),
+            "5th preconnect within 1s must be rate-limited"
+        );
+        drop(guards);
     }
 }

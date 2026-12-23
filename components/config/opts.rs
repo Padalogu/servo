@@ -273,10 +273,11 @@ static OPTIONS: OnceLock<Opts> = OnceLock::new();
 
 /// Initialize options.
 ///
-/// Should only be called once at process startup.
+/// Idempotent across repeated `Servo` lifecycle restarts within the same process:
+/// the first explicit initialization wins and subsequent calls are ignored.
 /// Must be called before the first call to [`get`].
 pub fn initialize_options(opts: Opts) {
-    OPTIONS.set(opts).expect("Already initialized");
+    let _ = OPTIONS.set(opts);
 }
 
 /// Get the servo options
@@ -329,4 +330,11 @@ fn test_parsing_of_diagnostics_logging_options() {
         assert!(diagnostics.extend_from_string(option.help_option()).is_ok());
         assert!(diagnostics.is_enabled(option),);
     }
+}
+
+#[test]
+fn test_initialize_options_is_idempotent() {
+    initialize_options(Opts::default());
+    initialize_options(Opts::default());
+    let _ = get();
 }

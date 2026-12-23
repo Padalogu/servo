@@ -624,6 +624,55 @@ impl WebViewRenderer {
         started_animating
     }
 
+    pub(crate) fn set_pipeline_has_non_passive_wheel_listener(
+        &mut self,
+        pipeline_id: PipelineId,
+        has_non_passive: bool,
+    ) {
+        let pipeline_details = self.ensure_pipeline_details(pipeline_id);
+        pipeline_details.has_non_passive_wheel_listener = has_non_passive;
+    }
+
+    fn pipeline_or_ancestor_has_non_passive_wheel_listener(
+        &self,
+        pipeline_id: PipelineId,
+    ) -> bool {
+        let mut current = Some(pipeline_id);
+        let mut depth = 0usize;
+        while let Some(pid) = current {
+            if depth >= 64 {
+                return true;
+            }
+            depth += 1;
+            let Some(details) = self.pipelines.get(&pid) else {
+                return true;
+            };
+            if details.has_non_passive_wheel_listener {
+                return true;
+            }
+            current = details.parent_pipeline_id;
+        }
+        false
+    }
+
+    fn enqueue_wheel_scroll(&mut self, wheel_event: WheelEvent) {
+        let now = Instant::now();
+        // A scroll delta for a wheel event is the inverse of the wheel delta.
+        let scroll_delta =
+            DeviceVector2D::new(-wheel_event.delta.x as f32, -wheel_event.delta.y as f32);
+        if self.classify_discrete_wheel(&wheel_event, now) {
+            let point = wheel_event
+                .point
+                .as_device_point(self.device_pixels_per_page_pixel());
+            self.pending_discrete_wheel_scrolls
+                .push((scroll_delta, point));
+        } else {
+            self.pending_discrete_wheel_scrolls.clear();
+            self.wheel_scroll_animation = None;
+            self.notify_scroll_event(Scroll::Delta(scroll_delta.into()), wheel_event.point);
+        }
+    }
+
     fn update_animation_state(&mut self) {
         self.animating = self.pipelines.values().any(PipelineDetails::animating) ||
             self.has_active_programmatic_smooth_scrolls();
@@ -765,8 +814,60 @@ impl WebViewRenderer {
         }
 
         if let InputEvent::Wheel(wheel_event) = event_and_id.event {
-            self.pending_wheel_events
-                .insert(event_and_id.id, wheel_event);
+            let point = wheel_event
+                .point
+                .as_device_point(self.device_pixels_per_page_pixel());
+            let hit_test_result = self.hit_test(render_api, point).into_iter().next();
+            let Some(hit) = hit_test_result else {
+                if self.hidden ||
+                    self.root_pipeline_id
+                        .is_none_or(|pid| !self.pipelines.contains_key(&pid))
+                {
+                    debug!(
+                        "Empty hit test result for hidden or unready WebView {:?}, ignoring.",
+                        self.id
+                    );
+                } else {
+                    debug!("Empty hit test result for wheel event, ignoring.");
+                }
+                return false;
+            };
+
+            let event_id = event_and_id.id;
+            let needs_script_sync =
+                self.pipeline_or_ancestor_has_non_passive_wheel_listener(hit.pipeline_id);
+            if needs_script_sync {
+                // Slow path: preserve exact synchronous `preventDefault()` semantics.
+                self.pending_wheel_events.insert(event_id, wheel_event);
+            } else {
+                // Compositor Scroll Fast-Path: no non-passive `wheel` listener on target or
+                // ancestor pipelines, so schedule compositor scroll immediately without
+                // waiting for the ScriptThread IPC roundtrip. Still forward the event to
+                // Script asynchronously so passive listeners observe it.
+                self.enqueue_wheel_scroll(wheel_event);
+                repaint_reason.set(
+                    repaint_reason
+                        .get()
+                        .union(RepaintReason::ChangedAnimationState),
+                );
+            }
+
+            return match self.embedder_to_constellation_sender.send(
+                EmbedderToConstellationMessage::ForwardInputEvent(
+                    self.id,
+                    event_and_id,
+                    Some(hit),
+                ),
+            ) {
+                Err(error) => {
+                    warn!("Sending wheel event to constellation failed ({error:?}).");
+                    if needs_script_sync {
+                        self.pending_wheel_events.remove(&event_id);
+                    }
+                    false
+                },
+                Ok(()) => true,
+            };
         }
 
         self.dispatch_input_event_with_hit_testing(render_api, event_and_id)
@@ -1973,21 +2074,7 @@ impl WebViewRenderer {
         if let Some(wheel_event) = self.pending_wheel_events.remove(&id) &&
             !result.contains(InputEventResult::DefaultPrevented)
         {
-            let now = Instant::now();
-            // A scroll delta for a wheel event is the inverse of the wheel delta.
-            let scroll_delta =
-                DeviceVector2D::new(-wheel_event.delta.x as f32, -wheel_event.delta.y as f32);
-            if self.classify_discrete_wheel(&wheel_event, now) {
-                let point = wheel_event
-                    .point
-                    .as_device_point(self.device_pixels_per_page_pixel());
-                self.pending_discrete_wheel_scrolls
-                    .push((scroll_delta, point));
-            } else {
-                self.pending_discrete_wheel_scrolls.clear();
-                self.wheel_scroll_animation = None;
-                self.notify_scroll_event(Scroll::Delta(scroll_delta.into()), wheel_event.point);
-            }
+            self.enqueue_wheel_scroll(wheel_event);
         }
     }
 

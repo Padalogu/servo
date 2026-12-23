@@ -974,6 +974,10 @@ pub enum ScriptToConstellationMessage {
     /// Notify the constellation that a child `<iframe>` pipeline is outside/inside the parent's
     /// bidirectional active viewport band and should be throttled/unthrottled accordingly.
     SetIFrameViewportThrottled(PipelineId, bool),
+    /// Notify the constellation whether this pipeline's document is eligible to be archived
+    /// in the Frozen BFCache (`false` when `Cache-Control: no-store`, open WebSockets, or
+    /// `unload` listeners disqualify salvageability).
+    SetBFCacheEligible(bool),
 }
 
 impl fmt::Debug for ScriptToConstellationMessage {

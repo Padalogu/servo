@@ -239,6 +239,11 @@ pub enum ScriptThreadMessage {
     SetDocumentActivity(PipelineId, DocumentActivity),
     /// Set whether to use less resources by running timers at a heavily limited rate.
     SetThrottled(PipelineId, bool),
+    /// Transition a document into or out of the Page Lifecycle `Frozen` state.
+    SetFrozen(PipelineId, bool),
+    /// Archive a salvageable document into Frozen BFCache: fire `pagehide(persisted=true)`
+    /// without destructive `unload`, suspend timers/rAF, compact GC, and purge decoded bitmaps.
+    EnterBFCache(PipelineId),
     /// Mute or unmute all audio output for the document associated with the given pipeline.
     SetDocumentMuted(PipelineId, bool),
     /// Notifies script thread that a url should be loaded in this iframe.

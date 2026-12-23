@@ -147,6 +147,7 @@ use crate::dom::bindings::codegen::Bindings::SanitizerBinding::{
     SetHTMLOptions, SetHTMLUnsafeOptions,
 };
 use crate::dom::bindings::codegen::Bindings::ShadowRootBinding::ShadowRoot_Binding::ShadowRootMethods;
+use crate::dom::bindings::codegen::Bindings::WebSocketBinding::WebSocketMethods;
 use crate::dom::bindings::codegen::Bindings::WindowBinding::{ScrollBehavior, WindowMethods};
 use crate::dom::bindings::codegen::Bindings::XPathEvaluatorBinding::XPathEvaluatorMethods;
 use crate::dom::bindings::codegen::Bindings::XPathNSResolverBinding::XPathNSResolver;
@@ -921,6 +922,11 @@ pub(crate) struct Document {
     media_activity_seq: Cell<u64>,
     /// Whether this document's audio output is muted at the WebView level by the embedder.
     muted: Cell<bool>,
+    /// Whether this document is currently in the Page Lifecycle `Frozen` state.
+    frozen: Cell<bool>,
+    /// Whether the main document HTTP response carried `Cache-Control: no-store`
+    /// (disqualifying BFCache salvageability per HTML/BFCache rules).
+    has_no_store_cache_control: Cell<bool>,
 
     /// <https://html.spec.whatwg.org/multipage/#details-name-group>
     details_name_groups: DomRefCell<Option<DetailsNameGroups>>,
@@ -1099,6 +1105,12 @@ impl Document {
 
     pub(crate) fn track_websocket(&self, websocket: &WebSocket) {
         self.websockets.track(websocket);
+        self.salvageable.set(false);
+        let _ = self
+            .window
+            .as_global_scope()
+            .script_to_constellation_chan()
+            .send(ScriptToConstellationMessage::SetBFCacheEligible(false));
     }
 
     fn close_outstanding_websockets(&self) -> bool {
@@ -2288,6 +2300,10 @@ impl Document {
             return;
         }
 
+        if self.frozen.get() {
+            self.set_frozen(cx, false);
+        }
+
         self.title_changed();
         self.notify_embedder_favicon();
         self.dirty_all_nodes(cx.no_gc());
@@ -2356,6 +2372,219 @@ impl Document {
         let client_context_id =
             ClientContextId::build(pipeline_id.namespace_id.0, pipeline_id.index.0.get());
         ServoMedia::get().mute(&client_context_id, muted);
+    }
+
+    pub(crate) fn lazy_image_preload_margin_px(&self) -> f32 {
+        let viewport_h = self.window().viewport_details().size.height;
+        let base_h = if viewport_h.is_finite() && viewport_h > 0.0 {
+            viewport_h
+        } else {
+            800.0
+        };
+        let factor = pref!(viewport_optimization_preload_margin) as f32;
+        let factor = if factor.is_finite() && factor > 0.0 {
+            factor
+        } else {
+            1.5
+        };
+        (base_h * factor).clamp(256.0, 4000.0)
+    }
+
+    pub(crate) fn handle_raster_image_resized(
+        &self,
+        no_gc: &NoGC,
+        url: &ServoUrl,
+        image: &net_traits::image_cache::Image,
+    ) {
+        let images: Vec<DomRoot<HTMLImageElement>> = self
+            .responsive_images
+            .borrow()
+            .iter()
+            .map(|img| DomRoot::from_ref(&**img))
+            .collect();
+        for img in images {
+            let _ = img.replace_resized_raster_image(no_gc, url, image);
+        }
+    }
+
+    pub(crate) fn set_has_no_store_cache_control(&self, no_store: bool) {
+        self.has_no_store_cache_control.set(no_store);
+        if no_store {
+            self.salvageable.set(false);
+            let _ = self
+                .window
+                .as_global_scope()
+                .script_to_constellation_chan()
+                .send(ScriptToConstellationMessage::SetBFCacheEligible(false));
+        }
+    }
+
+    pub(crate) fn is_bfcache_salvageable(&self) -> bool {
+        if !self.salvageable.get() || self.has_no_store_cache_control.get() {
+            return false;
+        }
+        if self
+            .window
+            .upcast::<EventTarget>()
+            .has_listeners_for(&atom!("unload"))
+        {
+            return false;
+        }
+        let mut has_open_websocket = false;
+        self.websockets.for_each(|ws: DomRoot<WebSocket>| {
+            // 0 = CONNECTING, 1 = OPEN (2 = CLOSING, 3 = CLOSED).
+            if ws.ReadyState() <= 1 {
+                has_open_websocket = true;
+            }
+        });
+        !has_open_websocket
+    }
+
+    /// Transitions this document into (`frozen == true`) or out of (`frozen == false`) the
+    /// Page Lifecycle `Frozen` state while preserving DOM, JS heap, and form state intact.
+    pub(crate) fn set_frozen(&self, cx: &mut JSContext, frozen: bool) {
+        if self.frozen.get() == frozen || self.window_detached() {
+            return;
+        }
+        self.frozen.set(frozen);
+
+        let pipeline_id = self.window().pipeline_id();
+        let client_context_id =
+            ClientContextId::build(pipeline_id.namespace_id.0, pipeline_id.index.0.get());
+
+        if frozen {
+            {
+                let mut realm = enter_auto_realm(cx, &*self.window);
+                let cx = &mut realm.current_realm();
+                let event = Event::new(
+                    cx,
+                    self.window.upcast(),
+                    Atom::from("freeze"),
+                    EventBubbles::DoesNotBubble,
+                    EventCancelable::NotCancelable,
+                );
+                event.set_trusted(true);
+                event.fire(cx, self.upcast::<EventTarget>());
+            }
+
+            self.window.as_global_scope().suspend();
+            self.pause_throttled_media_elements();
+            ServoMedia::get().suspend(&client_context_id);
+
+            // Evict non-animated decoded bitmaps (preserving naturalWidth/naturalHeight &
+            // compressed source bytes) and purge expendable ImageCache memory.
+            let images: Vec<DomRoot<HTMLImageElement>> = self
+                .responsive_images
+                .borrow()
+                .iter()
+                .map(|img| DomRoot::from_ref(&**img))
+                .collect();
+            for img in images {
+                let _ = img.evict_bitmap_for_viewport(cx.no_gc(), true);
+            }
+            self.window.image_cache().purge_inactive_decoded_memory();
+
+            crate::runtime::script_runtime::run_compacting_gc(cx);
+        } else {
+            self.window.as_global_scope().resume();
+            self.resume_throttled_media_elements();
+            ServoMedia::get().resume(&client_context_id);
+
+            {
+                let mut realm = enter_auto_realm(cx, &*self.window);
+                let cx = &mut realm.current_realm();
+                let event = Event::new(
+                    cx,
+                    self.window.upcast(),
+                    Atom::from("resume"),
+                    EventBubbles::DoesNotBubble,
+                    EventCancelable::NotCancelable,
+                );
+                event.set_trusted(true);
+                event.fire(cx, self.upcast::<EventTarget>());
+            }
+
+            // Immediately re-decode visible/in-band images so unfreeze renders in < 20 ms.
+            let band = self.viewport_active_band.get();
+            let viewport_opt_enabled = pref!(viewport_optimization_enabled);
+            let images: Vec<DomRoot<HTMLImageElement>> = self
+                .responsive_images
+                .borrow()
+                .iter()
+                .map(|img| DomRoot::from_ref(&**img))
+                .collect();
+            for img in images {
+                if !img.is_evicted_for_viewport() {
+                    continue;
+                }
+                let node = img.upcast::<Node>();
+                if !node.is_in_a_document_tree() {
+                    continue;
+                }
+                let should_restore = if !viewport_opt_enabled {
+                    true
+                } else if let Some(band) = band {
+                    node.border_box_without_reflow().is_none_or(|r| {
+                        let min_x = r.origin.x.to_f32_px();
+                        let min_y = r.origin.y.to_f32_px();
+                        let max_x = min_x + r.size.width.to_f32_px();
+                        let max_y = min_y + r.size.height.to_f32_px();
+                        band.intersects_preload_viewport_rect(min_x, min_y, max_x, max_y)
+                    })
+                } else {
+                    true
+                };
+                if should_restore {
+                    let _ = img.restore_bitmap_for_viewport(cx);
+                }
+            }
+
+            self.viewport_optimization_dirty.set(true);
+            self.add_rendering_update_reason(
+                RenderingUpdateReason::ResizeObserverStartedObservingTarget |
+                    RenderingUpdateReason::IntersectionObserverStartedObservingTarget,
+            );
+        }
+    }
+
+    /// Archives this document into the Frozen BFCache on navigation away if salvageable
+    /// (`pagehide(persisted=true)` without destructive `unload`, then freeze + compact GC +
+    /// bitmap purge). If disqualified (`Cache-Control: no-store`, open WebSockets, or `unload`
+    /// listeners), runs normal `unload` and notifies Constellation to discard the pipeline.
+    pub(crate) fn enter_bfcache(&self, cx: &mut JSContext) {
+        if self.window_detached() {
+            return;
+        }
+        if !self.is_bfcache_salvageable() {
+            self.salvageable.set(false);
+            self.unload(cx, false);
+            let _ = self
+                .window
+                .as_global_scope()
+                .script_to_constellation_chan()
+                .send(ScriptToConstellationMessage::DiscardDocument);
+            return;
+        }
+
+        if self.page_showing.get() {
+            self.page_showing.set(false);
+            let mut realm = enter_auto_realm(cx, &*self.window);
+            let cx = &mut realm.current_realm();
+            let event = PageTransitionEvent::new(
+                cx,
+                &self.window,
+                atom!("pagehide"),
+                false,
+                false,
+                true,
+            );
+            let event = event.upcast::<Event>();
+            event.set_trusted(true);
+            self.window.dispatch_event_with_target_override(cx, event);
+            self.update_visibility_state(cx, DocumentVisibilityState::Hidden);
+        }
+
+        self.set_frozen(cx, true);
     }
 
     pub(crate) fn origin(&self) -> Ref<'_, MutableOrigin> {
@@ -5904,6 +6133,8 @@ impl Document {
             viewport_optimization_dirty: Cell::new(true),
             media_activity_seq: Cell::new(0),
             muted: Cell::new(false),
+            frozen: Cell::new(false),
+            has_no_store_cache_control: Cell::new(false),
             details_name_groups: Default::default(),
             protocol_handler_automation_mode: Default::default(),
             layout_animations_test_enabled: pref!(layout_animations_test_enabled),

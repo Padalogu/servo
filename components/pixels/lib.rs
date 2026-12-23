@@ -135,6 +135,24 @@ pub fn scale_rgba8_image(
     Some(scaled_buffer.into_vec())
 }
 
+/// Convenience wrapper around [`scale_rgba8_image`] taking raw `(width, height)` dimensions
+/// for callers that do not directly depend on `euclid`.
+pub fn scale_rgba8_image_wh(
+    src_width: u32,
+    src_height: u32,
+    pixels: &[u8],
+    dst_width: u32,
+    dst_height: u32,
+    quality: FilterQuality,
+) -> Option<Vec<u8>> {
+    scale_rgba8_image(
+        Size2D::new(src_width, src_height),
+        pixels,
+        Size2D::new(dst_width, dst_height),
+        quality,
+    )
+}
+
 /// Flips the source image vertically in place.
 pub fn flip_y_rgba8_image_inplace(size: Size2D<u32>, pixels: &mut [u8]) {
     assert_eq!(pixels.len() % 4, 0);
@@ -366,6 +384,22 @@ impl RasterImage {
         self.frames.len() > 1
     }
 
+    /// Returns the actual decoded pixel dimensions stored in frame 0 (which may be
+    /// smaller than intrinsic `metadata` when Decode-to-Display-Size downscaling is active).
+    pub fn decoded_dimensions(&self) -> (u32, u32) {
+        self.frames
+            .first()
+            .map(|frame| (frame.width, frame.height))
+            .unwrap_or((self.metadata.width, self.metadata.height))
+    }
+
+    /// Returns `true` when the decoded pixel buffer is smaller than the intrinsic
+    /// `metadata` (`naturalWidth`/`naturalHeight`) due to Decode-to-Display-Size downscaling.
+    pub fn is_downscaled(&self) -> bool {
+        let (decoded_w, decoded_h) = self.decoded_dimensions();
+        decoded_w < self.metadata.width || decoded_h < self.metadata.height
+    }
+
     fn frame_view<'image>(&'image self, frame: &ImageFrame) -> ImageFrameView<'image> {
         ImageFrameView {
             delay: frame.delay,
@@ -385,7 +419,8 @@ impl RasterImage {
     }
 
     pub fn as_snapshot(&self) -> Snapshot {
-        let size = Size2D::new(self.metadata.width, self.metadata.height);
+        let (width, height) = self.decoded_dimensions();
+        let size = Size2D::new(width, height);
         let format = match self.format {
             PixelFormat::BGRA8 => SnapshotPixelFormat::BGRA,
             PixelFormat::RGBA8 => SnapshotPixelFormat::RGBA,
@@ -458,7 +493,7 @@ impl RasterImage {
         let mut flags = ImageDescriptorFlags::ALLOW_MIPMAPS;
         flags.set(ImageDescriptorFlags::IS_OPAQUE, self.is_opaque);
 
-        let size = DeviceIntSize::new(self.metadata.width as i32, self.metadata.height as i32);
+        let size = DeviceIntSize::new(frame.width as i32, frame.height as i32);
         let descriptor = ImageDescriptor {
             size,
             stride: None,
@@ -490,7 +525,8 @@ impl RasterImage {
         let mut flags = ImageDescriptorFlags::ALLOW_MIPMAPS;
         flags.set(ImageDescriptorFlags::IS_OPAQUE, self.is_opaque);
 
-        let size = DeviceIntSize::new(self.metadata.width as i32, self.metadata.height as i32);
+        let (width, height) = self.decoded_dimensions();
+        let size = DeviceIntSize::new(width as i32, height as i32);
         let descriptor = ImageDescriptor {
             size,
             stride: None,

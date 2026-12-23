@@ -14,8 +14,8 @@ use net_traits::fetch::headers::get_decode_and_split_header_name;
 use net_traits::mime_classifier::{MediaType, MimeClassifier};
 use net_traits::policy_container::PolicyContainer;
 use net_traits::request::{
-    CorsSettings, Destination, Initiator, PreloadId, PreloadKey, Referrer, RequestBuilder,
-    RequestClient, RequestId,
+    CorsSettings, Destination, FetchPriority, Initiator, PreloadId, PreloadKey, Referrer,
+    RequestBuilder, RequestClient, RequestId, RequestPriority,
 };
 use net_traits::{FetchMetadata, NetworkError, ReferrerPolicy, ResourceFetchTiming};
 pub use nom_rfc8288::complete::LinkDataOwned as LinkHeader;
@@ -92,8 +92,8 @@ pub(crate) struct LinkProcessingOptions {
     // TODO
     // https://html.spec.whatwg.org/multipage/#link-options-on-document-ready
     // TODO
-    // https://html.spec.whatwg.org/multipage/#link-options-fetch-priority
-    // TODO
+    /// <https://html.spec.whatwg.org/multipage/#link-options-fetch-priority>
+    pub(crate) fetch_priority: FetchPriority,
 }
 
 impl LinkProcessingOptions {
@@ -143,7 +143,9 @@ impl LinkProcessingOptions {
         // Step 7. If attribs["fetchpriority"] exists and is an ASCII case-insensitive match
         // for a fetch priority attribute keyword, then set options's fetch priority to that
         // fetch priority attribute keyword.
-        // TODO
+        if let Some(fetch_priority) = link_object.value_for_key_in_link_header("fetchpriority") {
+            self.fetch_priority = FetchPriority::from_enumerated_attribute(fetch_priority);
+        }
         // Step 8. Return true.
         true
     }
@@ -202,7 +204,7 @@ impl LinkProcessingOptions {
         // Step 8. Set request's cryptographic nonce metadata to options's cryptographic nonce metadata.
         // Step 9. Set request's referrer policy to options's referrer policy.
         // Step 10. Set request's client to options's environment.
-        // FIXME: Step 11. Set request's priority to options's fetch priority.
+        // Step 11. Set request's priority to options's fetch priority.
         let builder = create_a_potential_cors_request_with_claim(
             Some(webview_id),
             url,
@@ -217,7 +219,8 @@ impl LinkProcessingOptions {
         .origin(self.origin)
         .integrity_metadata(self.integrity)
         .cryptographic_nonce_metadata(self.cryptographic_nonce_metadata)
-        .referrer_policy(self.referrer_policy);
+        .referrer_policy(self.referrer_policy)
+        .fetch_priority(self.fetch_priority);
 
         // Step 12. Return request.
         Some(builder)
@@ -298,12 +301,18 @@ impl LinkProcessingOptions {
             );
         }
         // Step 3. Let request be the result of creating a link request given options.
+        let preload_priority = match (self.destination, self.fetch_priority) {
+            (Destination::Style | Destination::Font, FetchPriority::Low) => RequestPriority::Normal,
+            (Destination::Style | Destination::Font, _) => RequestPriority::Critical,
+            (_, FetchPriority::Low) => RequestPriority::Low,
+            (_, _) => RequestPriority::High,
+        };
         let Some(request) = self.create_link_request(webview_id, &document.owner_global()) else {
             // Step 4. If request is null, then return.
             return;
         };
         let preload_id = PreloadId::default();
-        let request = request.preload_id(preload_id.clone());
+        let request = request.preload_id(preload_id.clone()).priority(preload_priority);
         // Step 5. Let unsafeEndTime be 0.
         // TODO
         // Step 6. Let entry be a new preload entry whose integrity metadata is options's integrity.
@@ -422,6 +431,7 @@ pub(crate) fn process_link_headers(
             base_url: document.base_url(),
             request_client: global.request_client(None),
             referrer: global.get_referrer(),
+            fetch_priority: FetchPriority::Auto,
         };
         // Step 2.7. Apply link options from parsed header attributes to options given attribs and rel.
         // If that returned false, then return.

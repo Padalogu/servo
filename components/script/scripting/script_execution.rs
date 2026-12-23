@@ -3,7 +3,10 @@
  * file, You can obtain one at https://mozilla.org/MPL/2.0/. */
 
 use std::borrow::Cow;
+use std::cell::RefCell;
+use std::collections::HashMap;
 use std::ffi::CStr;
+use std::hash::{Hash, Hasher};
 use std::rc::Rc;
 
 use bitflags::bitflags;
@@ -11,19 +14,19 @@ use content_security_policy::sandboxing_directive::SandboxingFlagSet;
 use js::context::JSContext;
 use js::gc::Handle;
 use js::jsapi::{
-    ExceptionStackBehavior, HadFrontendErrors, Heap, JSObject, JSScript, ModuleErrorBehaviour,
-    SetScriptPrivate,
+    ExceptionStackBehavior, HadFrontendErrors, Heap, InstantiateOptions, JSObject, JSScript,
+    ModuleErrorBehaviour, SetScriptPrivate,
 };
 use js::jsval::{JSVal, PrivateValue, UndefinedValue};
 use js::offthread::CompilationResult;
 use js::panic::maybe_resume_unwind;
 use js::rust::wrappers2::{
-    Compile1, ConvertFrontendErrorsToRuntimeErrors, InstantiateGlobalStencil,
-    JS_ClearPendingException, JS_ExecuteScript, JS_GetScriptPrivate, ModuleEvaluate,
-    ThrowOnModuleEvaluationFailure,
+    Compile1, CompileGlobalScriptToStencil, ConvertFrontendErrorsToRuntimeErrors,
+    InstantiateGlobalStencil, JS_ClearPendingException, JS_ExecuteScript, JS_GetScriptPrivate,
+    ModuleEvaluate, ThrowOnModuleEvaluationFailure,
 };
 use js::rust::{
-    CompileOptionsWrapper, HandleValue, MutableHandleValue, transform_str_to_source_text,
+    CompileOptionsWrapper, HandleValue, MutableHandleValue, Stencil, transform_str_to_source_text,
 };
 use script_bindings::cformat;
 use script_bindings::js::{JS_IsExceptionPending, JS_SetPendingException};
@@ -41,6 +44,129 @@ use crate::realms::enter_auto_realm;
 use crate::scripting::fetching_options::{BaseScript, ScriptFetchOptions};
 use crate::scripting::script_module::{ModuleTree, RethrowError};
 use crate::unminify::{ScriptSource, unminify_js};
+
+/// Minimum classic script source length (32 KiB) eligible for in-memory Stencil caching.
+const STENCIL_CACHE_MIN_SOURCE_BYTES: usize = 32 * 1024;
+/// Maximum estimated memory budget (16 MiB) for the per-ScriptThread in-memory Stencil LRU cache.
+const STENCIL_CACHE_MAX_BYTES: usize = 16 * 1024 * 1024;
+
+#[derive(Clone, Eq, Hash, PartialEq)]
+struct StencilCacheKey {
+    url: String,
+    source_len: usize,
+    hash_a: u64,
+    hash_b: u64,
+    options_bits: u8,
+    line_number: u32,
+}
+
+impl StencilCacheKey {
+    fn new(url: &ServoUrl, source: &str, options: ScriptOptions, line_number: u32) -> Self {
+        let mut h1 = std::collections::hash_map::DefaultHasher::new();
+        source.hash(&mut h1);
+        let hash_a = h1.finish();
+
+        // Secondary independent FNV-1a 64-bit hash to minimize collision probability.
+        let mut hash_b: u64 = 0xcbf29ce484222325;
+        for &b in source.as_bytes() {
+            hash_b ^= u64::from(b);
+            hash_b = hash_b.wrapping_mul(0x100000001b3);
+        }
+
+        Self {
+            url: url.as_str().to_owned(),
+            source_len: source.len(),
+            hash_a,
+            hash_b,
+            options_bits: options.bits(),
+            line_number,
+        }
+    }
+}
+
+struct CachedStencilEntry {
+    stencil: Stencil,
+    estimated_bytes: usize,
+    last_used_seq: u64,
+}
+
+#[derive(Default)]
+struct StencilLruCache {
+    entries: HashMap<StencilCacheKey, CachedStencilEntry>,
+    total_bytes: usize,
+    seq: u64,
+}
+
+impl StencilLruCache {
+    fn get_ptr(&mut self, key: &StencilCacheKey) -> Option<*mut js::jsapi::Stencil> {
+        let entry = self.entries.get_mut(key)?;
+        self.seq = self.seq.wrapping_add(1);
+        entry.last_used_seq = self.seq;
+        Some(*entry.stencil)
+    }
+
+    fn insert(&mut self, key: StencilCacheKey, stencil: Stencil, estimated_bytes: usize) {
+        if estimated_bytes > STENCIL_CACHE_MAX_BYTES {
+            return;
+        }
+        if let Some(prev) = self.entries.remove(&key) {
+            self.total_bytes = self.total_bytes.saturating_sub(prev.estimated_bytes);
+        }
+        while self.total_bytes.saturating_add(estimated_bytes) > STENCIL_CACHE_MAX_BYTES {
+            let Some(oldest_key) = self
+                .entries
+                .iter()
+                .min_by_key(|(_, entry)| entry.last_used_seq)
+                .map(|(k, _)| k.clone())
+            else {
+                break;
+            };
+            if let Some(removed) = self.entries.remove(&oldest_key) {
+                self.total_bytes = self.total_bytes.saturating_sub(removed.estimated_bytes);
+            }
+        }
+        self.seq = self.seq.wrapping_add(1);
+        let seq = self.seq;
+        self.total_bytes = self.total_bytes.saturating_add(estimated_bytes);
+        self.entries.insert(
+            key,
+            CachedStencilEntry {
+                stencil,
+                estimated_bytes,
+                last_used_seq: seq,
+            },
+        );
+    }
+
+    fn clear(&mut self) {
+        self.entries.clear();
+        self.total_bytes = 0;
+    }
+}
+
+thread_local! {
+    static CLASSIC_STENCIL_CACHE: RefCell<StencilLruCache> = RefCell::new(StencilLruCache::default());
+}
+
+/// Releases all cached SpiderMonkey `Stencil` entries on the current thread before
+/// the thread's `JSRuntime` is torn down.
+pub(crate) fn clear_stencil_cache() {
+    CLASSIC_STENCIL_CACHE.with(|cache| cache.borrow_mut().clear());
+}
+
+#[expect(unsafe_code)]
+fn instantiate_options_from_compile_options(
+    compile_options: &CompileOptionsWrapper,
+) -> InstantiateOptions {
+    let options = unsafe { &*compile_options.ptr };
+    InstantiateOptions {
+        skipFilenameValidation: options._base.skipFilenameValidation_,
+        hideScriptFromDebugger: options._base.hideScriptFromDebugger_,
+        deferDebugMetadata: options._base.deferDebugMetadata_,
+        eagerDelazificationStrategy_: options._base.eagerDelazificationStrategy_,
+        eagerBaselineStrategy_: options._base.eagerBaselineStrategy_,
+    }
+}
 
 /// Options that were used when creating a script.
 #[derive(Clone, Copy, JSTraceable, MallocSizeOf)]
@@ -195,11 +321,56 @@ impl GlobalScope {
 
         // TODO Step 9. Record classic script creation time given script and sourceURLForWindowScripts.
 
-        let compilation_options =
+        let mut compilation_options =
             fill_compile_options(cx, url.as_str(), options, introduction_type, line_number);
 
         // Step 10. Let result be ParseScript(source, settings's realm, script).
-        rooted!(&in(cx) let result = unsafe { Compile1(cx, compilation_options.ptr, &mut source) });
+        // For larger classic scripts (>= 32 KiB), reuse compiled SpiderMonkey Stencils
+        // across reloads/same-process navigations via a bounded in-memory LRU cache (<= 16 MiB).
+        let use_stencil_cache = script_source.source.len() >= STENCIL_CACHE_MIN_SOURCE_BYTES &&
+            !options.contains(ScriptOptions::ReturnsAValue);
+        rooted!(&in(cx) let result = if use_stencil_cache {
+            compilation_options.set_is_run_once(false);
+            let instantiate_options = instantiate_options_from_compile_options(&compilation_options);
+            let cache_key = StencilCacheKey::new(&url, &script_source.source, options, line_number);
+            let cached_ptr = CLASSIC_STENCIL_CACHE.with(|cache| cache.borrow_mut().get_ptr(&cache_key));
+            if let Some(stencil_ptr) = cached_ptr {
+                unsafe {
+                    InstantiateGlobalStencil(
+                        cx,
+                        &instantiate_options,
+                        stencil_ptr,
+                        std::ptr::null_mut(),
+                    )
+                }
+            } else {
+                let raw_stencil = unsafe {
+                    CompileGlobalScriptToStencil(cx, compilation_options.ptr, &mut source)
+                };
+                let stencil = unsafe { Stencil::from_raw(raw_stencil) };
+                if stencil.is_null() {
+                    std::ptr::null_mut()
+                } else {
+                    let compiled = unsafe {
+                        InstantiateGlobalStencil(
+                            cx,
+                            &instantiate_options,
+                            *stencil,
+                            std::ptr::null_mut(),
+                        )
+                    };
+                    if !compiled.is_null() {
+                        let estimated_bytes = script_source.source.len().saturating_mul(2);
+                        CLASSIC_STENCIL_CACHE.with(|cache| {
+                            cache.borrow_mut().insert(cache_key, stencil, estimated_bytes);
+                        });
+                    }
+                    compiled
+                }
+            }
+        } else {
+            unsafe { Compile1(cx, compilation_options.ptr, &mut source) }
+        });
 
         // Step 11. If result is a list of errors, then:
         if result.is_null() {

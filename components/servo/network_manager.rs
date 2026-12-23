@@ -96,13 +96,33 @@ impl NetworkManager {
             ));
     }
 
-    /// Pre-warms DNS resolution for an external HTTP(S) origin via the public resource thread.
+    /// Pre-warms DNS + TCP + TLS 1.3 readiness for an external HTTP(S) origin via the public
+    /// resource thread.
     ///
-    /// Filtered by the active `FastWebResourceFilter` in `resource_thread` before DNS lookup.
+    /// Filtered by the active `FastWebResourceFilter` + CNAME uncloaking in `resource_thread`
+    /// before any DNS/TCP/TLS operation. Never sends cookies or HTTP requests.
     pub fn warmup_origin(&self, webview_id: Option<WebViewId>, url: ServoUrl) {
+        self.warmup_origin_for_context(webview_id, url, false);
+    }
+
+    /// Context-aware variant of [`Self::warmup_origin`] that strictly skips speculative warmup
+    /// for private browsing WebViews so visited private origins never touch the public network stack.
+    pub fn warmup_origin_for_context(
+        &self,
+        webview_id: Option<WebViewId>,
+        url: ServoUrl,
+        is_private: bool,
+    ) {
+        if is_private {
+            return;
+        }
         let _ = self
             .public_resource_threads
             .core_thread
-            .send(CoreResourceMsg::WarmupOrigin { webview_id, url });
+            .send(CoreResourceMsg::WarmupOrigin {
+                webview_id,
+                url,
+                preconnect: true,
+            });
     }
 }

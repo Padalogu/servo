@@ -1000,6 +1000,18 @@ impl Painter {
         }
     }
 
+    pub(crate) fn set_pipeline_has_non_passive_wheel_listener(
+        &mut self,
+        webview_id: WebViewId,
+        pipeline_id: PipelineId,
+        has_non_passive: bool,
+    ) {
+        if let Some(webview_renderer) = self.webview_renderers.get_mut(&webview_id) {
+            webview_renderer
+                .set_pipeline_has_non_passive_wheel_listener(pipeline_id, has_non_passive);
+        }
+    }
+
     pub(crate) fn notify_pipeline_exited(
         &mut self,
         webview_id: WebViewId,

@@ -1001,6 +1001,14 @@ fn get_expiry_adjustment_from_request_headers(
     expires
 }
 
+/// Returns `true` when the stored response carries RFC 8246 `Cache-Control: immutable`
+/// without `no-cache` or `no-store`.
+fn response_is_immutable(cached_headers: &HeaderMap) -> bool {
+    cached_headers
+        .typed_get::<CacheControl>()
+        .is_some_and(|cc| cc.immutable() && !cc.no_cache() && !cc.no_store())
+}
+
 /// Create a CachedResponse from a request and a CachedResource.
 fn create_cached_response(
     request: &Request,
@@ -1043,10 +1051,28 @@ fn create_cached_response(
     };
 
     let time_since_validated: ApproxDuration = time_since_validated.into();
+    // RFC 8246 `Cache-Control: immutable`: fresh immutable responses skip conditional
+    // revalidation during normal/soft reloads (`CacheMode::Default` with `max-age=0` or
+    // `reload_navigation == true`) without weakening explicit `CacheMode::Reload` /
+    // `CacheMode::NoStore` / non-reload `CacheMode::NoCache` semantics.
+    let is_immutable_fresh = response_is_immutable(cached_headers) &&
+        !expires.is_zero() &&
+        time_since_validated < expires &&
+        !matches!(request.cache_mode, CacheMode::Reload | CacheMode::NoStore) &&
+        (request.cache_mode == CacheMode::Default || request.reload_navigation) &&
+        !request
+            .headers
+            .typed_get::<CacheControl>()
+            .is_some_and(|cc| cc.no_cache() || cc.no_store());
+
     // TODO: take must-revalidate into account <https://tools.ietf.org/html/rfc7234#section-5.2.2.1>
     // TODO: if this cache is to be considered shared, take proxy-revalidate into account
     // <https://tools.ietf.org/html/rfc7234#section-5.2.2.7>
-    let has_expired = adjusted_expires <= time_since_validated;
+    let has_expired = if is_immutable_fresh {
+        false
+    } else {
+        adjusted_expires <= time_since_validated
+    };
 
     // - fresh: return immediately, no validation.
     // - stale:
@@ -1874,11 +1900,172 @@ impl<'a> CachedResourcesOrGuard<'a> {
         }
     }
 
+    /// Refreshes a stored entry on `304 Not Modified` and spawns asynchronous write-through
+    /// to `http_cache.sqlite3` so updated expiry/ETag metadata persists across restarts.
+    pub fn refresh_and_persist(
+        self,
+        request: &Request,
+        response: Response,
+        done_chan: &mut DoneChannel,
+    ) -> Option<Response> {
+        match self {
+            CachedResourcesOrGuard::Value(mut value_guard) => {
+                let refreshed = refresh(request, response, done_chan, &mut value_guard.guard);
+                drop(value_guard.guard);
+                if refreshed.is_some() {
+                    spawn_disk_write_through(
+                        value_guard.disk_cache,
+                        value_guard.key,
+                        value_guard.entry,
+                    );
+                }
+                refreshed
+            },
+            CachedResourcesOrGuard::Guard(_) => None,
+        }
+    }
+
     /// If the guard is a value, return it as a mut reference. If the guard is a guard, return None
     pub fn try_as_mut(&mut self) -> Option<&mut Vec<CachedResource>> {
         match self {
             CachedResourcesOrGuard::Value(value_guard) => Some(&mut *value_guard.guard),
             CachedResourcesOrGuard::Guard(_) => None,
         }
+    }
+}
+
+#[cfg(test)]
+mod immutable_and_refresh_tests {
+    use http::HeaderValue;
+    use net_traits::ResourceTimingType;
+    use net_traits::blob_url_store::UrlWithBlobClaim;
+    use net_traits::request::{Referrer, RequestBuilder};
+
+    use super::*;
+
+    fn make_immutable_cached_resource(url: &ServoUrl, max_age_secs: u64) -> CachedResource {
+        let mut resource = CachedResource::new_for_test(url.clone(), b"immutable-body".to_vec());
+        let mut headers = HeaderMap::new();
+        headers.insert(
+            header::CACHE_CONTROL,
+            HeaderValue::from_str(&format!("public, max-age={max_age_secs}, immutable"))
+                .expect("valid cache-control"),
+        );
+        *resource.metadata.headers.write() = Serde(headers);
+        resource.expires = ApproxDuration::from_secs(max_age_secs);
+        resource.last_validated = SystemTime::now();
+        resource
+    }
+
+    #[test]
+    fn immutable_fresh_skips_revalidation_on_soft_reload_without_breaking_explicit_no_cache() {
+        let url = ServoUrl::parse("https://example.com/static/app.hash.js").expect("url");
+        let cached = vec![make_immutable_cached_resource(&url, 31_536_000)];
+
+        // 1. Soft reload with `Cache-Control: max-age=0` on `CacheMode::Default`: must stay Valid.
+        let mut soft_reload_req = RequestBuilder::new(
+            None,
+            UrlWithBlobClaim::from_url_without_having_claimed_blob(url.clone()),
+            Referrer::NoReferrer,
+        )
+        .build();
+        soft_reload_req
+            .headers
+            .insert(header::CACHE_CONTROL, HeaderValue::from_static("max-age=0"));
+        let res = construct_response(&soft_reload_req, &mut None, &cached).expect("cached");
+        assert_eq!(res.validation_status, ValidationStatus::Valid);
+
+        // 2. Reload navigation with `CacheMode::NoCache`: must stay Valid for fresh immutable.
+        let mut reload_nav_req = RequestBuilder::new(
+            None,
+            UrlWithBlobClaim::from_url_without_having_claimed_blob(url.clone()),
+            Referrer::NoReferrer,
+        )
+        .cache_mode(CacheMode::NoCache)
+        .build();
+        reload_nav_req.reload_navigation = true;
+        reload_nav_req
+            .headers
+            .insert(header::CACHE_CONTROL, HeaderValue::from_static("max-age=0"));
+        let res = construct_response(&reload_nav_req, &mut None, &cached).expect("cached");
+        assert_eq!(res.validation_status, ValidationStatus::Valid);
+
+        // 3. Explicit JS `fetch(..., { cache: "no-cache" })` (non-reload): still demands revalidation.
+        let mut explicit_no_cache = RequestBuilder::new(
+            None,
+            UrlWithBlobClaim::from_url_without_having_claimed_blob(url.clone()),
+            Referrer::NoReferrer,
+        )
+        .cache_mode(CacheMode::NoCache)
+        .build();
+        explicit_no_cache
+            .headers
+            .insert(header::CACHE_CONTROL, HeaderValue::from_static("max-age=0"));
+        let res = construct_response(&explicit_no_cache, &mut None, &cached).expect("cached");
+        assert_eq!(
+            res.validation_status,
+            ValidationStatus::Stale {
+                revalidate_in_background: false,
+            }
+        );
+
+        // 4. Explicit request `Cache-Control: no-cache` header: demands revalidation.
+        let mut req_cc_no_cache = RequestBuilder::new(
+            None,
+            UrlWithBlobClaim::from_url_without_having_claimed_blob(url.clone()),
+            Referrer::NoReferrer,
+        )
+        .build();
+        req_cc_no_cache
+            .headers
+            .insert(header::CACHE_CONTROL, HeaderValue::from_static("no-cache"));
+        let res = construct_response(&req_cc_no_cache, &mut None, &cached).expect("cached");
+        assert_eq!(
+            res.validation_status,
+            ValidationStatus::Stale {
+                revalidate_in_background: false,
+            }
+        );
+    }
+
+    #[tokio::test]
+    async fn refresh_and_persist_updates_headers_and_clears_stale_persisted_flag() {
+        let url = ServoUrl::parse("https://example.com/app.js").expect("url");
+        let req = RequestBuilder::new(
+            None,
+            UrlWithBlobClaim::from_url_without_having_claimed_blob(url.clone()),
+            Referrer::NoReferrer,
+        )
+        .build();
+        let cache = HttpCache::new(HttpCacheAssignment::Private);
+
+        let mut initial = Response::new(url.clone(), ResourceFetchTiming::new(ResourceTimingType::Resource));
+        initial
+            .headers
+            .insert(header::CACHE_CONTROL, HeaderValue::from_static("max-age=0"));
+        initial
+            .headers
+            .insert(header::ETAG, HeaderValue::from_static("\"v1\""));
+        *initial.body.lock() = ResponseBody::Done(b"console.log(1);".to_vec());
+        cache.store(&req, &initial).await;
+
+        let mut not_modified = Response::new(url, ResourceFetchTiming::new(ResourceTimingType::Resource));
+        not_modified.status = StatusCode::NOT_MODIFIED.into();
+        not_modified.headers.insert(
+            header::CACHE_CONTROL,
+            HeaderValue::from_static("max-age=3600"),
+        );
+        not_modified
+            .headers
+            .insert(header::ETAG, HeaderValue::from_static("\"v2\""));
+
+        let guard = cache.get_or_guard(CacheKey::new(&req)).await;
+        let refreshed = guard
+            .refresh_and_persist(&req, not_modified, &mut None)
+            .expect("304 should refresh stored entry");
+        assert_eq!(
+            refreshed.headers.get(header::ETAG),
+            Some(&HeaderValue::from_static("\"v2\""))
+        );
     }
 }

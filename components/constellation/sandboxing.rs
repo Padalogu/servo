@@ -27,10 +27,35 @@ use crate::event_loop::NewScriptEventLoopProcessInfo;
 use crate::serviceworker::ServiceWorkerUnprivilegedContent;
 
 #[derive(Deserialize, Serialize)]
+pub struct WarmSpareBootstrap {
+    pub opts: Opts,
+    pub prefs: Box<Preferences>,
+    pub work_receiver: ipc_channel::ipc::IpcReceiver<WarmSpareAssignment>,
+}
+
+impl WarmSpareBootstrap {
+    /// Block until Constellation assigns a `ScriptEventLoop` or requests clean shutdown.
+    pub fn wait_for_assignment(self) -> Option<NewScriptEventLoopProcessInfo> {
+        match self.work_receiver.recv() {
+            Ok(WarmSpareAssignment::ScriptEventLoop(info)) => Some(info),
+            Ok(WarmSpareAssignment::Shutdown) | Err(_) => None,
+        }
+    }
+}
+
+#[derive(Deserialize, Serialize)]
+#[expect(clippy::large_enum_variant)]
+pub enum WarmSpareAssignment {
+    ScriptEventLoop(NewScriptEventLoopProcessInfo),
+    Shutdown,
+}
+
+#[derive(Deserialize, Serialize)]
 #[expect(clippy::large_enum_variant)]
 pub enum UnprivilegedContent {
     ScriptEventLoop(NewScriptEventLoopProcessInfo),
     ServiceWorker(ServiceWorkerUnprivilegedContent),
+    WarmSpare(WarmSpareBootstrap),
 }
 
 impl UnprivilegedContent {
@@ -38,6 +63,7 @@ impl UnprivilegedContent {
         match self {
             UnprivilegedContent::ScriptEventLoop(content) => content.opts.clone(),
             UnprivilegedContent::ServiceWorker(content) => content.opts.clone(),
+            UnprivilegedContent::WarmSpare(bootstrap) => bootstrap.opts.clone(),
         }
     }
 
@@ -45,6 +71,7 @@ impl UnprivilegedContent {
         match self {
             UnprivilegedContent::ScriptEventLoop(content) => &content.prefs,
             UnprivilegedContent::ServiceWorker(content) => &content.prefs,
+            UnprivilegedContent::WarmSpare(bootstrap) => &bootstrap.prefs,
         }
     }
 }
@@ -168,24 +195,16 @@ fn current_executable_for_spawn() -> std::io::Result<std::path::PathBuf> {
     target_arch = "riscv32",
     target_arch = "riscv64"
 ))]
-pub fn spawn_multiprocess(
-    content: UnprivilegedContent,
+fn spawn_process_for_token(
+    _sandbox: bool,
+    token: String,
 ) -> Result<crate::process_manager::Process, ipc_channel::IpcError> {
-    use ipc_channel::ipc::{IpcOneShotServer, IpcSender};
-
-    let (server, token) = IpcOneShotServer::<IpcSender<UnprivilegedContent>>::new()
-        .map_err(ipc_channel::IpcError::Io)?;
-
     let path_to_self = current_executable_for_spawn().map_err(ipc_channel::IpcError::Io)?;
     let mut child_process = process::Command::new(path_to_self);
     setup_common(&mut child_process, token);
 
     #[allow(clippy::zombie_processes)]
     let child = child_process.spawn().map_err(ipc_channel::IpcError::Io)?;
-
-    let (_receiver, sender) = server.accept()?;
-    sender.send(content)?;
-
     Ok(crate::process_manager::Process::Unsandboxed(child))
 }
 
@@ -199,11 +218,11 @@ pub fn spawn_multiprocess(
     not(target_arch = "riscv32"),
     not(target_arch = "riscv64")
 ))]
-pub fn spawn_multiprocess(
-    content: UnprivilegedContent,
+fn spawn_process_for_token(
+    sandbox: bool,
+    token: String,
 ) -> Result<crate::process_manager::Process, ipc_channel::IpcError> {
     use gaol::sandbox::{self, Sandbox, SandboxMethods};
-    use ipc_channel::ipc::{IpcOneShotServer, IpcSender};
 
     // TODO: Move this impl out of the function. It is only currently here to avoid
     // duplicating the feature flagging.
@@ -225,11 +244,8 @@ pub fn spawn_multiprocess(
         }
     }
 
-    let (server, token) = IpcOneShotServer::<IpcSender<UnprivilegedContent>>::new()
-        .map_err(ipc_channel::IpcError::Io)?;
-
     // If there is a sandbox, use the `gaol` API to create the child process.
-    let process = if content.opts().sandbox {
+    if sandbox {
         let mut command = match current_executable_for_spawn() {
             Ok(path_to_self) => sandbox::Command::new(path_to_self),
             Err(_) => sandbox::Command::me().map_err(ipc_channel::IpcError::Io)?,
@@ -237,26 +253,112 @@ pub fn spawn_multiprocess(
         setup_common(&mut command, token);
 
         let profile = content_process_sandbox_profile();
-        crate::process_manager::Process::Sandboxed(
+        Ok(crate::process_manager::Process::Sandboxed(
             Sandbox::new(profile)
                 .start(&mut command)
                 .map_err(ipc_channel::IpcError::Io)?
                 .pid as u32,
-        )
+        ))
     } else {
         let path_to_self = current_executable_for_spawn().map_err(ipc_channel::IpcError::Io)?;
         let mut child_process = process::Command::new(path_to_self);
         setup_common(&mut child_process, token);
 
-        crate::process_manager::Process::Unsandboxed(
+        Ok(crate::process_manager::Process::Unsandboxed(
             child_process.spawn().map_err(ipc_channel::IpcError::Io)?,
-        )
-    };
+        ))
+    }
+}
+
+#[cfg(not(target_os = "ios"))]
+pub fn spawn_multiprocess(
+    content: UnprivilegedContent,
+) -> Result<crate::process_manager::Process, ipc_channel::IpcError> {
+    use ipc_channel::ipc::{IpcOneShotServer, IpcSender};
+
+    let (server, token) = IpcOneShotServer::<IpcSender<UnprivilegedContent>>::new()
+        .map_err(ipc_channel::IpcError::Io)?;
+
+    let process = spawn_process_for_token(content.opts().sandbox, token)?;
 
     let (_receiver, sender) = server.accept()?;
     sender.send(content)?;
 
     Ok(process)
+}
+
+/// Pending IPC handshake for a warm spare `--content-process` whose OS child was already
+/// spawned on the long-lived Constellation thread (so Linux `PR_SET_PDEATHSIG` binds to
+/// Constellation rather than a short-lived helper thread).
+#[cfg(not(target_os = "ios"))]
+pub struct WarmSparePendingHandshake {
+    server: ipc_channel::ipc::IpcOneShotServer<ipc_channel::ipc::IpcSender<UnprivilegedContent>>,
+    bootstrap: WarmSpareBootstrap,
+}
+
+#[cfg(not(target_os = "ios"))]
+impl WarmSparePendingHandshake {
+    pub fn complete(self) -> Result<(), ipc_channel::IpcError> {
+        let (_receiver, sender) = self.server.accept()?;
+        sender.send(UnprivilegedContent::WarmSpare(self.bootstrap))?;
+        Ok(())
+    }
+}
+
+#[cfg(not(target_os = "ios"))]
+pub fn spawn_warm_spare_process(
+    opts: Opts,
+    prefs: Box<Preferences>,
+) -> Result<
+    (
+        crate::process_manager::Process,
+        ipc_channel::ipc::IpcSender<WarmSpareAssignment>,
+        WarmSparePendingHandshake,
+    ),
+    ipc_channel::IpcError,
+> {
+    use ipc_channel::ipc::{IpcOneShotServer, IpcSender};
+
+    let (work_sender, work_receiver) =
+        ipc_channel::ipc::channel::<WarmSpareAssignment>().map_err(ipc_channel::IpcError::Io)?;
+    let (server, token) = IpcOneShotServer::<IpcSender<UnprivilegedContent>>::new()
+        .map_err(ipc_channel::IpcError::Io)?;
+    let process = spawn_process_for_token(opts.sandbox, token)?;
+    let handshake = WarmSparePendingHandshake {
+        server,
+        bootstrap: WarmSpareBootstrap {
+            opts,
+            prefs,
+            work_receiver,
+        },
+    };
+    Ok((process, work_sender, handshake))
+}
+
+#[cfg(target_os = "ios")]
+pub struct WarmSparePendingHandshake;
+
+#[cfg(target_os = "ios")]
+impl WarmSparePendingHandshake {
+    pub fn complete(self) -> Result<(), ipc_channel::IpcError> {
+        Ok(())
+    }
+}
+
+#[cfg(target_os = "ios")]
+pub fn spawn_warm_spare_process(
+    _opts: Opts,
+    _prefs: Box<Preferences>,
+) -> Result<
+    (
+        crate::process_manager::Process,
+        ipc_channel::ipc::IpcSender<WarmSpareAssignment>,
+        WarmSparePendingHandshake,
+    ),
+    ipc_channel::IpcError,
+> {
+    log::error!("Multiprocess is not supported on iOS.");
+    process::exit(1);
 }
 
 #[cfg(target_os = "ios")]

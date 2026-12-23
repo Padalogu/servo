@@ -104,6 +104,42 @@ impl JointSessionHistory {
             _ => true,
         });
     }
+
+    /// Returns the live BFCache [`PipelineId`]s that exceed `max_live_pipelines` across
+    /// `past` and `future` session history entries, preserving the most recently visited
+    /// entries first (most recent `past` then most recent `future`) while leaving URL
+    /// session history entries intact.
+    pub fn live_bfcache_pipelines_to_evict(&self, max_live_pipelines: usize) -> Vec<PipelineId> {
+        let mut live_ordered: Vec<PipelineId> = Vec::new();
+        let mut past_iter = self.past.iter().rev().filter_map(|d| d.alive_old_pipeline());
+        let mut future_iter = self
+            .future
+            .iter()
+            .rev()
+            .filter_map(|d| d.alive_new_pipeline());
+
+        // Interleave most-recent past (higher priority for Back) and most-recent future
+        // so both Back and Forward stay hot within the BFCache cap.
+        loop {
+            let p = past_iter.next();
+            let f = future_iter.next();
+            if p.is_none() && f.is_none() {
+                break;
+            }
+            if let Some(pid) = p && !live_ordered.contains(&pid) {
+                live_ordered.push(pid);
+            }
+            if let Some(pid) = f && !live_ordered.contains(&pid) {
+                live_ordered.push(pid);
+            }
+        }
+
+        if live_ordered.len() <= max_live_pipelines {
+            Vec::new()
+        } else {
+            live_ordered.split_off(max_live_pipelines)
+        }
+    }
 }
 
 /// Represents a pending change in a session history, that will be applied
@@ -273,5 +309,56 @@ impl SessionHistoryDiff {
                 }
             },
         }
+    }
+}
+
+#[cfg(test)]
+mod bfcache_tests {
+    use std::marker::PhantomData;
+    use std::num::NonZeroU32;
+
+    use servo_base::id::{
+        BrowsingContextId, Index, PipelineId, PipelineNamespaceId, TEST_BROWSING_CONTEXT_ID,
+    };
+
+    use super::*;
+
+    fn test_pipeline_id(n: u32) -> PipelineId {
+        PipelineId {
+            namespace_id: PipelineNamespaceId(1),
+            index: Index(NonZeroU32::new(n).unwrap(), PhantomData),
+        }
+    }
+
+    fn test_bc_id() -> BrowsingContextId {
+        TEST_BROWSING_CONTEXT_ID
+    }
+
+    #[test]
+    fn bfcache_eviction_separates_live_cap_from_url_history_length() {
+        let mut history = JointSessionHistory::new();
+        let bc = test_bc_id();
+        // Push 5 past transitions (p1 -> p2 -> p3 -> p4 -> p5 -> p6)
+        for i in 1..=5 {
+            history.past.push(SessionHistoryDiff::BrowsingContext {
+                browsing_context_id: bc,
+                old_reloader: NeedsToReload::No(test_pipeline_id(i)),
+                new_reloader: NeedsToReload::No(test_pipeline_id(i + 1)),
+            });
+        }
+        // Full URL history has 6 entries, while live BFCache cap=2 keeps only p5, p4 alive
+        // and marks p3, p2, p1 for eviction.
+        assert_eq!(history.history_length(), 6);
+        let evicted_cap2 = history.live_bfcache_pipelines_to_evict(2);
+        assert_eq!(
+            evicted_cap2,
+            vec![test_pipeline_id(3), test_pipeline_id(2), test_pipeline_id(1)]
+        );
+        // With cap=3 (Responsive tier), p5, p4, p3 stay live and p2, p1 are evicted.
+        let evicted_cap3 = history.live_bfcache_pipelines_to_evict(3);
+        assert_eq!(
+            evicted_cap3,
+            vec![test_pipeline_id(2), test_pipeline_id(1)]
+        );
     }
 }

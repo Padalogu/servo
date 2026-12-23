@@ -317,7 +317,18 @@ impl ImageResolver {
         node: Option<OpaqueNode>,
     ) -> Option<ImageKey> {
         match image {
-            CachedImage::Raster(raster_image) => raster_image.id,
+            CachedImage::Raster(raster_image) => {
+                let image_key = raster_image.id?;
+                if !raster_image.should_animate() && size.width > 0 && size.height > 0 {
+                    // Add 1.25x headroom over rendered device-pixel size to keep sampling sharp
+                    // across fractional DPRs and minor zoom/layout changes.
+                    let target_w = ((size.width as f32) * 1.25).ceil().clamp(1.0, i32::MAX as f32) as i32;
+                    let target_h = ((size.height as f32) * 1.25).ceil().clamp(1.0, i32::MAX as f32) as i32;
+                    self.image_cache
+                        .hint_raster_display_size(image_key, DeviceIntSize::new(target_w, target_h));
+                }
+                Some(image_key)
+            },
             CachedImage::Vector(vector_image) => node.and_then(|node| {
                 self.rasterize_vector_image(vector_image.id, size, node, vector_image.svg_id)
                     .and_then(|rasterized_image| rasterized_image.id)

@@ -18,7 +18,9 @@ use net_traits::image_cache::{
     Image, ImageCache, ImageCacheResult, ImageLoadListener, ImageOrMetadataAvailable,
     ImageResponse, PendingImageId,
 };
-use net_traits::request::{CorsSettings, Destination, Initiator, RequestId};
+use net_traits::request::{
+    CorsSettings, Destination, FetchPriority, Initiator, RequestId, RequestPriority,
+};
 use net_traits::{
     FetchMetadata, FetchResponseMsg, Metadata, NetworkError, ReferrerPolicy, ResourceFetchTiming,
 };
@@ -178,6 +180,22 @@ impl HTMLImageElement {
     pub(crate) fn get_raster_image_data(&self) -> Option<Snapshot> {
         let image_data = self.image_data();
         if let Some(raster_image) = image_data.as_ref().and_then(|img| img.as_raster_image()) {
+            // Decode-to-Display-Size keeps `metadata` at full intrinsic resolution while
+            // frame 0 may hold downscaled pixels for display. Synchronous pixel-read APIs
+            // (`<canvas> drawImage`, `createImageBitmap`, WebGL) must ALWAYS receive 100%
+            // full-resolution pixels decoded from retained compressed source bytes.
+            if raster_image.is_downscaled() {
+                if let Some(parsed_url) = self.current_request.borrow().parsed_url.clone() {
+                    let window = self.owner_window();
+                    if let Some(full_res) = window.image_cache().decode_evicted_raster_sync(
+                        &parsed_url,
+                        window.origin().immutable(),
+                        &cors_setting_for_element(self.upcast()),
+                    ) {
+                        return Some(full_res.as_snapshot());
+                    }
+                }
+            }
             return Some(raster_image.as_snapshot());
         }
         if let Some(Image::Vector(vector_image)) = image_data {
@@ -203,6 +221,35 @@ impl HTMLImageElement {
             return Some(raster.as_snapshot());
         }
         None
+    }
+
+    /// Replaces the held `Arc<RasterImage>` when `ImageCache` finishes an async
+    /// Decode-to-Display-Size downscale or zoom upscale for `url`, allowing superseded
+    /// full-resolution CPU pixel buffers to drop immediately without changing `metadata`.
+    pub(crate) fn replace_resized_raster_image(
+        &self,
+        no_gc: &NoGC,
+        url: &ServoUrl,
+        image: &Image,
+    ) -> bool {
+        if self.evicted_for_viewport.get() {
+            return false;
+        }
+        let replaced = {
+            let mut req = self.current_request.safe_borrow_mut(no_gc);
+            if matches!(req.state, State::CompletelyAvailable) &&
+                req.parsed_url.as_ref() == Some(url)
+            {
+                req.image = Some(image.clone());
+                true
+            } else {
+                false
+            }
+        };
+        if replaced {
+            self.upcast::<Node>().dirty(no_gc, NodeDamage::Other);
+        }
+        replaced
     }
 
     pub(crate) fn is_evicted_for_viewport(&self) -> bool {
@@ -369,7 +416,8 @@ impl HTMLImageElement {
         if !self.has_deferred_lazy_url() || !self.upcast::<Node>().is_in_a_document_tree() {
             return true;
         }
-        if self.is_lazy_loading() && !is_element_near_viewport(cx, self.upcast(), 1250.0) {
+        let margin_px = self.owner_document().lazy_image_preload_margin_px();
+        if self.is_lazy_loading() && !is_element_near_viewport(cx, self.upcast(), margin_px) {
             return false;
         }
         let Some((url, src, density)) = self.deferred_lazy_request.borrow_mut().take() else {
@@ -377,6 +425,37 @@ impl HTMLImageElement {
         };
         self.start_image_request(cx, &src, density, &url);
         true
+    }
+
+    fn early_display_size_hint(&self, dpr: f32) -> Option<DeviceIntSize> {
+        let scale = if dpr.is_finite() && dpr > 0.0 {
+            dpr * 1.25
+        } else {
+            1.25
+        };
+        if let Some(rect) = self.upcast::<Node>().border_box_without_reflow() {
+            let w = rect.size.width.to_f32_px();
+            let h = rect.size.height.to_f32_px();
+            if w > 0.0 && h > 0.0 {
+                return Some(DeviceIntSize::new(
+                    (w * scale).ceil().clamp(1.0, i32::MAX as f32) as i32,
+                    (h * scale).ceil().clamp(1.0, i32::MAX as f32) as i32,
+                ));
+            }
+        }
+        let el = self.upcast::<Element>();
+        let width_str = el.get_string_attribute(&local_name!("width"));
+        let height_str = el.get_string_attribute(&local_name!("height"));
+        let w = parse_unsigned_integer(width_str.str().chars())
+            .ok()
+            .filter(|&v| v > 0)?;
+        let h = parse_unsigned_integer(height_str.str().chars())
+            .ok()
+            .filter(|&v| v > 0)?;
+        Some(DeviceIntSize::new(
+            ((w as f32) * scale).ceil().clamp(1.0, i32::MAX as f32) as i32,
+            ((h as f32) * scale).ceil().clamp(1.0, i32::MAX as f32) as i32,
+        ))
     }
 }
 
@@ -499,11 +578,21 @@ impl HTMLImageElement {
     /// Update the current image with a valid URL.
     fn fetch_image(&self, cx: &mut JSContext, img_url: &ServoUrl) {
         let window = self.owner_window_unrooted(cx.no_gc());
+        let cors_setting = cors_setting_for_element(self.upcast());
+
+        if let Some(hint_size) = self.early_display_size_hint(window.device_pixel_ratio().get()) {
+            window.image_cache().hint_raster_display_size_for_url(
+                img_url,
+                window.origin().immutable(),
+                &cors_setting,
+                hint_size,
+            );
+        }
 
         let cache_result = window.image_cache().get_cached_image_status(
             img_url.clone(),
             window.origin().immutable(),
-            cors_setting_for_element(self.upcast()),
+            cors_setting,
         );
 
         match cache_result {
@@ -591,6 +680,10 @@ impl HTMLImageElement {
         // https://html.spec.whatwg.org/multipage/#update-the-image-data steps 17-20
         // This function is also used to prefetch an image in `script::dom::servoparser::prefetch`.
         let global = document.global();
+        let fetch_priority_attr = self
+            .upcast::<Element>()
+            .get_string_attribute(&local_name!("fetchpriority"));
+        let fetch_priority = FetchPriority::from_enumerated_attribute(&fetch_priority_attr.str());
         let mut request = create_a_potential_cors_request(
             Some(window.webview_id()),
             img_url.clone(),
@@ -600,7 +693,16 @@ impl HTMLImageElement {
             global.get_referrer(),
         )
         .with_global_scope(&global)
-        .referrer_policy(referrer_policy_for_element(self.upcast()));
+        .referrer_policy(referrer_policy_for_element(self.upcast()))
+        .fetch_priority(fetch_priority);
+
+        let request_priority = match fetch_priority {
+            FetchPriority::High => RequestPriority::High,
+            FetchPriority::Low => RequestPriority::Low,
+            FetchPriority::Auto if self.is_lazy_loading() => RequestPriority::Low,
+            FetchPriority::Auto => RequestPriority::Normal,
+        };
+        request = request.priority(request_priority);
 
         if self.uses_srcset_or_picture() {
             request = request.initiator(Initiator::ImageSet);
@@ -939,8 +1041,9 @@ impl HTMLImageElement {
                     cors_setting_for_element(self.upcast()),
                 )
                 .is_some();
+            let margin_px = self.owner_document().lazy_image_preload_margin_px();
             let near_viewport = self.upcast::<Node>().is_in_a_document_tree() &&
-                is_element_near_viewport(cx, self.upcast(), 1250.0);
+                is_element_near_viewport(cx, self.upcast(), margin_px);
             if !cached_available && !near_viewport {
                 *self.deferred_lazy_request.borrow_mut() = Some((
                     image_url.clone(),
@@ -2123,6 +2226,18 @@ impl HTMLImageElementMethods<crate::DomTypeHolder> for HTMLImageElement {
 
     // <https://html.spec.whatwg.org/multipage/#dom-img-loading>
     make_setter!(SetLoading, "loading");
+
+    // <https://html.spec.whatwg.org/multipage/#dom-img-fetchpriority>
+    make_enumerated_getter!(
+        FetchPriority,
+        "fetchpriority",
+        "high" | "low" | "auto",
+        missing => "auto",
+        invalid => "auto"
+    );
+
+    // <https://html.spec.whatwg.org/multipage/#dom-img-fetchpriority>
+    make_setter!(SetFetchPriority, "fetchpriority");
 
     /// <https://html.spec.whatwg.org/multipage/#dom-img-decode>
     fn Decode(&self, cx: &mut JSContext) -> RootedPromise {

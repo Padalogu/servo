@@ -135,6 +135,7 @@ pub(crate) struct WebViewInner {
     favicon: Option<Image>,
     focused: bool,
     muted: bool,
+    frozen: bool,
     animating: bool,
     cursor: Cursor,
 
@@ -188,6 +189,7 @@ impl WebView {
             favicon: None,
             focused: true,
             muted: false,
+            frozen: false,
             animating: false,
             cursor: Cursor::Pointer,
             back_forward_list: Default::default(),
@@ -455,6 +457,21 @@ impl WebView {
         if old_muted != muted {
             self.servo().constellation_proxy().send(
                 EmbedderToConstellationMessage::SetWebViewMuted(self.id(), muted),
+            );
+        }
+    }
+
+    /// Whether this [`WebView`] is currently frozen under the Page Lifecycle API.
+    pub fn frozen(&self) -> bool {
+        self.inner().frozen
+    }
+
+    /// Freeze or resume this [`WebView`] (suspending timers/rAF and compacting memory while keeping DOM/JS intact).
+    pub fn set_frozen(&self, frozen: bool) {
+        let old_frozen = std::mem::replace(&mut self.inner_mut().frozen, frozen);
+        if old_frozen != frozen {
+            self.servo().constellation_proxy().send(
+                EmbedderToConstellationMessage::SetWebViewFrozen(self.id(), frozen),
             );
         }
     }

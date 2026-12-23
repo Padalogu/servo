@@ -20,7 +20,8 @@ use js::rust::HandleObject;
 use net_traits::blob_url_store::UrlWithBlobClaim;
 use net_traits::http_status::HttpStatus;
 use net_traits::request::{
-    CorsSettings, Destination, ParserMetadata, Referrer, RequestBuilder, RequestId,
+    CorsSettings, Destination, FetchPriority, ParserMetadata, Referrer, RequestBuilder, RequestId,
+    RequestPriority,
 };
 use net_traits::{FetchMetadata, Metadata, NetworkError, ResourceFetchTiming};
 use pixels::CorsStatus;
@@ -764,12 +765,24 @@ fn fetch_a_classic_script(
     url: UrlWithBlobClaim,
     cors_setting: Option<CorsSettings>,
     options: ScriptFetchOptions,
+    fetch_priority: FetchPriority,
     character_encoding: &'static Encoding,
 ) {
     // Step 1, 2.
     let doc = script.owner_document();
     let global = script.upcast_node().global();
     let referrer = global.get_referrer();
+    let base_priority = match kind {
+        ExternalScriptKind::ParsingBlocking => RequestPriority::Normal,
+        ExternalScriptKind::Deferred |
+        ExternalScriptKind::Asap |
+        ExternalScriptKind::AsapInOrder => RequestPriority::Low,
+    };
+    let request_priority = match fetch_priority {
+        FetchPriority::High => RequestPriority::High,
+        FetchPriority::Low => RequestPriority::Low,
+        FetchPriority::Auto => base_priority,
+    };
     let request = script_fetch_request(
         doc.webview_id(),
         url.clone(),
@@ -777,7 +790,9 @@ fn fetch_a_classic_script(
         options.clone(),
         referrer,
     )
-    .with_global_scope(&global);
+    .with_global_scope(&global)
+    .fetch_priority(fetch_priority)
+    .priority(request_priority);
 
     // TODO: Step 3, Add custom steps to perform fetch
 
@@ -1009,7 +1024,11 @@ impl<'a> ScriptElement<'a> {
         // Step 26. Let referrer policy be the current state of el's referrerpolicy content attribute.
         let referrer_policy = referrer_policy_for_element(element);
 
-        // TODO: Step 27. Fetch priority.
+        // Step 27. Let fetch priority be the current state of el's fetchpriority content attribute.
+        let fetch_priority = element
+            .get_attribute_string_value(&local_name!("fetchpriority"))
+            .map(|val| FetchPriority::from_enumerated_attribute(&val))
+            .unwrap_or(FetchPriority::Auto);
 
         // Step 28. Let parser metadata be "parser-inserted" if el is parser-inserted,
         // and "not-parser-inserted" otherwise.
@@ -1093,6 +1112,7 @@ impl<'a> ScriptElement<'a> {
                         url,
                         cors_setting,
                         script_fetch_options,
+                        fetch_priority,
                         encoding,
                     );
                 },
@@ -1643,6 +1663,18 @@ impl HTMLScriptElementMethods<crate::DomTypeHolder> for HTMLScriptElement {
 
     // https://html.spec.whatwg.org/multipage/#dom-script-referrerpolicy
     make_setter!(SetReferrerPolicy, "referrerpolicy");
+
+    // https://html.spec.whatwg.org/multipage/#dom-script-fetchpriority
+    make_enumerated_getter!(
+        FetchPriority,
+        "fetchpriority",
+        "high" | "low" | "auto",
+        missing => "auto",
+        invalid => "auto"
+    );
+
+    // https://html.spec.whatwg.org/multipage/#dom-script-fetchpriority
+    make_setter!(SetFetchPriority, "fetchpriority");
 
     /// <https://w3c.github.io/trusted-types/dist/spec/#dom-htmlscriptelement-innertext>
     fn InnerText(&self, cx: &mut JSContext) -> TrustedScriptOrString {

@@ -93,6 +93,13 @@ pub enum EmbedderToConstellationMessage {
     /// which means they use less resources, by stopping animations and running timers at a
     /// heavily limited rate.
     SetWebViewHidden(WebViewId, bool),
+    /// Notify the Constellation that a WebView should transition into or out of the
+    /// Page Lifecycle `Frozen` state (suspending timers/rAF, running compacting GC, and
+    /// purging decoded bitmaps while preserving DOM/JS/form state).
+    SetWebViewFrozen(WebViewId, bool),
+    /// Notify the Constellation of memory pressure so it can reap expendable resources
+    /// (such as warm spare content processes).
+    MemoryPressure,
     /// Notify the Constellation that a WebView's audio output should be muted or unmuted.
     SetWebViewMuted(WebViewId, bool),
     /// The Servo renderer scrolled and is updating the scroll states of the nodes in the

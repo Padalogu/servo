@@ -119,6 +119,10 @@ pub enum PaintMessage {
     SetFrameTreeForWebView(WebViewId, SendableFrameTree),
     /// Set whether to use less resources by stopping animations.
     SetThrottled(WebViewId, PipelineId, bool),
+    /// Inform `Paint` whether the given pipeline currently has any non-passive `wheel`
+    /// event listeners registered. When `false`, `WebViewRenderer` can apply compositor
+    /// scrolling immediately without waiting for a ScriptThread IPC roundtrip.
+    SetPipelineHasNonPassiveWheelListener(WebViewId, PipelineId, bool),
     /// WebRender has produced a new frame. This message informs `Paint` that
     /// the frame is ready. It contains a bool to indicate if it needs to composite, the
     /// `DocumentId` of the new frame and the `PainterId` of the associated painter.
@@ -382,6 +386,25 @@ impl CrossProcessPaintApi {
             .send(PaintMessage::SendInitialTransaction(webview_id, pipeline))
         {
             log_paint_send_error("Error sending initial transaction", &e);
+        }
+    }
+
+    /// Notify `Paint` whether `pipeline_id` currently has any non-passive `wheel` event listeners.
+    pub fn set_pipeline_has_non_passive_wheel_listener(
+        &self,
+        webview_id: WebViewId,
+        pipeline_id: PipelineId,
+        has_non_passive: bool,
+    ) {
+        if let Err(error) = self
+            .0
+            .send(PaintMessage::SetPipelineHasNonPassiveWheelListener(
+                webview_id,
+                pipeline_id,
+                has_non_passive,
+            ))
+        {
+            log_paint_send_error("Error updating pipeline wheel listener state", &error);
         }
     }
 

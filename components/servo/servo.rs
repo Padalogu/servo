@@ -66,7 +66,9 @@ use servo_base::generic_channel::{GenericCallback, RoutedReceiver, SendError};
 #[cfg(feature = "bluetooth")]
 use servo_base::generic_channel::GenericSender;
 pub use servo_base::id::WebViewId;
-use servo_base::id::{EMBEDDER_PIPELINE_NAMESPACE_ID, PipelineId, PipelineNamespace};
+use servo_base::id::{
+    EMBEDDER_PIPELINE_NAMESPACE_ID, PIPELINE_NAMESPACE, PipelineId, PipelineNamespace,
+};
 #[cfg(feature = "bluetooth")]
 use servo_bluetooth::BluetoothThreadFactory;
 #[cfg(feature = "bluetooth")]
@@ -301,6 +303,8 @@ struct ServoInner {
     reported_backend_disconnect: Cell<bool>,
     /// Latest per-pipeline modular viewport optimization metrics reported by script threads.
     viewport_metrics: RefCell<FxHashMap<(WebViewId, PipelineId), ViewportOptimizationMetrics>>,
+    #[cfg(feature = "multiprocess")]
+    prefs_observer_id: Option<u64>,
 }
 
 impl ServoInner {
@@ -1030,6 +1034,10 @@ impl ServoInner {
 
 impl Drop for ServoInner {
     fn drop(&mut self) {
+        #[cfg(feature = "multiprocess")]
+        if let Some(id) = self.prefs_observer_id.take() {
+            prefs::remove_observer(id);
+        }
         self.constellation_proxy
             .send(EmbedderToConstellationMessage::Exit);
         self.shutdown_state.set(ShutdownState::ShuttingDown);
@@ -1043,6 +1051,7 @@ impl Drop for ServoInner {
             }
             std::thread::sleep(Duration::from_micros(500));
         }
+        self.paint.borrow().notify_memory_pressure();
     }
 }
 
@@ -1092,8 +1101,10 @@ impl Servo {
             media_platform::init();
         }
 
-        // Reserving a namespace to create WebViewId.
-        PipelineNamespace::install(EMBEDDER_PIPELINE_NAMESPACE_ID);
+        // Reserving a namespace to create WebViewId (idempotent across Servo restarts).
+        if PIPELINE_NAMESPACE.with(|tls| tls.get().is_none()) {
+            PipelineNamespace::install(EMBEDDER_PIPELINE_NAMESPACE_ID);
+        }
 
         // Get both endpoints of a special channel for communication between
         // the client window and `Paint`. This channel is unique because
@@ -1192,9 +1203,13 @@ impl Servo {
         net::connector::prewarm_tls();
 
         #[cfg(feature = "multiprocess")]
-        if opts::get().multiprocess {
-            prefs::add_observer(Box::new(constellation_proxy.clone()));
-        }
+        let prefs_observer_id = if opts::get().multiprocess {
+            Some(prefs::add_removable_observer(Box::new(
+                constellation_proxy.clone(),
+            )))
+        } else {
+            None
+        };
 
         Servo(Rc::new(ServoInner {
             delegate: RefCell::new(Rc::new(DefaultServoDelegate)),
@@ -1227,6 +1242,8 @@ impl Servo {
             geolocation_watches: Default::default(),
             reported_backend_disconnect: Cell::new(false),
             viewport_metrics: Default::default(),
+            #[cfg(feature = "multiprocess")]
+            prefs_observer_id,
         }))
     }
 
@@ -1412,6 +1429,9 @@ impl Servo {
         if clear_http_cache {
             self.network_manager().clear_cache();
         }
+        self.0
+            .constellation_proxy
+            .send(EmbedderToConstellationMessage::MemoryPressure);
         self.paint().notify_memory_pressure();
     }
 
@@ -1672,65 +1692,79 @@ pub fn run_content_process(token: String) {
     match unprivileged_content {
         UnprivilegedContent::ScriptEventLoop(new_event_loop_info) => {
             media_platform::init();
-
-            set_logger(
-                new_event_loop_info
-                    .initial_script_state
-                    .script_to_constellation_sender
-                    .clone(),
-            );
-            let prev_hook = std::panic::take_hook();
-            std::panic::set_hook(Box::new(move |info| {
-                let location = info
-                    .location()
-                    .map(|l| format!("{}:{}:{}", l.file(), l.line(), l.column()))
-                    .unwrap_or_else(|| "<unknown>".to_owned());
-                let payload = if let Some(s) = info.payload().downcast_ref::<&str>() {
-                    (*s).to_owned()
-                } else if let Some(s) = info.payload().downcast_ref::<String>() {
-                    s.clone()
-                } else {
-                    "Box<dyn Any>".to_owned()
-                };
-                log::error!("{location}: {payload}");
-                prev_hook(info);
-            }));
-
-            register_system_memory_reporter_for_event_loop(&new_event_loop_info);
-
-            let (background_hang_monitor_register, background_hang_monitor_join_handle) =
-                HangMonitorRegister::init(
-                    new_event_loop_info.bhm_to_constellation_sender.clone(),
-                    new_event_loop_info.constellation_to_bhm_receiver,
-                    opts::get().background_hang_monitor,
-                );
-
-            let layout_factory = Arc::new(LayoutFactoryImpl());
-            let script_join_handle = script::ScriptThread::create(
-                new_event_loop_info.initial_script_state,
-                layout_factory,
-                Arc::new(ImageCacheFactoryImpl::new(
-                    new_event_loop_info.broken_image_icon_data,
-                )),
-                background_hang_monitor_register,
-            );
-
-            script_join_handle
-                .join()
-                .expect("Failed to join on the script thread.");
-            background_hang_monitor_join_handle
-                .join()
-                .expect("Failed to join on the BHM background thread.");
-
-            StyleThreadPool::shutdown();
-
-            // Shut down the `FetchThread` if it had been started in the course of execution.
-            FetchThread::exit();
+            run_script_event_loop_in_content_process(new_event_loop_info);
+        },
+        UnprivilegedContent::WarmSpare(bootstrap) => {
+            media_platform::init();
+            if let Some(new_event_loop_info) = bootstrap.wait_for_assignment() {
+                prefs::set((*new_event_loop_info.prefs).clone());
+                run_script_event_loop_in_content_process(new_event_loop_info);
+            } else {
+                StyleThreadPool::shutdown();
+                FetchThread::exit();
+            }
         },
         UnprivilegedContent::ServiceWorker(content) => {
             content.start::<ServiceWorkerManager>();
         },
     }
+}
+
+#[cfg(feature = "multiprocess")]
+fn run_script_event_loop_in_content_process(new_event_loop_info: NewScriptEventLoopProcessInfo) {
+    set_logger(
+        new_event_loop_info
+            .initial_script_state
+            .script_to_constellation_sender
+            .clone(),
+    );
+    let prev_hook = std::panic::take_hook();
+    std::panic::set_hook(Box::new(move |info| {
+        let location = info
+            .location()
+            .map(|l| format!("{}:{}:{}", l.file(), l.line(), l.column()))
+            .unwrap_or_else(|| "<unknown>".to_owned());
+        let payload = if let Some(s) = info.payload().downcast_ref::<&str>() {
+            (*s).to_owned()
+        } else if let Some(s) = info.payload().downcast_ref::<String>() {
+            s.clone()
+        } else {
+            "Box<dyn Any>".to_owned()
+        };
+        log::error!("{location}: {payload}");
+        prev_hook(info);
+    }));
+
+    register_system_memory_reporter_for_event_loop(&new_event_loop_info);
+
+    let (background_hang_monitor_register, background_hang_monitor_join_handle) =
+        HangMonitorRegister::init(
+            new_event_loop_info.bhm_to_constellation_sender.clone(),
+            new_event_loop_info.constellation_to_bhm_receiver,
+            opts::get().background_hang_monitor,
+        );
+
+    let layout_factory = Arc::new(LayoutFactoryImpl());
+    let script_join_handle = script::ScriptThread::create(
+        new_event_loop_info.initial_script_state,
+        layout_factory,
+        Arc::new(ImageCacheFactoryImpl::new(
+            new_event_loop_info.broken_image_icon_data,
+        )),
+        background_hang_monitor_register,
+    );
+
+    script_join_handle
+        .join()
+        .expect("Failed to join on the script thread.");
+    background_hang_monitor_join_handle
+        .join()
+        .expect("Failed to join on the BHM background thread.");
+
+    StyleThreadPool::shutdown();
+
+    // Shut down the `FetchThread` if it had been started in the course of execution.
+    FetchThread::exit();
 }
 
 #[cfg(all(

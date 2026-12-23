@@ -16,7 +16,9 @@ use net_traits::image_cache::{
     Image, ImageCache, ImageCacheResponseCallback, ImageCacheResult, ImageLoadListener,
     ImageOrMetadataAvailable, ImageResponse, PendingImageId, RasterizationResult,
 };
-use net_traits::request::{Destination, Initiator, ParserMetadata, RequestBuilder, RequestId};
+use net_traits::request::{
+    Destination, FetchPriority, Initiator, ParserMetadata, RequestBuilder, RequestId,
+};
 use net_traits::{
     CoreResourceMsg, FetchMetadata, FetchResponseMsg, NetworkError, ReferrerPolicy,
     ResourceFetchTiming,
@@ -579,6 +581,10 @@ impl HTMLLinkElement {
             base_url: document.borrow().base_url(),
             request_client: global.request_client(None),
             referrer: global.get_referrer(),
+            fetch_priority: element
+                .get_attribute_string_value(&local_name!("fetchpriority"))
+                .map(|val| FetchPriority::from_enumerated_attribute(&val))
+                .unwrap_or(FetchPriority::Auto),
         };
 
         // Step 3. If el has an href attribute, then set options's href to the value of el's href attribute.
@@ -716,7 +722,8 @@ impl HTMLLinkElement {
         document.fetch_background(request, fetch_context);
     }
 
-    /// Pre-warms DNS resolution for `rel="dns-prefetch"` and `rel="preconnect"` links.
+    /// Pre-warms DNS (and TCP + TLS 1.3 for `rel="preconnect"`) for `rel="dns-prefetch"`
+    /// and `rel="preconnect"` links.
     fn handle_warmup_link(&self, href: &str) {
         if href.is_empty() {
             return;
@@ -725,12 +732,14 @@ impl HTMLLinkElement {
         let Ok(url) = document.encoding_parse_a_url(href) else {
             return;
         };
+        let preconnect = self.relations.get().contains(LinkRelations::PRECONNECT);
         let _ = document
             .loader()
             .resource_threads()
             .send(CoreResourceMsg::WarmupOrigin {
                 webview_id: Some(document.window().webview_id()),
                 url,
+                preconnect,
             });
     }
 
@@ -1342,6 +1351,18 @@ impl HTMLLinkElementMethods<crate::DomTypeHolder> for HTMLLinkElement {
 
     // https://html.spec.whatwg.org/multipage/#dom-link-referrerpolicy
     make_setter!(SetReferrerPolicy, "referrerpolicy");
+
+    // https://html.spec.whatwg.org/multipage/#dom-link-fetchpriority
+    make_enumerated_getter!(
+        FetchPriority,
+        "fetchpriority",
+        "high" | "low" | "auto",
+        missing => "auto",
+        invalid => "auto"
+    );
+
+    // https://html.spec.whatwg.org/multipage/#dom-link-fetchpriority
+    make_setter!(SetFetchPriority, "fetchpriority");
 
     /// <https://drafts.csswg.org/cssom/#dom-linkstyle-sheet>
     fn GetSheet(&self, cx: &mut JSContext) -> Option<DomRoot<DOMStyleSheet>> {

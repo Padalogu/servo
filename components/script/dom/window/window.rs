@@ -458,6 +458,11 @@ pub(crate) struct Window {
     /// no longer active or when the `WebView` that contains them is hidden.
     throttled: Cell<bool>,
 
+    /// Count of non-passive `wheel` event listeners currently registered across this pipeline.
+    /// Transitions across `0 <-> >0` notify `Paint` so `WebViewRenderer` can apply compositor
+    /// wheel scrolling immediately whenever no non-passive `wheel` listener exists.
+    non_passive_wheel_listener_count: Cell<usize>,
+
     /// A shared marker for the validity of any cached layout values. A value of true
     /// indicates that any such values remain valid; any new layout that invalidates
     /// those values will cause the marker to be set to false.
@@ -3682,6 +3687,12 @@ impl Window {
         assert!(document.window() == self);
         self.document.set(Some(document));
         self.update_jsprincipals_from_document(document);
+        let resize_sender = self.image_cache_sender.clone();
+        document
+            .image_cache()
+            .set_raster_resize_callback(Box::new(move |message| {
+                let _ = resize_sender.send(message);
+            }));
     }
 
     /// The `JSPrincipals` object inside a [`Window`] stores a mutable origin used for
@@ -4527,6 +4538,7 @@ impl Window {
             user_scripts,
             player_context,
             throttled: Cell::new(false),
+            non_passive_wheel_listener_count: Cell::new(0),
             layout_marker: DomRefCell::new(Rc::new(Cell::new(true))),
             current_event: MutNullableDom::new(None),
             trusted_types: Default::default(),
@@ -4555,6 +4567,42 @@ impl Window {
         });
 
         WindowBinding::Wrap::<crate::DomTypeHolder>(cx, &origin, win)
+    }
+
+    pub(crate) fn adjust_non_passive_wheel_listener_count(&self, delta: isize) {
+        let prev = self.non_passive_wheel_listener_count.get();
+        let next = if delta >= 0 {
+            prev.saturating_add(delta as usize)
+        } else {
+            prev.saturating_sub(delta.unsigned_abs())
+        };
+        self.non_passive_wheel_listener_count.set(next);
+        let had = prev > 0;
+        let has = next > 0;
+        if had != has && self.document.get().is_some() {
+            self.paint_api().set_pipeline_has_non_passive_wheel_listener(
+                self.webview_id(),
+                self.pipeline_id(),
+                has,
+            );
+        }
+    }
+
+    pub(crate) fn handle_raster_image_resized(
+        &self,
+        no_gc: &NoGC,
+        url: ServoUrl,
+        image: net_traits::image_cache::Image,
+    ) {
+        if let Some(document) = self.document.get() {
+            document.handle_raster_image_resized(no_gc, &url, &image);
+        }
+    }
+
+    pub(crate) fn set_frozen(&self, cx: &mut JSContext, frozen: bool) {
+        if let Some(document) = self.document.get() {
+            document.set_frozen(cx, frozen);
+        }
     }
 
     pub(crate) fn task_manager(&self) -> Rc<TaskManager> {

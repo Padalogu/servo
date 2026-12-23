@@ -119,7 +119,6 @@ use embedder_traits::{
 use euclid::Size2D;
 use euclid::default::Size2D as UntypedSize2D;
 use fonts::SystemFontServiceProxy;
-use ipc_channel::router::ROUTER;
 use keyboard_types::{Key, KeyState, Modifiers, NamedKey};
 use layout_api::{LayoutFactory, ScriptThreadFactory};
 use log::{debug, error, info, trace, warn};
@@ -1540,6 +1539,12 @@ where
             EmbedderToConstellationMessage::SetWebViewHidden(webview_id, hidden) => {
                 self.set_webview_hidden(webview_id, hidden);
             },
+            EmbedderToConstellationMessage::SetWebViewFrozen(webview_id, frozen) => {
+                self.set_webview_frozen(webview_id, frozen);
+            },
+            EmbedderToConstellationMessage::MemoryPressure => {
+                self.process_manager.reap_warm_spare();
+            },
             EmbedderToConstellationMessage::SetWebViewMuted(webview_id, muted) => {
                 self.set_webview_muted(webview_id, muted);
             },
@@ -2378,6 +2383,11 @@ where
                         pipeline.viewport_throttled = viewport_throttled;
                         pipeline.send_throttle_messages(webview_hidden || viewport_throttled);
                     }
+                }
+            },
+            ScriptToConstellationMessage::SetBFCacheEligible(eligible) => {
+                if let Some(pipeline) = self.pipelines.get_mut(&source_pipeline_id) {
+                    pipeline.bfcache_eligible = eligible;
                 }
             },
         }
@@ -3391,8 +3401,9 @@ where
         debug!("Exiting memory profiler.");
         self.mem_profiler_chan.send(mem::ProfilerMsg::Exit);
 
-        debug!("Shutting-down IPC router thread in constellation.");
-        ROUTER.shutdown();
+        // Keep process-global `ipc_channel::router::ROUTER` alive across Constellation teardowns
+        // so `Servo` / `BrowserEngine` can be cleanly re-initialized in-process (e.g. after
+        // idle engine teardown); routes unregister automatically as their channel senders drop.
 
         debug!("Shutting-down the async runtime in constellation.");
         self.async_runtime.shutdown();
@@ -3884,6 +3895,10 @@ where
             }
         }
 
+        if self.webviews.is_empty() {
+            self.process_manager.reap_warm_spare();
+        }
+
         debug!("{webview_id}: Closed");
     }
 
@@ -4024,6 +4039,53 @@ where
 
         let browsing_context_size = browsing_context.viewport_details;
         debug_assert_eq!(browsing_context_size, load_info.viewport_details);
+
+        // Early Ad/Tracker `<iframe>` Pruning: evaluate the registered fast content filter
+        // (`rovelo-netfilter`) BEFORE spawning any child pipeline or `--content-process`.
+        if matches!(load_info.load_data.url.scheme(), "http" | "https") {
+            let initiator_url = self
+                .pipelines
+                .get(&parent_pipeline_id)
+                .map(|pipeline| &pipeline.url)
+                .or_else(|| load_info.load_data.referrer.to_url());
+            if matches!(
+                net::request_interceptor::evaluate_fast_subframe_url(
+                    Some(webview_id),
+                    &load_info.load_data.url,
+                    initiator_url,
+                ),
+                Some(net::request_interceptor::FastWebResourceDecision::Cancel)
+            ) {
+                if let Some(webview) = self.webviews.get_mut(&webview_id) {
+                    let superseded =
+                        webview.remove_pending_changes_for_browsing_context_id(browsing_context_id);
+                    for change in superseded {
+                        self.close_pipeline(
+                            change.new_pipeline_id,
+                            DiscardBrowsingContext::No,
+                            ExitPipelineMode::Normal,
+                        );
+                    }
+                }
+                let msg = ScriptThreadMessage::CollapseBlockedIframe {
+                    target: browsing_context_id,
+                    parent: parent_pipeline_id,
+                    child: new_pipeline_id,
+                };
+                if let Some(parent) = self.pipelines.get(&parent_pipeline_id) {
+                    if let Err(e) = parent.event_loop.send(msg) {
+                        self.handle_send_error(parent_pipeline_id, e);
+                    }
+                }
+                if let Some(webview) = self.webviews.get_mut(&webview_id) {
+                    webview.send_screenshot_readiness_requests_to_pipelines(
+                        &self.browsing_contexts,
+                        &self.pipelines,
+                    );
+                }
+                return;
+            }
+        }
 
         // Create the new pipeline, attached to the parent and push to pending changes
         self.new_pipeline(
@@ -5505,7 +5567,17 @@ where
                 },
             };
 
-        self.unload_document(old_pipeline_id);
+        let old_bfcache_eligible = self
+            .pipelines
+            .get(&old_pipeline_id)
+            .is_some_and(|pipeline| pipeline.bfcache_eligible);
+        if old_bfcache_eligible {
+            if let Some(pipeline) = self.pipelines.get_mut(&old_pipeline_id) {
+                pipeline.set_has_active_document(false);
+            }
+        } else {
+            self.unload_document(old_pipeline_id);
+        }
 
         if let Some(new_pipeline) = self.pipelines.get_mut(&new_pipeline_id) {
             #[cfg(feature = "devtools")]
@@ -5541,6 +5613,13 @@ where
 
         self.update_activity(new_pipeline_id);
         self.update_activity(old_pipeline_id);
+        if old_bfcache_eligible {
+            self.send_message_to_pipeline(
+                old_pipeline_id,
+                ScriptThreadMessage::EnterBFCache(old_pipeline_id),
+                "Enter Frozen BFCache on history traversal",
+            );
+        }
 
         if let Some(parent_pipeline_id) = parent_pipeline_id {
             let msg = ScriptThreadMessage::UpdatePipelineId(
@@ -6096,6 +6175,26 @@ where
     }
 
     #[servo_tracing::instrument(skip_all)]
+    fn set_webview_frozen(&mut self, webview_id: WebViewId, frozen: bool) {
+        let Some(webview) = self.webviews.get_mut(&webview_id) else {
+            return;
+        };
+        if !webview.set_frozen(frozen) {
+            return;
+        }
+        let hidden = webview.hidden();
+
+        for pipeline in self.pipelines.values() {
+            if pipeline.webview_id == webview_id {
+                pipeline.send_frozen_message(frozen);
+                if !frozen {
+                    pipeline.send_throttle_messages(hidden || pipeline.viewport_throttled);
+                }
+            }
+        }
+    }
+
+    #[servo_tracing::instrument(skip_all)]
     fn set_webview_muted(&mut self, webview_id: WebViewId, muted: bool) {
         if self
             .webviews
@@ -6261,8 +6360,26 @@ where
                 },
             };
 
+        let old_bfcache_eligible = old_pipeline_id.is_some_and(|old_id| {
+            change.replace.is_none() &&
+                self.pipelines
+                    .get(&old_id)
+                    .is_some_and(|pipeline| pipeline.bfcache_eligible)
+        });
+        let old_load_data = if !old_bfcache_eligible && change.replace.is_none() {
+            old_pipeline_id.and_then(|old_id| self.refresh_load_data(old_id))
+        } else {
+            None
+        };
+
         if let Some(old_pipeline_id) = old_pipeline_id {
-            self.unload_document(old_pipeline_id);
+            if old_bfcache_eligible {
+                if let Some(pipeline) = self.pipelines.get_mut(&old_pipeline_id) {
+                    pipeline.set_has_active_document(false);
+                }
+            } else {
+                self.unload_document(old_pipeline_id);
+            }
         }
 
         let Some(webview) = self.webviews.get_mut(&change.webview_id) else {
@@ -6305,13 +6422,21 @@ where
                         NeedsToReload::Yes(..) => (None, None),
                     }
                 } else {
+                    let old_reloader = if let Some(load_data) = old_load_data {
+                        NeedsToReload::Yes(old_pipeline_id, load_data)
+                    } else {
+                        NeedsToReload::No(old_pipeline_id)
+                    };
                     let diff = SessionHistoryDiff::BrowsingContext {
                         browsing_context_id: change.browsing_context_id,
                         new_reloader: NeedsToReload::No(change.new_pipeline_id),
-                        old_reloader: NeedsToReload::No(old_pipeline_id),
+                        old_reloader,
                     };
 
                     let mut pipelines_to_close = vec![];
+                    if !old_bfcache_eligible {
+                        pipelines_to_close.push(old_pipeline_id);
+                    }
                     let mut states_to_close = FxHashMap::default();
 
                     let diffs_to_close = webview.session_history.push_diff(diff);
@@ -6342,6 +6467,9 @@ where
 
                 if let Some(ref pipelines_to_close) = pipelines_to_close {
                     for &pipeline_id in pipelines_to_close {
+                        if pipeline_id == old_pipeline_id && !old_bfcache_eligible {
+                            continue;
+                        }
                         self.send_message_to_pipeline(
                             pipeline_id,
                             ScriptThreadMessage::UnloadDocument(pipeline_id),
@@ -6352,6 +6480,17 @@ where
 
                 self.update_activity(change.new_pipeline_id);
                 self.update_activity(old_pipeline_id);
+
+                let old_is_closing = pipelines_to_close
+                    .as_ref()
+                    .is_some_and(|list| list.contains(&old_pipeline_id));
+                if old_bfcache_eligible && !old_is_closing {
+                    self.send_message_to_pipeline(
+                        old_pipeline_id,
+                        ScriptThreadMessage::EnterBFCache(old_pipeline_id),
+                        "Enter Frozen BFCache on navigation away",
+                    );
+                }
 
                 if let Some(states_to_close) = states_to_close {
                     for (pipeline_id, states) in states_to_close {
@@ -6443,32 +6582,12 @@ where
             let Some(webview) = self.webviews.get_mut(&webview_id) else {
                 return warn!("Not trimming history for non-existent WebView ({webview_id:}");
             };
-            let history_length = pref!(session_history_max_length) as usize;
+            let history_length = pref!(session_history_max_length).max(0) as usize;
+            let bfcache_cap = (pref!(bfcache_max_pipelines).max(0) as usize).min(history_length);
 
-            // The past is stored with older entries at the front.
-            // We reverse the iter so that newer entries are at the front and then
-            // skip _n_ entries and evict the remaining entries.
-            let past_trim = webview
+            webview
                 .session_history
-                .past
-                .iter()
-                .rev()
-                .map(|diff| diff.alive_old_pipeline())
-                .skip(history_length)
-                .flatten();
-
-            // The future is stored with oldest entries front, so we must
-            // reverse the iterator like we do for the `past`.
-            let future_trim = webview
-                .session_history
-                .future
-                .iter()
-                .rev()
-                .map(|diff| diff.alive_new_pipeline())
-                .skip(history_length)
-                .flatten();
-
-            past_trim.chain(future_trim).collect::<Vec<_>>()
+                .live_bfcache_pipelines_to_evict(bfcache_cap)
         };
 
         let mut dead_pipelines = vec![];
@@ -6863,6 +6982,16 @@ where
     // Discard the pipeline for a given document, udpdate the joint session history.
     #[servo_tracing::instrument(skip_all)]
     fn handle_discard_document(&mut self, webview_id: WebViewId, pipeline_id: PipelineId) {
+        if let Some(pipeline) = self.pipelines.get(&pipeline_id) &&
+            self.browsing_contexts
+                .get(&pipeline.browsing_context_id)
+                .is_some_and(|ctx| ctx.pipeline_id == pipeline_id)
+        {
+            return debug!(
+                "{}: Ignoring DiscardDocument for currently active pipeline",
+                pipeline_id
+            );
+        }
         let Some(load_data) = self.refresh_load_data(pipeline_id) else {
             return warn!("{}: Discarding closed pipeline", pipeline_id);
         };

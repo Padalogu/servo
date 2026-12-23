@@ -470,6 +470,19 @@ impl Paint {
                     painter.set_throttled(webview_id, pipeline_id, throttled);
                 }
             },
+            PaintMessage::SetPipelineHasNonPassiveWheelListener(
+                webview_id,
+                pipeline_id,
+                has_non_passive,
+            ) => {
+                if let Some(mut painter) = self.maybe_painter_mut(webview_id.into()) {
+                    painter.set_pipeline_has_non_passive_wheel_listener(
+                        webview_id,
+                        pipeline_id,
+                        has_non_passive,
+                    );
+                }
+            },
             PaintMessage::PipelineExited(webview_id, pipeline_id, pipeline_exit_source) => {
                 if let Some(mut painter) = self.maybe_painter_mut(webview_id.into()) {
                     painter.notify_pipeline_exited(webview_id, pipeline_id, pipeline_exit_source);

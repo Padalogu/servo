@@ -23,16 +23,16 @@ use mime::Mime;
 use net_traits::image_cache::{
     FontResolver, Image, ImageCache, ImageCacheFactory, ImageCacheResponseCallback,
     ImageCacheResponseMessage, ImageCacheResult, ImageLoadListener, ImageOrMetadataAvailable,
-    ImageResponse, MaskImageMode, PendingImageId, RasterizationCompleteResponse,
-    RasterizationResult, VectorImage, VectorIntrinsicSize,
+    ImageResponse, MaskImageMode, PendingImageId, RasterImageResizedResponse,
+    RasterizationCompleteResponse, RasterizationResult, VectorImage, VectorIntrinsicSize,
 };
 use net_traits::request::CorsSettings;
 use net_traits::{FetchResponseMsg, Metadata, NetworkError};
 use paint_api::{CrossProcessPaintApi, ImageUpdate, SerializableImageData};
 use parking_lot::Mutex;
 use pixels::{
-    CorsStatus, ImageFrame, ImageMetadata, PixelFormat, RasterImage, SnapshotColorSpace,
-    load_from_memory,
+    CorsStatus, FilterQuality, ImageFrame, ImageMetadata, PixelFormat, RasterImage,
+    SnapshotColorSpace, load_from_memory, scale_rgba8_image_wh,
 };
 use profile_traits::mem::{Report, ReportKind};
 use profile_traits::path;
@@ -265,12 +265,124 @@ fn parse_svg_document_in_memory(
     }
 }
 
+/// Computes aspect-ratio-preserving target dimensions when an image's intrinsic pixel
+/// area is at least `2.0x` larger than the hinted display-pixel target area.
+fn compute_downscaled_dimensions(
+    intrinsic_width: u32,
+    intrinsic_height: u32,
+    target_size: DeviceIntSize,
+) -> Option<(u32, u32)> {
+    if intrinsic_width == 0 ||
+        intrinsic_height == 0 ||
+        target_size.width <= 0 ||
+        target_size.height <= 0
+    {
+        return None;
+    }
+    let iw = intrinsic_width as f64;
+    let ih = intrinsic_height as f64;
+    let tw = target_size.width as f64;
+    let th = target_size.height as f64;
+
+    // Cover both target axes so neither axis is under-sampled (e.g. `object-fit: cover`).
+    let scale = (tw / iw).max(th / ih);
+    if !scale.is_finite() || scale <= 0.0 || scale >= 1.0 {
+        return None;
+    }
+
+    let dst_w = (iw * scale).round().clamp(1.0, iw) as u32;
+    let dst_h = (ih * scale).round().clamp(1.0, ih) as u32;
+    if dst_w >= intrinsic_width && dst_h >= intrinsic_height {
+        return None;
+    }
+
+    let intrinsic_area = (intrinsic_width as u64).saturating_mul(intrinsic_height as u64);
+    let target_area = (dst_w as u64).saturating_mul(dst_h as u64);
+    if target_area == 0 || intrinsic_area < target_area.saturating_mul(2) {
+        return None;
+    }
+
+    Some((dst_w, dst_h))
+}
+
+/// Downscales a non-animated [`RasterImage`] in-place to fit `target_size` using a high-quality
+/// Lanczos3 filter while preserving exact aspect ratio and keeping `image.metadata` at full
+/// intrinsic (`naturalWidth`/`naturalHeight`) dimensions.
+fn downscale_raster_image(mut image: RasterImage, target_size: DeviceIntSize) -> RasterImage {
+    if image.should_animate() || image.frames.len() != 1 {
+        return image;
+    }
+    let Some((dst_w, dst_h)) =
+        compute_downscaled_dimensions(image.metadata.width, image.metadata.height, target_size)
+    else {
+        return image;
+    };
+    let frame = &image.frames[0];
+    if frame.width != image.metadata.width || frame.height != image.metadata.height {
+        return image;
+    }
+    let Some(src_bytes) = image.bytes.get(frame.byte_range.clone()) else {
+        return image;
+    };
+
+    let (scaled_bytes, new_format) = match image.format {
+        PixelFormat::RGBA8 | PixelFormat::BGRA8 => {
+            let Some(scaled) = scale_rgba8_image_wh(
+                frame.width,
+                frame.height,
+                src_bytes,
+                dst_w,
+                dst_h,
+                FilterQuality::High,
+            ) else {
+                return image;
+            };
+            (scaled, image.format)
+        },
+        PixelFormat::RGB8 => {
+            let pixel_count = (frame.width as usize).saturating_mul(frame.height as usize);
+            if src_bytes.len() < pixel_count.saturating_mul(3) {
+                return image;
+            }
+            let mut rgba = Vec::with_capacity(pixel_count.saturating_mul(4));
+            for rgb in src_bytes[..pixel_count * 3].chunks_exact(3) {
+                rgba.extend_from_slice(&[rgb[0], rgb[1], rgb[2], 255]);
+            }
+            let Some(scaled) = scale_rgba8_image_wh(
+                frame.width,
+                frame.height,
+                &rgba,
+                dst_w,
+                dst_h,
+                FilterQuality::High,
+            ) else {
+                return image;
+            };
+            image.is_opaque = true;
+            (scaled, PixelFormat::RGBA8)
+        },
+        PixelFormat::K8 | PixelFormat::KA8 => return image,
+    };
+
+    let delay = frame.delay;
+    image.format = new_format;
+    image.frames = vec![ImageFrame {
+        delay,
+        byte_range: 0..scaled_bytes.len(),
+        width: dst_w,
+        height: dst_h,
+    }];
+    image.bytes = Arc::new(scaled_bytes);
+    image
+}
+
 fn decode_bytes_sync(
     key: LoadKey,
     bytes: &[u8],
     cors: CorsStatus,
     content_type: Option<Mime>,
     usvg_options: Arc<usvg::Options>,
+    display_size_hint: Option<DeviceIntSize>,
 ) -> DecoderMsg {
     let is_svg_document = content_type.is_some_and(|content_type| {
         content_type.type_() == mime::IMAGE &&
@@ -289,7 +401,18 @@ fn decode_bytes_sync(
                 })
             })
     } else {
-        load_from_memory(bytes, cors).map(DecodedImage::Raster)
+        load_from_memory(bytes, cors).map(|raster| {
+            let raster = if bytes.len() <= MAX_RETAINED_COMPRESSED_SOURCE_BYTES {
+                if let Some(target_size) = display_size_hint {
+                    downscale_raster_image(raster, target_size)
+                } else {
+                    raster
+                }
+            } else {
+                raster
+            };
+            DecodedImage::Raster(raster)
+        })
     };
 
     DecoderMsg { key, image }
@@ -321,8 +444,9 @@ fn raster_image_decoded_bytes(image: &RasterImage) -> usize {
 fn extract_r8_mask_bytes(image: &RasterImage, mode: MaskImageMode) -> Option<Vec<u8>> {
     let frame = image.frame_data(0)?;
     let bytes = image.bytes.get(frame.byte_range.clone())?;
-    let width = image.metadata.width as usize;
-    let height = image.metadata.height as usize;
+    let (decoded_w, decoded_h) = image.decoded_dimensions();
+    let width = decoded_w as usize;
+    let height = decoded_h as usize;
     if width == 0 || height == 0 {
         return None;
     }
@@ -947,6 +1071,21 @@ struct ImageCacheStore {
 
     /// Monotonic counter used to track least-recently-used access ordering.
     lru_seq_counter: u64,
+
+    /// Reverse index from active WebRender image keys back to their completed cache keys
+    /// for Decode-to-Display-Size hinting from Layout.
+    wr_key_to_image_key: FxHashMap<WebRenderImageKey, ImageKey>,
+
+    /// Hinted maximum rendered device-pixel size (including 1.25x headroom) per image key.
+    display_size_hints: HashMap<ImageKey, DeviceIntSize>,
+
+    /// Image keys currently undergoing an async Decode-to-Display-Size downscale/upscale.
+    in_flight_raster_resizes: HashSet<ImageKey>,
+
+    /// Pipeline-level callback notified when an async raster resize completes so live DOM
+    /// elements can replace their `Arc<RasterImage>` and drop superseded CPU pixel buffers.
+    #[ignore_malloc_size_of = "Fn is difficult to measure"]
+    raster_resize_callback: Option<Arc<Mutex<ImageCacheResponseCallback>>>,
 }
 
 impl ImageCacheStore {
@@ -1294,6 +1433,10 @@ impl ImageCacheStore {
             pending_load.load_origin,
             pending_load.cors_setting,
         );
+        let new_wr_key = match &image_response {
+            ImageResponse::Loaded(Image::Raster(image), _) => image.id,
+            _ => None,
+        };
         if let Some(previous) = self
             .completed_loads
             .insert(cache_key.clone(), completed_load)
@@ -1304,11 +1447,15 @@ impl ImageCacheStore {
             if let ImageResponse::Loaded(Image::Raster(image), _) = previous.image_response &&
                 let Some(id) = image.id
             {
+                self.wr_key_to_image_key.remove(&id);
                 self.paint_api.update_images(
                     self.webview_id.into(),
                     vec![ImageUpdate::DeleteImage(id)].into(),
                 );
             }
+        }
+        if let Some(id) = new_wr_key {
+            self.wr_key_to_image_key.insert(id, cache_key.clone());
         }
         self.total_decoded_bytes = self.total_decoded_bytes.saturating_add(decoded_bytes);
 
@@ -1349,6 +1496,7 @@ impl ImageCacheStore {
             match loaded_image.image_response {
                 ImageResponse::Loaded(Image::Raster(image), _) => {
                     if let Some(id) = image.id {
+                        self.wr_key_to_image_key.remove(&id);
                         self.paint_api.update_images(
                             self.webview_id.into(),
                             vec![ImageUpdate::DeleteImage(id)].into(),
@@ -1498,6 +1646,7 @@ impl ImageCacheStore {
         load.decoded_bytes = 0;
         self.total_decoded_bytes = self.total_decoded_bytes.saturating_sub(reclaimed);
         if let Some(wr_key) = wr_key {
+            self.wr_key_to_image_key.remove(&wr_key);
             self.paint_api.update_images(
                 self.webview_id.into(),
                 vec![ImageUpdate::DeleteImage(wr_key)].into(),
@@ -1719,6 +1868,10 @@ impl ImageCacheFactoryImpl {
                 max_decoded_bytes: self.max_decoded_bytes,
                 total_decoded_bytes: 0,
                 lru_seq_counter: 0,
+                wr_key_to_image_key: FxHashMap::default(),
+                display_size_hints: HashMap::new(),
+                in_flight_raster_resizes: HashSet::new(),
+                raster_resize_callback: None,
             })),
             broken_image_icon_data: self.broken_image_icon_data.clone(),
             thread_pool: self.thread_pool.clone(),
@@ -2351,8 +2504,14 @@ impl ImageCache for ImageCacheImpl {
                 debug!("Received EOF for {:?}", key);
                 match result {
                     Ok(_) => {
-                        let (bytes, cors_status, content_type, is_sync_data_svg) = {
+                        let (bytes, cors_status, content_type, is_sync_data_svg, display_size_hint) = {
                             let mut store = self.store.lock();
+                            let cache_key = store.pending_loads.get_by_key_mut(&id).map(|pl| {
+                                (pl.url.clone(), pl.load_origin.clone(), pl.cors_setting)
+                            });
+                            let display_size_hint = cache_key
+                                .as_ref()
+                                .and_then(|k| store.display_size_hints.get(k).copied());
                             if let Some(pending_load) = store.pending_loads.get_by_key_mut(&id) {
                                 pending_load.result = Some(Ok(()));
                                 pending_load.response_end = Some(
@@ -2370,6 +2529,7 @@ impl ImageCache for ImageCacheImpl {
                                     pending_load.cors_status,
                                     pending_load.content_type.clone(),
                                     is_sync_data_svg,
+                                    display_size_hint,
                                 )
                             } else {
                                 debug!("Pending load for id {:?} already evicted from cache", id);
@@ -2384,6 +2544,7 @@ impl ImageCache for ImageCacheImpl {
                                 cors_status,
                                 content_type,
                                 self.usvg_options.clone(),
+                                display_size_hint,
                             );
                             self.store.lock().handle_decoder(msg);
                         } else {
@@ -2396,6 +2557,7 @@ impl ImageCache for ImageCacheImpl {
                                     cors_status,
                                     content_type,
                                     usvg_options,
+                                    display_size_hint,
                                 );
                                 local_store.lock().handle_decoder(msg);
                             });
@@ -2503,7 +2665,8 @@ impl ImageCache for ImageCacheImpl {
         let source = {
             let mut store = self.store.lock();
             if let Some(Ok((Image::Raster(image), _))) =
-                store.get_completed_image_if_available(url.clone(), origin.clone(), *cors_setting)
+                store.get_completed_image_if_available(url.clone(), origin.clone(), *cors_setting) &&
+                !image.is_downscaled()
             {
                 return Some(image);
             }
@@ -2659,11 +2822,9 @@ impl ImageCache for ImageCacheImpl {
 
         let mask_key = store.allocate_image_key_sync()?;
 
+        let (decoded_w, decoded_h) = source_image.decoded_dimensions();
         let descriptor = webrender_api::ImageDescriptor {
-            size: DeviceIntSize::new(
-                source_image.metadata.width as i32,
-                source_image.metadata.height as i32,
-            ),
+            size: DeviceIntSize::new(decoded_w as i32, decoded_h as i32),
             stride: None,
             format: webrender_api::ImageFormat::R8,
             offset: 0,
@@ -2753,6 +2914,36 @@ impl ImageCache for ImageCacheImpl {
         );
         Some(mask_key)
     }
+
+    fn set_raster_resize_callback(&self, callback: ImageCacheResponseCallback) {
+        self.store.lock().raster_resize_callback = Some(Arc::new(Mutex::new(callback)));
+    }
+
+    fn hint_raster_display_size(&self, image_key: WebRenderImageKey, target_size: DeviceIntSize) {
+        if target_size.width <= 0 || target_size.height <= 0 {
+            return;
+        }
+        let mut store = self.store.lock();
+        let Some(cache_key) = store.wr_key_to_image_key.get(&image_key).cloned() else {
+            return;
+        };
+        self.record_hint_and_maybe_resize(&mut store, cache_key, target_size);
+    }
+
+    fn hint_raster_display_size_for_url(
+        &self,
+        url: &ServoUrl,
+        origin: &ImmutableOrigin,
+        cors_setting: &Option<CorsSettings>,
+        target_size: DeviceIntSize,
+    ) {
+        if target_size.width <= 0 || target_size.height <= 0 {
+            return;
+        }
+        let mut store = self.store.lock();
+        let cache_key = (url.clone(), origin.clone(), *cors_setting);
+        self.record_hint_and_maybe_resize(&mut store, cache_key, target_size);
+    }
 }
 
 impl ImageCacheStore {
@@ -2827,6 +3018,9 @@ impl ImageCacheStore {
         self.r8_mask_image_keys = Default::default();
         self.pending_loads = Default::default();
         self.key_cache = Default::default();
+        self.wr_key_to_image_key = Default::default();
+        self.display_size_hints = Default::default();
+        self.in_flight_raster_resizes = Default::default();
         self.total_decoded_bytes = 0;
 
         let _ = self.broken_image_icon_image.take();
@@ -2857,6 +3051,7 @@ impl ImageCacheStore {
                 if let ImageResponse::Loaded(Image::Raster(image), _) = &load.image_response &&
                     let Some(id) = image.id
                 {
+                    self.wr_key_to_image_key.remove(&id);
                     deletions.push(ImageUpdate::DeleteImage(id));
                 }
                 reclaimed_bytes = reclaimed_bytes.saturating_add(load.decoded_bytes);
@@ -2892,6 +3087,136 @@ impl ImageCacheImpl {
 }
 
 impl ImageCacheImpl {
+    /// Records the maximum hinted display size for `cache_key` and, if the image is already
+    /// decoded with retained compressed bytes, asynchronously downscales (when `decoded_area >= 2x
+    /// desired_area`) or upscales (on zoom/resize when `desired > decoded * 1.1`) on the decoder
+    /// thread pool without any network fetch.
+    fn record_hint_and_maybe_resize(
+        &self,
+        store: &mut ImageCacheStore,
+        cache_key: ImageKey,
+        target_size: DeviceIntSize,
+    ) {
+        let effective_target = store
+            .display_size_hints
+            .entry(cache_key.clone())
+            .and_modify(|existing| {
+                existing.width = existing.width.max(target_size.width);
+                existing.height = existing.height.max(target_size.height);
+            })
+            .or_insert(target_size);
+        let effective_target = *effective_target;
+
+        if store.in_flight_raster_resizes.contains(&cache_key) {
+            return;
+        }
+        let Some(load) = store.completed_loads.get(&cache_key) else {
+            return;
+        };
+        let Some(source) = load.compressed_source.clone() else {
+            return;
+        };
+        let ImageResponse::Loaded(Image::Raster(ref raster), _) = load.image_response else {
+            return;
+        };
+        if raster.should_animate() {
+            return;
+        }
+        let Some(wr_key) = raster.id else {
+            return;
+        };
+
+        let intr_w = raster.metadata.width;
+        let intr_h = raster.metadata.height;
+        let (dec_w, dec_h) = raster.decoded_dimensions();
+        let desired =
+            compute_downscaled_dimensions(intr_w, intr_h, effective_target).unwrap_or((intr_w, intr_h));
+
+        let needs_upscale = (desired.0 > dec_w || desired.1 > dec_h) &&
+            ((desired.0 as f32) > (dec_w as f32) * 1.1 || (desired.1 as f32) > (dec_h as f32) * 1.1);
+        let dec_area = (dec_w as u64).saturating_mul(dec_h as u64);
+        let desired_area = (desired.0 as u64).saturating_mul(desired.1 as u64);
+        let needs_downscale = (desired.0 < dec_w || desired.1 < dec_h) &&
+            desired_area > 0 &&
+            dec_area >= desired_area.saturating_mul(2);
+
+        if !needs_upscale && !needs_downscale {
+            return;
+        }
+
+        store.in_flight_raster_resizes.insert(cache_key.clone());
+        let local_store = self.store.clone();
+        self.thread_pool.spawn(move || {
+            let decoded = load_from_memory(&source.bytes, source.cors_status).map(|img| {
+                if desired != (intr_w, intr_h) {
+                    downscale_raster_image(img, effective_target)
+                } else {
+                    img
+                }
+            });
+
+            let mut notify: Option<(
+                Arc<Mutex<ImageCacheResponseCallback>>,
+                RasterImageResizedResponse,
+            )> = None;
+            {
+                let mut store = local_store.lock();
+                store.in_flight_raster_resizes.remove(&cache_key);
+                if let Some(mut resized) = decoded {
+                    let existing_meta = store.completed_loads.get(&cache_key).and_then(|load| {
+                        if let ImageResponse::Loaded(Image::Raster(ref cur), ref final_url) =
+                            load.image_response
+                        {
+                            (cur.id == Some(wr_key)).then(|| (cur.load_time, final_url.clone()))
+                        } else {
+                            None
+                        }
+                    });
+                    if let Some((load_time, final_url)) = existing_meta {
+                        resized.id = Some(wr_key);
+                        resized.load_time = load_time;
+                        let (descriptor, shm, _) =
+                            resized.webrender_image_descriptor_and_data_for_frame(0);
+                        store.paint_api.update_image(
+                            wr_key,
+                            descriptor,
+                            SerializableImageData::Raw(shm),
+                            None,
+                        );
+                        store.delete_mask_images_for_source(wr_key);
+
+                        let new_bytes = raster_image_decoded_bytes(&resized);
+                        let new_arc = Arc::new(resized);
+                        let new_image = Image::Raster(new_arc);
+                        if let Some(load) = store.completed_loads.get_mut(&cache_key) {
+                            let old_bytes = load.decoded_bytes;
+                            load.decoded_bytes = new_bytes;
+                            load.image_response =
+                                ImageResponse::Loaded(new_image.clone(), final_url);
+                            store.total_decoded_bytes = store
+                                .total_decoded_bytes
+                                .saturating_sub(old_bytes)
+                                .saturating_add(new_bytes);
+                        }
+                        if let Some(cb) = store.raster_resize_callback.clone() {
+                            notify = Some((
+                                cb,
+                                RasterImageResizedResponse {
+                                    pipeline_id: store.pipeline_id,
+                                    url: cache_key.0.clone(),
+                                    image: new_image,
+                                },
+                            ));
+                        }
+                    }
+                }
+            }
+            if let Some((cb, response)) = notify {
+                (cb.lock())(ImageCacheResponseMessage::RasterImageResized(response));
+            }
+        });
+    }
+
     /// Starts an asynchronous decode task on `self.thread_pool` from a retained
     /// [`CompressedImageSource`] without touching the network.
     fn spawn_redecode_from_source(
@@ -2906,6 +3231,10 @@ impl ImageCacheImpl {
         let bytes = source.bytes.clone();
         let cors_status = source.cors_status;
         let content_type = source.content_type.clone();
+        let display_size_hint = store
+            .display_size_hints
+            .get(&(url.clone(), origin.clone(), cors_setting))
+            .copied();
         let key = match store.pending_loads.get_cached(url, origin, cors_setting) {
             CacheResult::Hit(key, pending_load) => {
                 if let Some((pipeline_id, callback)) = listener {
@@ -2932,7 +3261,14 @@ impl ImageCacheImpl {
         let local_store = self.store.clone();
         let usvg_options = self.usvg_options.clone();
         self.thread_pool.spawn(move || {
-            let msg = decode_bytes_sync(key, &bytes, cors_status, content_type, usvg_options);
+            let msg = decode_bytes_sync(
+                key,
+                &bytes,
+                cors_status,
+                content_type,
+                usvg_options,
+                display_size_hint,
+            );
             local_store.lock().handle_decoder(msg);
         });
         key
@@ -3279,5 +3615,61 @@ mod svg_cycle_tests {
   <rect width="50" height="50" clip-path="url(#b)"/>
 </svg>"##;
         assert!(parse_sanitized_and_build_usvg(acyclic).is_none());
+    }
+}
+
+#[cfg(test)]
+mod decode_to_display_size_tests {
+    use std::sync::Arc;
+
+    use pixels::{
+        CorsStatus, ImageFrame, ImageMetadata, PixelFormat, RasterImage, SnapshotColorSpace,
+    };
+    use webrender_api::units::DeviceIntSize;
+
+    use super::{compute_downscaled_dimensions, downscale_raster_image};
+
+    #[test]
+    fn downscales_when_intrinsic_area_is_at_least_2x_target_and_preserves_metadata() {
+        // 2560x1440 rendered at 320x180 * 1.25 = 400x225 -> exact 16:9 ratio, area ratio ~41x.
+        let target = DeviceIntSize::new(400, 225);
+        assert_eq!(compute_downscaled_dimensions(2560, 1440, target), Some((400, 225)));
+
+        // Intrinsic area < 2.0x target area must NOT downscale.
+        assert_eq!(
+            compute_downscaled_dimensions(500, 300, DeviceIntSize::new(400, 240)),
+            None
+        );
+
+        let bytes = vec![128u8; 640 * 360 * 4];
+        let image = RasterImage {
+            metadata: ImageMetadata {
+                width: 640,
+                height: 360,
+            },
+            format: PixelFormat::RGBA8,
+            frames: vec![ImageFrame {
+                delay: None,
+                byte_range: 0..bytes.len(),
+                width: 640,
+                height: 360,
+            }],
+            bytes: Arc::new(bytes),
+            id: None,
+            cors_status: CorsStatus::Safe,
+            load_time: None,
+            is_opaque: true,
+            loop_count: None,
+            color_space: SnapshotColorSpace::Srgb,
+        };
+
+        let scaled = downscale_raster_image(image, DeviceIntSize::new(200, 113));
+        // Metadata stays at full intrinsic dimensions (`naturalWidth`/`naturalHeight`).
+        assert_eq!(scaled.metadata.width, 640);
+        assert_eq!(scaled.metadata.height, 360);
+        // Frame 0 holds downscaled dimensions and marks the image as downscaled.
+        assert_eq!(scaled.decoded_dimensions(), (201, 113));
+        assert!(scaled.is_downscaled());
+        assert_eq!(scaled.bytes.len(), 201 * 113 * 4);
     }
 }

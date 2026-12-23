@@ -204,6 +204,7 @@ impl HTMLIFrameElement {
                 .set_collapsed_by_content_filter(cx, true);
         }
         self.pending_navigation.set(false);
+        self.pending_pipeline_id.set(None);
         LoadBlocker::terminate(cx, &self.load_blocker);
         self.upcast::<EventTarget>().fire_event(cx, atom!("load"));
     }

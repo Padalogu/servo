@@ -24,7 +24,7 @@ use script_bindings::callback::{HasCallbackHolder, OwnerWindow, RootedCallback, 
 use script_bindings::cell::DomRefCell;
 use script_bindings::cformat;
 use script_bindings::reflector::{DomObject, Reflector, reflect_dom_object_with_proto};
-use servo_constellation_traits::ConstellationInterest;
+use servo_constellation_traits::{ConstellationInterest, ScriptToConstellationMessage};
 use servo_url::ServoUrl;
 use style::str::HTML_SPACE_CHARACTERS;
 use stylo_atoms::Atom;
@@ -478,12 +478,27 @@ impl EventTarget {
         if let Some(interest) = self.interest_for_event_type(ty) {
             self.global().register_interest(interest);
         }
+        if self.is::<Window>() && *ty == atom!("unload") {
+            let _ = self
+                .global()
+                .script_to_constellation_chan()
+                .send(ScriptToConstellationMessage::SetBFCacheEligible(false));
+        }
     }
 
     /// Notify the global about a listener being removed for a given event type.
     fn notify_listener_removed(&self, ty: &Atom) {
         if let Some(interest) = self.interest_for_event_type(ty) {
             self.global().unregister_interest(interest);
+        }
+    }
+
+    fn notify_non_passive_wheel_listener_changed(&self, delta: isize) {
+        if delta == 0 {
+            return;
+        }
+        if let Some(window) = self.global().downcast::<Window>() {
+            window.adjust_non_passive_wheel_listener_count(delta);
         }
     }
 
@@ -518,9 +533,17 @@ impl EventTarget {
         };
 
         for (ty, entries) in handlers.iter() {
-            entries
-                .iter()
-                .for_each(|entry| entry.borrow_mut().removed = true);
+            let mut removed_non_passive_wheel = 0isize;
+            for entry in entries.iter() {
+                let mut borrowed = entry.borrow_mut();
+                if *ty == Atom::from("wheel") && !borrowed.passive && !borrowed.removed {
+                    removed_non_passive_wheel += 1;
+                }
+                borrowed.removed = true;
+            }
+            if removed_non_passive_wheel > 0 {
+                self.notify_non_passive_wheel_listener_changed(-removed_non_passive_wheel);
+            }
             self.notify_listener_removed(ty);
         }
     }
@@ -580,21 +603,30 @@ impl EventTarget {
                         listener.take().expect("Guaranteed above").into(),
                     );
                 } else {
-                    entries.remove(idx).borrow_mut().removed = true;
+                    let removed = entries.remove(idx);
+                    let was_non_passive = !removed.borrow().passive;
+                    removed.borrow_mut().removed = true;
+                    if ty == Atom::from("wheel") && was_non_passive {
+                        self.notify_non_passive_wheel_listener_changed(-1);
+                    }
                     self.notify_listener_removed(&ty);
                 }
             },
             None => {
                 if listener.is_some() {
+                    let passive = self.default_passive_value(&ty);
                     entries.push(Rc::new(RefCell::new(EventListenerEntry {
                         phase: ListenerPhase::Bubbling,
                         listener: EventListenerType::Inline(
                             listener.take().expect("Guaranteed above").into(),
                         ),
                         once: false,
-                        passive: self.default_passive_value(&ty),
+                        passive,
                         removed: false,
                     })));
+                    if ty == Atom::from("wheel") && !passive {
+                        self.notify_non_passive_wheel_listener_changed(1);
+                    }
                     self.notify_listener_added(&ty)
                 }
             },
@@ -608,7 +640,12 @@ impl EventTarget {
             let Some(entries) = handlers.get_mut(ty) &&
             let Some(position) = entries.iter().position(|e| *e == *entry)
         {
-            entries.remove(position).borrow_mut().removed = true;
+            let removed = entries.remove(position);
+            let was_non_passive = !removed.borrow().passive;
+            removed.borrow_mut().removed = true;
+            if *ty == Atom::from("wheel") && was_non_passive {
+                self.notify_non_passive_wheel_listener_changed(-1);
+            }
             self.notify_listener_removed(ty);
         }
     }
@@ -982,6 +1019,9 @@ impl EventTarget {
                 passive,
                 removed: false,
             })));
+            if ty == Atom::from("wheel") && !passive {
+                self.notify_non_passive_wheel_listener_changed(1);
+            }
             self.notify_listener_added(&ty);
         }
     }
@@ -1012,7 +1052,12 @@ impl EventTarget {
                 .position(|entry| entry.borrow().matches_additive(phase, listener))
             {
                 // Step 2. Set listener’s removed to true and remove listener from eventTarget’s event listener list.
-                entries.remove(position).borrow_mut().removed = true;
+                let removed = entries.remove(position);
+                let was_non_passive = !removed.borrow().passive;
+                removed.borrow_mut().removed = true;
+                if ty_atom == Atom::from("wheel") && was_non_passive {
+                    self.notify_non_passive_wheel_listener_changed(-1);
+                }
                 self.notify_listener_removed(&ty_atom);
             }
         }

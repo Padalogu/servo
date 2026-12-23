@@ -86,6 +86,8 @@ impl MixedMessage {
                 ScriptThreadMessage::GetDocumentOriginDetails(id, _) => Some(*id),
                 ScriptThreadMessage::SetDocumentActivity(id, ..) => Some(*id),
                 ScriptThreadMessage::SetThrottled(id, ..) => Some(*id),
+                ScriptThreadMessage::SetFrozen(id, ..) => Some(*id),
+                ScriptThreadMessage::EnterBFCache(id) => Some(*id),
                 ScriptThreadMessage::SetDocumentMuted(id, ..) => Some(*id),
                 ScriptThreadMessage::NavigateIframe(id, ..) => Some(*id),
                 ScriptThreadMessage::PostMessage { target: id, .. } => Some(*id),
@@ -150,6 +152,9 @@ impl MixedMessage {
                     Some(response.pipeline_id)
                 },
                 ImageCacheResponseMessage::VectorImageRasterizationComplete(response) => {
+                    Some(response.pipeline_id)
+                },
+                ImageCacheResponseMessage::RasterImageResized(response) => {
                     Some(response.pipeline_id)
                 },
             },

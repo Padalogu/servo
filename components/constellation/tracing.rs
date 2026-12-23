@@ -67,6 +67,8 @@ mod from_embedder {
                 Self::ExitFullScreen(_) => target!("ExitFullScreen"),
                 Self::MediaSessionAction(_) => target!("MediaSessionAction"),
                 Self::SetWebViewHidden(_, _) => target!("SetWebViewHidden"),
+                Self::SetWebViewFrozen(_, _) => target!("SetWebViewFrozen"),
+                Self::MemoryPressure => target!("MemoryPressure"),
                 Self::SetWebViewMuted(_, _) => target!("SetWebViewMuted"),
                 Self::SetScrollStates(..) => target!("SetScrollStates"),
                 Self::PaintMetric(..) => target!("PaintMetric"),
@@ -217,6 +219,7 @@ mod from_script {
                 Self::AcquireWakeLock(..) => target!("AcquireWakeLock"),
                 Self::ReleaseWakeLock(..) => target!("ReleaseWakeLock"),
                 Self::SetIFrameViewportThrottled(..) => target!("SetIFrameViewportThrottled"),
+                Self::SetBFCacheEligible(..) => target!("SetBFCacheEligible"),
             }
         }
     }

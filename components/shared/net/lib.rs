@@ -997,10 +997,12 @@ pub enum CoreResourceMsg {
         ResponseInit,
         GenericCallback<FetchResponseMsg>,
     ),
-    /// Pre-warm DNS / network readiness for an external origin discovered by `<link>`.
+    /// Pre-warm DNS (and optionally TCP + TLS 1.3 when `preconnect` is `true`)
+    /// for an external origin discovered by `<link>`, link hover, or Omnibox autocomplete.
     WarmupOrigin {
         webview_id: Option<servo_base::id::WebViewId>,
         url: ServoUrl,
+        preconnect: bool,
     },
     /// Store a cookie for a given originating URL.
     /// If a sender is provided, the caller will block until the cookie is stored.

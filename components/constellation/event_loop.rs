@@ -169,22 +169,40 @@ impl EventLoop {
         let (lifeline_sender, lifeline_receiver) =
             servo_base::generic_channel::channel().expect("Failed to create lifeline channel");
 
-        let process = crate::sandboxing::spawn_multiprocess(
-            crate::UnprivilegedContent::ScriptEventLoop(NewScriptEventLoopProcessInfo {
-                initial_script_state,
-                constellation_to_bhm_receiver: backgrond_hand_monitor_receiver,
-                bhm_to_constellation_sender: constellation.background_hang_monitor_sender.clone(),
-                lifeline_sender,
-                opts: (*opts::get()).clone(),
-                prefs: Box::new(prefs::get().clone()),
-                broken_image_icon_data: constellation.broken_image_icon_data.clone(),
-            }),
-        )?;
+        let process_info = NewScriptEventLoopProcessInfo {
+            initial_script_state,
+            constellation_to_bhm_receiver: backgrond_hand_monitor_receiver,
+            bhm_to_constellation_sender: constellation.background_hang_monitor_sender.clone(),
+            lifeline_sender,
+            opts: (*opts::get()).clone(),
+            prefs: Box::new(prefs::get().clone()),
+            broken_image_icon_data: constellation.broken_image_icon_data.clone(),
+        };
+
+        let process = if let Some((mut spare_process, assignment_sender)) =
+            constellation.process_manager.take_warm_spare()
+        {
+            match assignment_sender.send(crate::sandboxing::WarmSpareAssignment::ScriptEventLoop(
+                process_info,
+            )) {
+                Ok(()) => spare_process,
+                Err(err) => {
+                    error!("Failed assigning work to warm spare content process: {err}");
+                    let _ = spare_process.kill_and_wait();
+                    return Err(SendError::Disconnected);
+                },
+            }
+        } else {
+            crate::sandboxing::spawn_multiprocess(crate::UnprivilegedContent::ScriptEventLoop(
+                process_info,
+            ))?
+        };
 
         let crossbeam_receiver = lifeline_receiver.route_preserving_errors();
         constellation
             .process_manager
             .add(crossbeam_receiver, process, Some(id));
+        constellation.process_manager.maybe_spawn_warm_spare();
 
         Ok(Self {
             script_chan,

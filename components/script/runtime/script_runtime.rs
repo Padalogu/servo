@@ -33,19 +33,22 @@ use js::jsapi::{
     HandleValue as RawHandleValue, Heap, JSContext as RawJSContext, JSGCParamKey, JSGCStatus,
     JSJitCompilerOption, JSObject, JSSecurityCallbacks, JSString, JSTracer, MimeType,
     MutableHandleString, PromiseRejectionHandlingState, RuntimeCode,
-    ScriptEnvironmentPreparer_Closure, SetProcessBuildIdOp, StreamConsumer as JSStreamConsumer,
+    ScriptEnvironmentPreparer_Closure, SetProcessBuildIdOp, SliceBudget,
+    SliceBudget_InterruptRequestFlag, StreamConsumer as JSStreamConsumer, TimeBudget,
+    WantEagerMajorGC,
 };
 use js::jsval::{JSVal, UndefinedValue};
 use js::panic::wrap_panic;
 use js::realm::CurrentRealm;
 pub(crate) use js::rust::ThreadSafeJSContext;
 use js::rust::wrappers2::{
-    CollectServoSizes, ContextOptionsRef, DispatchableRun, InitConsumeStreamCallback,
-    JS_AddExtraGCRootsTracer, JS_GetPromiseResult, JS_InitDestroyPrincipalsCallback,
-    JS_InitReadPrincipalsCallback, JS_NewStringCopyUTF8N, JS_SetGCCallback, JS_SetGCParameter,
-    JS_SetGlobalJitCompilerOption, JS_SetOffthreadIonCompilationEnabled, JS_SetSecurityCallbacks,
-    SetDOMCallbacks, SetGCSliceCallback, SetPreserveWrapperCallbacks,
-    SetPromiseRejectionTrackerCallback, SetUpEventLoopDispatch,
+    CollectServoSizes, ContextOptionsRef, DispatchableRun, IncrementalGCSlice,
+    InitConsumeStreamCallback, IsIncrementalGCInProgress, JS_AddExtraGCRootsTracer,
+    JS_GetPromiseResult, JS_InitDestroyPrincipalsCallback, JS_InitReadPrincipalsCallback,
+    JS_NewStringCopyUTF8N, JS_SetGCCallback, JS_SetGCParameter, JS_SetGlobalJitCompilerOption,
+    JS_SetOffthreadIonCompilationEnabled, JS_SetSecurityCallbacks, NonIncrementalGC,
+    PrepareForFullGC, SetDOMCallbacks, SetGCSliceCallback, SetPreserveWrapperCallbacks,
+    SetPromiseRejectionTrackerCallback, SetUpEventLoopDispatch, StartIncrementalGC,
 };
 use js::rust::{
     Handle, HandleObject as RustHandleObject, HandleValue, IntoHandle, ParentRuntime,
@@ -869,6 +872,9 @@ impl Runtime {
 
 impl Drop for Runtime {
     fn drop(&mut self) {
+        // Release any cached SpiderMonkey Stencils before tearing down the JSRuntime.
+        crate::scripting::script_execution::clear_stencil_cache();
+
         // Clear our main microtask_queue.
         job_queue_clear(self.rt.cx_no_gc());
 
@@ -896,6 +902,88 @@ fn in_range<T: PartialOrd + Copy>(val: T, min: T, max: T) -> Option<T> {
         None
     } else {
         Some(val)
+    }
+}
+
+/// Runs a full compacting GC (`GCOptions::Shrink`, `GCReason::MEM_PRESSURE`) for frozen/BFCache
+/// tabs and returns freed heap pages to the OS on Linux.
+#[expect(unsafe_code)]
+pub(crate) fn run_compacting_gc(cx: &mut JSContext) {
+    unsafe {
+        PrepareForFullGC(cx);
+        NonIncrementalGC(cx, GCOptions::Shrink, GCReason::MEM_PRESSURE);
+    }
+    #[cfg(target_os = "linux")]
+    unsafe {
+        libc::malloc_trim(0);
+    }
+}
+
+#[cfg(target_os = "linux")]
+#[expect(unsafe_code)]
+unsafe extern "C" {
+    #[link_name = "_ZN7mozilla29BaseTimeDurationPlatformUtils21TicksFromMillisecondsEd"]
+    fn mozilla_ticks_from_milliseconds(millis: f64) -> i64;
+    #[link_name = "_ZN2JS11SliceBudgetC1ENS_10TimeBudgetEPN7mozilla6AtomicIbLNS2_14MemoryOrderingE0EvEE"]
+    fn js_slice_budget_from_time_budget(
+        this: *mut SliceBudget,
+        time: TimeBudget,
+        interrupt: *mut SliceBudget_InterruptRequestFlag,
+    );
+}
+
+/// Performs a bounded (`<= 6 ms`) incremental GC slice when the ScriptThread has been idle.
+/// Returns `true` if an incremental GC cycle is still in progress and needs further idle slices.
+#[expect(unsafe_code)]
+pub(crate) fn run_idle_gc_slice(cx: &mut JSContext, budget_ms: i64, force_start: bool) -> bool {
+    if !pref!(js_mem_gc_incremental_enabled) {
+        return false;
+    }
+
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = (cx, budget_ms, force_start);
+        return false;
+    }
+
+    #[cfg(target_os = "linux")]
+    unsafe {
+        let in_progress = IsIncrementalGCInProgress(cx);
+        if !in_progress {
+            let rt = js::rust::Runtime::get()
+                .map(|raw_cx| js::jsapi::JS_GetRuntime(raw_cx.as_ptr()))
+                .unwrap_or(ptr::null_mut());
+            let eager_reason = if !rt.is_null() {
+                WantEagerMajorGC(rt)
+            } else {
+                GCReason::NO_REASON
+            };
+            if eager_reason == GCReason::NO_REASON && !force_start {
+                return false;
+            }
+        }
+
+        let clamped_ms = budget_ms.clamp(1, 6);
+        let mut time_budget: TimeBudget = std::mem::zeroed();
+        time_budget.budget.mValue = mozilla_ticks_from_milliseconds(clamped_ms as f64);
+
+        let mut slice_budget = std::mem::MaybeUninit::<SliceBudget>::uninit();
+        js_slice_budget_from_time_budget(
+            slice_budget.as_mut_ptr(),
+            time_budget,
+            ptr::null_mut(),
+        );
+        let mut slice_budget = slice_budget.assume_init();
+        slice_budget.idle = true;
+
+        if in_progress {
+            IncrementalGCSlice(cx, GCReason::INTER_SLICE_GC, &slice_budget);
+        } else {
+            PrepareForFullGC(cx);
+            StartIncrementalGC(cx, GCOptions::Normal, GCReason::API, &slice_budget);
+        }
+
+        IsIncrementalGCInProgress(cx)
     }
 }
 

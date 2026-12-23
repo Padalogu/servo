@@ -147,6 +147,74 @@ pub enum InternalRequest {
     No,
 }
 
+/// Fetch priority hint from the `fetchpriority` attribute / `RequestInit.priority`
+/// (<https://fetch.spec.whatwg.org/#request-priority>).
+#[derive(Clone, Copy, Debug, Default, Deserialize, Eq, Hash, MallocSizeOf, PartialEq, Serialize)]
+pub enum FetchPriority {
+    High,
+    Low,
+    #[default]
+    Auto,
+}
+
+impl FetchPriority {
+    /// Parse a `fetchpriority` attribute keyword (ASCII case-insensitive);
+    /// missing or invalid values map to [`FetchPriority::Auto`].
+    pub fn from_enumerated_attribute(value: &str) -> Self {
+        if value.eq_ignore_ascii_case("high") {
+            Self::High
+        } else if value.eq_ignore_ascii_case("low") {
+            Self::Low
+        } else {
+            Self::Auto
+        }
+    }
+
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::High => "high",
+            Self::Low => "low",
+            Self::Auto => "auto",
+        }
+    }
+}
+
+/// Internal network scheduling priority used by `PriorityHostGate`.
+/// Ordered from lowest (`Idle`) to highest (`Critical`).
+#[derive(
+    Clone, Copy, Debug, Default, Deserialize, Eq, Hash, MallocSizeOf, Ord, PartialEq, PartialOrd,
+    Serialize,
+)]
+#[repr(u8)]
+pub enum RequestPriority {
+    Idle = 0,
+    Low = 1,
+    #[default]
+    Normal = 2,
+    High = 3,
+    Critical = 4,
+}
+
+impl RequestPriority {
+    pub fn boost_one_level(self) -> Self {
+        match self {
+            Self::Idle => Self::Low,
+            Self::Low => Self::Normal,
+            Self::Normal => Self::High,
+            Self::High | Self::Critical => Self::Critical,
+        }
+    }
+
+    pub fn demote_one_level(self) -> Self {
+        match self {
+            Self::Critical => Self::High,
+            Self::High => Self::Normal,
+            Self::Normal => Self::Low,
+            Self::Low | Self::Idle => Self::Idle,
+        }
+    }
+}
+
 /// <https://html.spec.whatwg.org/multipage/#preload-key>
 #[derive(Clone, Debug, Eq, Hash, Deserialize, MallocSizeOf, Serialize, PartialEq)]
 pub struct PreloadKey {
@@ -525,6 +593,10 @@ pub struct RequestBuilder {
     pub crash: Option<String>,
     /// Servo internal: whether this request originates from Servo internal implementation
     pub is_internal_request: InternalRequest,
+    /// <https://fetch.spec.whatwg.org/#request-priority>
+    pub fetch_priority: FetchPriority,
+    /// Optional explicit internal scheduling priority override for `PriorityHostGate`.
+    pub priority: Option<RequestPriority>,
 }
 
 impl RequestBuilder {
@@ -568,6 +640,8 @@ impl RequestBuilder {
             initiator: Initiator::None,
             response_tainting: ResponseTainting::Basic,
             is_internal_request: Default::default(),
+            fetch_priority: FetchPriority::Auto,
+            priority: None,
             crash: None,
         }
     }
@@ -735,6 +809,18 @@ impl RequestBuilder {
         self
     }
 
+    /// <https://fetch.spec.whatwg.org/#request-priority>
+    pub fn fetch_priority(mut self, fetch_priority: FetchPriority) -> RequestBuilder {
+        self.fetch_priority = fetch_priority;
+        self
+    }
+
+    /// Set an explicit internal network scheduling priority for `PriorityHostGate`.
+    pub fn priority(mut self, priority: RequestPriority) -> RequestBuilder {
+        self.priority = Some(priority);
+        self
+    }
+
     pub fn build(self) -> Request {
         let mut request = Request::new(
             self.id,
@@ -778,6 +864,8 @@ impl RequestBuilder {
         request.client = self.client;
         request.policy_container = self.policy_container;
         request.is_internal_request = self.is_internal_request;
+        request.fetch_priority = self.fetch_priority;
+        request.priority = self.priority;
         request
     }
 
@@ -868,6 +956,10 @@ pub struct Request {
     pub crash: Option<String>,
     /// Servo internal: whether this request originates from Servo internal implementation
     pub is_internal_request: InternalRequest,
+    /// <https://fetch.spec.whatwg.org/#request-priority>
+    pub fetch_priority: FetchPriority,
+    /// Optional explicit internal scheduling priority override for `PriorityHostGate`.
+    pub priority: Option<RequestPriority>,
 }
 
 impl Request {
@@ -916,7 +1008,56 @@ impl Request {
             response_tainting: ResponseTainting::Basic,
             policy_container: RequestPolicyContainer::Client,
             is_internal_request: Default::default(),
+            fetch_priority: FetchPriority::Auto,
+            priority: None,
             crash: None,
+        }
+    }
+
+    /// Computes the effective scheduling priority for `PriorityHostGate` from any explicit
+    /// priority override, destination, initiator, request mode, and `fetchpriority` hint.
+    pub fn effective_priority(&self) -> RequestPriority {
+        if let Some(explicit) = self.priority {
+            return explicit;
+        }
+        let base = if matches!(self.mode, RequestMode::Navigate) {
+            RequestPriority::Critical
+        } else if self.initiator == Initiator::Prefetch {
+            RequestPriority::Idle
+        } else {
+            match self.destination {
+                Destination::Document | Destination::Style | Destination::Font => {
+                    RequestPriority::Critical
+                },
+                Destination::IFrame | Destination::Frame => RequestPriority::High,
+                Destination::Script |
+                Destination::Worker |
+                Destination::SharedWorker |
+                Destination::ServiceWorker |
+                Destination::Json |
+                Destination::Manifest |
+                Destination::None => RequestPriority::Normal,
+                Destination::Image |
+                Destination::Audio |
+                Destination::Video |
+                Destination::Track => RequestPriority::Low,
+                _ => RequestPriority::Normal,
+            }
+        };
+        match self.fetch_priority {
+            FetchPriority::Auto => base,
+            FetchPriority::High => {
+                if base == RequestPriority::Critical {
+                    RequestPriority::Critical
+                } else {
+                    RequestPriority::High
+                }
+            },
+            FetchPriority::Low => match base {
+                RequestPriority::Critical => RequestPriority::Normal,
+                RequestPriority::High | RequestPriority::Normal => RequestPriority::Low,
+                RequestPriority::Low | RequestPriority::Idle => RequestPriority::Idle,
+            },
         }
     }
 
