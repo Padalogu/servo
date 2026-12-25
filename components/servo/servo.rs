@@ -4,6 +4,7 @@
 
 use std::cell::{Cell, Ref, RefCell, RefMut};
 use std::cmp::max;
+use std::collections::HashMap;
 use std::rc::{Rc, Weak};
 use std::sync::Arc;
 use std::time::Duration;
@@ -44,7 +45,7 @@ use net::request_interceptor::{
 #[cfg(feature = "multiprocess")]
 use net::image_cache::ImageCacheFactoryImpl;
 use net::protocols::ProtocolRegistry;
-use net::resource_thread::new_resource_threads;
+use net::resource_thread::{new_container_resource_threads, new_resource_threads};
 #[cfg(feature = "multiprocess")]
 use net_traits::FetchThread;
 use net_traits::ResourceThreads;
@@ -104,7 +105,9 @@ use servo_geometry::{
 use servo_media::ServoMedia;
 use servo_media::player::context::GlContext;
 use servo_wakelock::DefaultWakeLockDelegate;
-use storage::new_storage_threads;
+use storage::{
+    new_container_storage_threads, new_ephemeral_container_storage_threads, new_storage_threads,
+};
 use storage_traits::StorageThreads;
 #[cfg(feature = "multiprocess")]
 use style::global_style_data::StyleThreadPool;
@@ -121,7 +124,7 @@ use crate::proxies::ConstellationProxy;
 use crate::responders::ServoErrorChannel;
 use crate::servo_delegate::{DefaultServoDelegate, ServoDelegate, ServoError};
 use crate::site_data_manager::{CookieOperationResponse, SiteDataManager};
-use crate::webview::{MINIMUM_WEBVIEW_SIZE, WebView, WebViewInner};
+use crate::webview::{MINIMUM_WEBVIEW_SIZE, WebView, WebViewHandle};
 use crate::webview_delegate::{
     AllowOrDenyRequest, AuthenticationRequest, BluetoothDeviceSelectionRequest, EmbedderControl,
     FilePicker, NavigationRequest, PermissionRequest, ProtocolHandlerRegistration,
@@ -285,7 +288,7 @@ struct ServoInner {
     /// as `Weak` references so that the embedding application can control their lifetime.
     /// When accessed, `Servo` will be reponsible for cleaning up the invalid `Weak`
     /// references.
-    webviews: RefCell<FxHashMap<WebViewId, Weak<RefCell<WebViewInner>>>>,
+    webviews: RefCell<FxHashMap<WebViewId, Weak<WebViewHandle>>>,
     servo_errors: ServoErrorChannel,
     /// For single-process Servo instances, this field controls the initialization
     /// and deinitialization of the JS Engine. Multiprocess Servo instances have their
@@ -1168,7 +1171,7 @@ impl Servo {
                 devtools_sender.clone(),
                 time_profiler_chan.clone(),
                 mem_profiler_chan.clone(),
-                net_embedder_proxy,
+                net_embedder_proxy.clone(),
                 opts.config_dir.clone(),
                 opts.certificate_path.clone(),
                 opts.ignore_certificate_errors,
@@ -1185,11 +1188,11 @@ impl Servo {
             embedder_to_constellation_receiver,
             &paint.borrow(),
             embedder_proxy,
+            net_embedder_proxy,
             constellation_embedder_proxy,
             paint_proxy,
             time_profiler_chan,
             mem_profiler_chan,
-            #[cfg(feature = "devtools")]
             devtools_sender,
             protocols,
             public_resource_threads.clone(),
@@ -1422,6 +1425,43 @@ impl Servo {
         &self.0.site_data_manager
     }
 
+    /// Clears all cookies, web storage, cache storage, service workers, HTTP cache, and on-disk
+    /// storage for the given isolated container identifier.
+    pub fn clear_container_data(&self, container_id: &str) {
+        if container_id.is_empty() ||
+            self.0.shutdown_state.get() != ShutdownState::NotShuttingDown
+        {
+            return;
+        }
+        self.0
+            .constellation_proxy
+            .send(EmbedderToConstellationMessage::ClearContainerData(
+                container_id.to_owned(),
+            ));
+    }
+
+    /// Returns a map from each active [`WebViewId`] to the OS process ID (PID) hosting its
+    /// top-level script event loop (for real `/proc/<pid>` RSS/PSS telemetry).
+    pub fn webview_process_pids(&self) -> HashMap<WebViewId, u32> {
+        if self.0.shutdown_state.get() != ShutdownState::NotShuttingDown ||
+            self.0.constellation_proxy.disconnected()
+        {
+            return HashMap::new();
+        }
+        let Some((sender, receiver)) = servo_base::generic_channel::channel() else {
+            return HashMap::new();
+        };
+        self.0
+            .constellation_proxy
+            .send(EmbedderToConstellationMessage::GetWebViewProcessPids(
+                sender,
+            ));
+        match receiver.recv() {
+            Ok(entries) => entries.into_iter().collect(),
+            Err(_) => HashMap::new(),
+        }
+    }
+
     pub fn notify_memory_pressure(&self, clear_http_cache: bool) {
         if self.0.shutdown_state.get() != ShutdownState::NotShuttingDown {
             return;
@@ -1462,7 +1502,7 @@ impl Servo {
 
     pub(crate) fn webviews_mut<'a>(
         &'a self,
-    ) -> RefMut<'a, FxHashMap<WebViewId, Weak<RefCell<WebViewInner>>>> {
+    ) -> RefMut<'a, FxHashMap<WebViewId, Weak<WebViewHandle>>> {
         self.0.webviews.borrow_mut()
     }
 
@@ -1545,13 +1585,12 @@ fn create_constellation(
     embedder_to_constellation_receiver: Receiver<EmbedderToConstellationMessage>,
     paint: &Paint,
     embedder_proxy: EmbedderProxy,
+    net_embedder_proxy: GenericEmbedderProxy<NetToEmbedderMsg>,
     constellation_to_embedder_proxy: GenericEmbedderProxy<ConstellationToEmbedderMsg>,
     paint_proxy: PaintProxy,
     time_profiler_chan: time::ProfilerChan,
     mem_profiler_chan: mem::ProfilerChan,
-    #[cfg(feature = "devtools")] devtools_sender: Option<
-        Sender<devtools_traits::DevtoolsControlMsg>,
-    >,
+    devtools_sender: Option<Sender<DevtoolsMessage>>,
     protocols: Arc<ProtocolRegistry>,
     public_resource_threads: ResourceThreads,
     private_resource_threads: ResourceThreads,
@@ -1576,6 +1615,55 @@ fn create_constellation(
         )
         .to_proxy(),
     );
+
+    let container_devtools_sender = devtools_sender.clone();
+    let container_time_profiler_chan = time_profiler_chan.clone();
+    let container_mem_profiler_chan = mem_profiler_chan.clone();
+    let container_protocols = protocols.clone();
+    let base_config_dir = opts.config_dir.clone();
+    let certificate_path = opts.certificate_path.clone();
+    let ignore_certificate_errors = opts.ignore_certificate_errors;
+    let temporary_storage = opts.temporary_storage;
+    let container_threads_factory: Box<
+        dyn Fn(&str) -> (ResourceThreads, StorageThreads) + Send,
+    > = Box::new(move |container_id: &str| {
+        let valid_id = (1..=64).contains(&container_id.len()) &&
+            container_id
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_');
+        let container_dir = if !temporary_storage && valid_id {
+            base_config_dir
+                .as_ref()
+                .map(|dir| dir.join("containers").join(container_id))
+        } else {
+            None
+        };
+        let label = if valid_id { container_id } else { "ephemeral" };
+        let resource_threads = new_container_resource_threads(
+            container_devtools_sender.clone(),
+            container_time_profiler_chan.clone(),
+            container_mem_profiler_chan.clone(),
+            net_embedder_proxy.clone(),
+            container_dir.clone(),
+            certificate_path.clone(),
+            ignore_certificate_errors,
+            container_protocols.clone(),
+            label,
+        );
+        let storage_label = format!("container-{label}");
+        let storage_threads = match container_dir {
+            Some(dir) => new_container_storage_threads(
+                container_mem_profiler_chan.clone(),
+                dir,
+                &storage_label,
+            ),
+            None => new_ephemeral_container_storage_threads(
+                container_mem_profiler_chan.clone(),
+                &storage_label,
+            ),
+        };
+        (resource_threads, storage_threads)
+    });
 
     let initial_state = InitialConstellationState {
         paint_proxy,
@@ -1604,6 +1692,7 @@ fn create_constellation(
         async_runtime,
         privileged_urls,
         wake_lock_provider,
+        container_threads_factory,
     };
 
     let layout_factory = Arc::new(LayoutFactoryImpl());

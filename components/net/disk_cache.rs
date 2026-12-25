@@ -183,6 +183,27 @@ impl DiskCache {
         }
     }
 
+    /// Creates a new [`DiskCache`] backed by `<config_dir>/http_cache.sqlite` for an isolated
+    /// persistent container partition (disabled for private or temporary-storage sessions).
+    pub(crate) fn new_with_config_dir(
+        cache_assignment: HttpCacheAssignment,
+        config_dir: Option<&std::path::Path>,
+    ) -> (Option<Arc<DiskCache>>, MemoryCacheLifecycle) {
+        if cache_assignment != HttpCacheAssignment::Public ||
+            servo_config::opts::get().temporary_storage
+        {
+            return (None, MemoryCacheLifecycle::empty());
+        }
+        let Some(dir) = config_dir else {
+            return (None, MemoryCacheLifecycle::empty());
+        };
+        let Ok(max_disk_cache_size) = pref!(network_http_disk_cache_size).try_into() else {
+            return (None, MemoryCacheLifecycle::empty());
+        };
+        let disk_cache_path = dir.join("http_cache.sqlite");
+        Self::new_with_path(cache_assignment, disk_cache_path, max_disk_cache_size)
+    }
+
     fn new_with_path(
         cache_assignment: HttpCacheAssignment,
         disk_cache_path: PathBuf,

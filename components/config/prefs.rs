@@ -332,6 +332,8 @@ pub struct Preferences {
     pub js_offthread_compilation_enabled: bool,
     pub js_shared_memory_enabled: bool,
     pub js_timers_minimum_duration: i64,
+    /// Minimum timer interval in milliseconds applied to background (throttled) documents.
+    pub js_timers_background_min_interval_ms: i64,
     pub js_wasm_baseline_enabled: bool,
     pub js_wasm_enabled: bool,
     pub js_wasm_ion_enabled: bool,
@@ -610,6 +612,7 @@ impl Preferences {
             js_offthread_compilation_enabled: true,
             js_shared_memory_enabled: false,
             js_timers_minimum_duration: 1000,
+            js_timers_background_min_interval_ms: 1000,
             js_wasm_baseline_enabled: true,
             js_wasm_enabled: true,
             js_wasm_ion_enabled: true,

@@ -402,6 +402,13 @@ pub struct Constellation<STF, SWF> {
     /// browsing.
     pub(crate) private_storage_threads: StorageThreads,
 
+    /// Lazily spawned isolated `(ResourceThreads, StorageThreads)` groups keyed by container ID.
+    containers: FxHashMap<String, (ResourceThreads, StorageThreads)>,
+
+    /// Factory provided by the embedding layer to spawn an isolated container's
+    /// `(ResourceThreads, StorageThreads)` on first use.
+    container_threads_factory: Box<dyn Fn(&str) -> (ResourceThreads, StorageThreads) + Send>,
+
     /// A channel for the constellation to send messages to the font
     /// cache thread.
     pub(crate) system_font_service: Arc<SystemFontServiceProxy>,
@@ -421,9 +428,8 @@ pub struct Constellation<STF, SWF> {
     #[cfg(feature = "bluetooth")]
     pub(crate) bluetooth_ipc_sender: GenericSender<BluetoothRequest>,
 
-    /// A map of origin to sender to a Service worker manager.
-    /// Maps `(is_private, origin)` to its ServiceWorker manager channel.
-    sw_managers: HashMap<(bool, ImmutableOrigin), GenericSender<ServiceWorkerMsg>>,
+    /// A map of `(is_private, container_id, origin)` to sender to a Service worker manager.
+    sw_managers: HashMap<(bool, Option<String>, ImmutableOrigin), GenericSender<ServiceWorkerMsg>>,
 
     /// A channel for the constellation to send messages to the
     /// time profiler thread.
@@ -619,6 +625,9 @@ pub struct InitialConstellationState {
 
     /// The wake lock provider for acquiring and releasing OS-level screen wake locks.
     pub wake_lock_provider: Box<dyn WakeLockDelegate>,
+
+    /// Factory for lazily creating isolated `(ResourceThreads, StorageThreads)` for a container ID.
+    pub container_threads_factory: Box<dyn Fn(&str) -> (ResourceThreads, StorageThreads) + Send>,
 }
 
 /// When we are exiting a pipeline, we can either force exiting or not. A normal exit
@@ -736,6 +745,8 @@ where
                     private_resource_threads: state.private_resource_threads,
                     public_storage_threads: state.public_storage_threads,
                     private_storage_threads: state.private_storage_threads,
+                    containers: Default::default(),
+                    container_threads_factory: state.container_threads_factory,
                     system_font_service: state.system_font_service,
                     sw_managers: Default::default(),
                     message_ports: Default::default(),
@@ -972,12 +983,272 @@ where
             .upgrade()
     }
 
+    fn is_valid_container_id(id: &str) -> bool {
+        (1..=64).contains(&id.len()) &&
+            id.bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+    }
+
+    fn normalize_container_id(is_private: bool, container_id: Option<String>) -> Option<String> {
+        if is_private {
+            None
+        } else {
+            container_id.filter(|id| Self::is_valid_container_id(id))
+        }
+    }
+
+    fn partition_for_pipeline(&self, pipeline_id: PipelineId) -> (bool, Option<String>) {
+        let Some(pipeline) = self.pipelines.get(&pipeline_id) else {
+            return (false, None);
+        };
+        if let Some(ctx) = self.browsing_contexts.get(&pipeline.browsing_context_id) {
+            return (
+                ctx.is_private,
+                if ctx.is_private {
+                    None
+                } else {
+                    ctx.container_id.clone()
+                },
+            );
+        }
+        self.webviews
+            .get(&pipeline.webview_id)
+            .map(|webview| webview.partition())
+            .unwrap_or((false, None))
+    }
+
+    pub(crate) fn resource_and_storage_threads_for(
+        &mut self,
+        is_private: bool,
+        container_id: Option<&str>,
+    ) -> (ResourceThreads, StorageThreads) {
+        if is_private {
+            return (
+                self.private_resource_threads.clone(),
+                self.private_storage_threads.clone(),
+            );
+        }
+        if let Some(cid) = container_id.filter(|id| Self::is_valid_container_id(id)) {
+            if let Some((resource_threads, storage_threads)) = self.containers.get(cid) {
+                return (resource_threads.clone(), storage_threads.clone());
+            }
+            let (resource_threads, storage_threads) = (self.container_threads_factory)(cid);
+            let result = (resource_threads.clone(), storage_threads.clone());
+            self.containers
+                .insert(cid.to_owned(), (resource_threads, storage_threads));
+            return result;
+        }
+        (
+            self.public_resource_threads.clone(),
+            self.public_storage_threads.clone(),
+        )
+    }
+
+    fn resource_threads_ref(
+        &self,
+        is_private: bool,
+        container_id: Option<&str>,
+    ) -> Option<&ResourceThreads> {
+        if is_private {
+            Some(&self.private_resource_threads)
+        } else if let Some(cid) = container_id {
+            self.containers.get(cid).map(|(res, _)| res)
+        } else {
+            Some(&self.public_resource_threads)
+        }
+    }
+
+    fn shutdown_container_threads(
+        resource_threads: ResourceThreads,
+        storage_threads: StorageThreads,
+    ) {
+        let (core_tx, core_rx) =
+            generic_channel::oneshot().expect("Failed to create oneshot channel!");
+        let (client_tx, client_rx) =
+            generic_channel::channel().expect("Failed to create generic channel!");
+        let (cache_tx, cache_rx) =
+            generic_channel::channel().expect("Failed to create generic channel!");
+        let (idb_tx, idb_rx) =
+            generic_channel::channel().expect("Failed to create generic channel!");
+        let (web_tx, web_rx) =
+            generic_channel::channel().expect("Failed to create generic channel!");
+
+        let core_sent = resource_threads
+            .send(net_traits::CoreResourceMsg::Exit(core_tx))
+            .is_ok();
+        let client_sent = generic_channel::GenericSend::send(
+            &storage_threads,
+            ClientStorageThreadMessage::Exit(client_tx),
+        )
+        .is_ok();
+        let cache_sent = generic_channel::GenericSend::send(
+            &storage_threads,
+            CacheStorageThreadMessage::Exit(cache_tx),
+        )
+        .is_ok();
+        let idb_sent = storage_threads
+            .send(IndexedDBThreadMsg::Sync(SyncOperation::Exit(idb_tx)))
+            .is_ok();
+        let web_sent = generic_channel::GenericSend::send(
+            &storage_threads,
+            WebStorageThreadMsg::Exit(web_tx),
+        )
+        .is_ok();
+
+        if core_sent && let Err(e) = core_rx.recv() {
+            warn!("Exit container resource thread failed ({e:?})");
+        }
+        if client_sent && let Err(e) = client_rx.recv() {
+            warn!("Exit container client storage thread failed ({e:?})");
+        }
+        if cache_sent && let Err(e) = cache_rx.recv() {
+            warn!("Exit container cache storage thread failed ({e:?})");
+        }
+        if idb_sent && let Err(e) = idb_rx.recv() {
+            warn!("Exit container indexeddb thread failed ({e:?})");
+        }
+        if web_sent && let Err(e) = web_rx.recv() {
+            warn!("Exit container web storage thread failed ({e:?})");
+        }
+    }
+
+    fn handle_clear_container_data(&mut self, container_id: String) {
+        if !Self::is_valid_container_id(&container_id) {
+            warn!("Ignoring ClearContainerData with invalid container_id '{container_id}'");
+            return;
+        }
+
+        let sw_keys: Vec<(bool, Option<String>, ImmutableOrigin)> = self
+            .sw_managers
+            .keys()
+            .filter(|(is_private, cid, _)| !*is_private && cid.as_deref() == Some(container_id.as_str()))
+            .cloned()
+            .collect();
+        for key in sw_keys {
+            if let Some(mgr) = self.sw_managers.remove(&key) {
+                let _ = mgr.send(ServiceWorkerMsg::Exit);
+            }
+            if let Some(threads) = self.resource_threads_ref(key.0, key.1.as_deref()) {
+                let _ = threads
+                    .core_thread
+                    .send(net_traits::CoreResourceMsg::RemoveNetworkMediator(key.2));
+            }
+        }
+
+        if let Some((resource_threads, storage_threads)) = self.containers.remove(&container_id) {
+            resource_threads.clear_cookies();
+            resource_threads.clear_cache();
+            storage_threads.clear_all_cache_storage();
+
+            let mut sites: FxHashSet<String> = FxHashSet::default();
+            for storage_type in [WebStorageType::Local, WebStorageType::Session] {
+                for origin in storage_threads.webstorage_origins(storage_type) {
+                    if let Ok(url) = ServoUrl::parse(&origin.name) {
+                        if let Some(domain) = registered_domain_name(&url) {
+                            sites.insert(domain.to_string());
+                        } else if let Some(host) = url.host_str() {
+                            sites.insert(host.to_owned());
+                        }
+                    }
+                }
+            }
+            if !sites.is_empty() {
+                let site_refs: Vec<&str> = sites.iter().map(String::as_str).collect();
+                storage_threads.clear_webstorage_for_sites(WebStorageType::Local, &site_refs);
+                storage_threads.clear_webstorage_for_sites(WebStorageType::Session, &site_refs);
+            }
+
+            Self::shutdown_container_threads(resource_threads, storage_threads);
+        }
+
+        if let Some(config_dir) = opts::get().config_dir.clone() {
+            let Ok(cfg_meta) = std::fs::symlink_metadata(&config_dir) else {
+                return;
+            };
+            if cfg_meta.file_type().is_symlink() || !cfg_meta.file_type().is_dir() {
+                return;
+            }
+            let containers_dir = config_dir.join("containers");
+            let Ok(containers_meta) = std::fs::symlink_metadata(&containers_dir) else {
+                return;
+            };
+            if containers_meta.file_type().is_symlink() || !containers_meta.file_type().is_dir() {
+                return;
+            }
+            let target_dir = containers_dir.join(&container_id);
+            if let Ok(target_meta) = std::fs::symlink_metadata(&target_dir) &&
+                !target_meta.file_type().is_symlink() &&
+                target_meta.file_type().is_dir()
+            {
+                if let Err(err) = std::fs::remove_dir_all(&target_dir) {
+                    warn!(
+                        "Failed to remove container storage directory {}: {err}",
+                        target_dir.display()
+                    );
+                }
+            }
+        }
+    }
+
+    fn handle_get_webview_process_pids(&self, sender: GenericSender<Vec<(WebViewId, u32)>>) {
+        let mut result = Vec::with_capacity(self.webviews.len());
+        #[cfg(feature = "multiprocess")]
+        let multiprocess = opts::get().multiprocess;
+        #[cfg(not(feature = "multiprocess"))]
+        let multiprocess = false;
+
+        let current_pid = process::id();
+        for (&webview_id, webview) in &self.webviews {
+            let top_pipeline_id = webview
+                .active_top_level_pipeline_id
+                .or_else(|| {
+                    self.browsing_contexts
+                        .get(&BrowsingContextId::from(webview_id))
+                        .map(|ctx| ctx.pipeline_id)
+                })
+                .or_else(|| {
+                    webview
+                        .pending_changes
+                        .iter()
+                        .rev()
+                        .find(|change| {
+                            change.browsing_context_id == BrowsingContextId::from(webview_id)
+                        })
+                        .map(|change| change.new_pipeline_id)
+                });
+
+            let pid = if multiprocess {
+                #[cfg(feature = "multiprocess")]
+                {
+                    top_pipeline_id
+                        .and_then(|pid| self.pipelines.get(&pid))
+                        .and_then(|pipeline| {
+                            self.process_manager
+                                .pid_for_event_loop(pipeline.event_loop.id())
+                        })
+                }
+                #[cfg(not(feature = "multiprocess"))]
+                {
+                    None
+                }
+            } else {
+                Some(current_pid)
+            };
+
+            if let Some(pid) = pid {
+                result.push((webview_id, pid));
+            }
+        }
+        let _ = sender.send(result);
+    }
+
     fn get_or_create_event_loop_for_new_pipeline(
         &mut self,
         webview_id: WebViewId,
         parent_pipeline_id: Option<PipelineId>,
         load_data: &LoadData,
         is_private: bool,
+        container_id: Option<&str>,
     ) -> Result<Rc<EventLoop>, SendError> {
         let registered_domain_name = if load_data
             .creation_sandboxing_flag_set
@@ -997,7 +1268,7 @@ where
             return Ok(event_loop);
         }
 
-        let event_loop = EventLoop::spawn(self, is_private)?;
+        let event_loop = EventLoop::spawn(self, is_private, container_id)?;
         if let Some(registered_domain_name) = registered_domain_name {
             self.set_event_loop(&event_loop, registered_domain_name, &webview_id);
         }
@@ -1020,6 +1291,7 @@ where
         // https://github.com/servo/ipc-channel/issues/138
         load_data: LoadData,
         is_private: bool,
+        container_id: Option<&str>,
         target_snapshot_params: TargetSnapshotParams,
         name: Option<String>,
     ) {
@@ -1041,6 +1313,7 @@ where
             parent_pipeline_id,
             &load_data,
             is_private,
+            container_id,
         ) {
             Ok(event_loop) => event_loop,
             Err(error) => return self.handle_send_error(new_pipeline_id, error),
@@ -1155,6 +1428,7 @@ where
         parent_pipeline_id: Option<PipelineId>,
         viewport_details: ViewportDetails,
         is_private: bool,
+        container_id: Option<String>,
         inherited_secure_context: Option<bool>,
         name: String,
         opener_disowned: bool,
@@ -1183,6 +1457,7 @@ where
             parent_pipeline_id,
             viewport_details,
             is_private,
+            container_id,
             inherited_secure_context,
             name,
             opener_disowned,
@@ -1636,6 +1911,12 @@ where
             EmbedderToConstellationMessage::ClearAllServiceWorkers => {
                 self.handle_clear_all_service_workers();
             },
+            EmbedderToConstellationMessage::ClearContainerData(container_id) => {
+                self.handle_clear_container_data(container_id);
+            },
+            EmbedderToConstellationMessage::GetWebViewProcessPids(sender) => {
+                self.handle_get_webview_process_pids(sender);
+            },
         }
     }
 
@@ -1818,10 +2099,13 @@ where
                 {
                     return warn!("Attempt to add broadcast router from an unexpected origin.");
                 }
+                let (is_private, container_id) = self.partition_for_pipeline(source_pipeline_id);
                 self.broadcast_channels.new_broadcast_channel_router(
                     router_id,
                     response_sender,
                     source_pipeline_id,
+                    is_private,
+                    container_id,
                     origin,
                 );
             },
@@ -1836,8 +2120,18 @@ where
                 {
                     return warn!("Attempt to add channel name from an unexpected origin.");
                 }
+                let (is_private, container_id) = self
+                    .broadcast_channels
+                    .router_partition(&router_id)
+                    .unwrap_or_else(|| self.partition_for_pipeline(source_pipeline_id));
                 self.broadcast_channels
-                    .new_broadcast_channel_name_in_router(router_id, channel_name, origin);
+                    .new_broadcast_channel_name_in_router(
+                        router_id,
+                        channel_name,
+                        is_private,
+                        container_id,
+                        origin,
+                    );
             },
             ScriptToConstellationMessage::RemoveBroadcastChannelNameInRouter(
                 router_id,
@@ -1861,8 +2155,18 @@ where
                     // Router was already cleaned up when the pipeline exited.
                     return;
                 }
+                let (is_private, container_id) = self
+                    .broadcast_channels
+                    .router_partition(&router_id)
+                    .unwrap_or_else(|| self.partition_for_pipeline(source_pipeline_id));
                 self.broadcast_channels
-                    .remove_broadcast_channel_name_in_router(router_id, channel_name, origin);
+                    .remove_broadcast_channel_name_in_router(
+                        router_id,
+                        channel_name,
+                        is_private,
+                        container_id,
+                        origin,
+                    );
             },
             ScriptToConstellationMessage::RemoveBroadcastChannelRouter(router_id, origin) => {
                 if self.pipelines.contains_key(&source_pipeline_id) {
@@ -1896,8 +2200,12 @@ where
                         "Attempt to schedule broadcast from an origin not matching the origin of the msg."
                     );
                 }
+                let (is_private, container_id) = self
+                    .broadcast_channels
+                    .router_partition(&router_id)
+                    .unwrap_or_else(|| self.partition_for_pipeline(source_pipeline_id));
                 self.broadcast_channels
-                    .schedule_broadcast(router_id, message);
+                    .schedule_broadcast(router_id, is_private, container_id, message);
             },
             ScriptToConstellationMessage::PipelineExited => {
                 self.handle_pipeline_exited(source_pipeline_id, PipelineExitSource::Constellation);
@@ -2216,12 +2524,11 @@ where
                 self.handle_serviceworker_algorithm(source_pipeline_id, algorithm);
             },
             ScriptToConstellationMessage::ForwardDOMMessage(msg_vec, scope_url) => {
-                let is_private = self
-                    .pipelines
-                    .get(&source_pipeline_id)
-                    .and_then(|p| self.browsing_contexts.get(&p.browsing_context_id))
-                    .is_some_and(|ctx| ctx.is_private);
-                if let Some(mgr) = self.sw_managers.get(&(is_private, scope_url.origin())) {
+                let (is_private, container_id) = self.partition_for_pipeline(source_pipeline_id);
+                if let Some(mgr) =
+                    self.sw_managers
+                        .get(&(is_private, container_id, scope_url.origin()))
+                {
                     let _ = mgr.send(ServiceWorkerMsg::ForwardDOMMessage(msg_vec, scope_url));
                 } else {
                     warn!("Unable to forward DOMMessage for postMessage call");
@@ -2897,19 +3204,15 @@ where
             );
         }
 
-        let is_private = self
-            .pipelines
-            .get(&pipeline_id)
-            .and_then(|p| self.browsing_contexts.get(&p.browsing_context_id))
-            .is_some_and(|ctx| ctx.is_private);
-        let resource_threads = if is_private {
-            self.private_resource_threads.clone()
-        } else {
-            self.public_resource_threads.clone()
-        };
+        let (is_private, container_id) = self.partition_for_pipeline(pipeline_id);
+        let (resource_threads, _) =
+            self.resource_and_storage_threads_for(is_private, container_id.as_deref());
 
         // This match is equivalent to Entry.or_insert_with but allows for early return.
-        let sw_manager = match self.sw_managers.entry((is_private, origin.clone())) {
+        let sw_manager = match self
+            .sw_managers
+            .entry((is_private, container_id, origin.clone()))
+        {
             Entry::Occupied(entry) => entry.into_mut(),
             Entry::Vacant(entry) => {
                 let (own_sender, receiver) =
@@ -2959,10 +3262,10 @@ where
         if sites.is_empty() {
             return;
         }
-        let matching_keys: Vec<(bool, ImmutableOrigin)> = self
+        let matching_keys: Vec<(bool, Option<String>, ImmutableOrigin)> = self
             .sw_managers
             .keys()
-            .filter(|(_, origin)| {
+            .filter(|(_, _, origin)| {
                 let Ok(url) = ServoUrl::parse(&origin.ascii_serialization()) else {
                     return false;
                 };
@@ -2981,28 +3284,23 @@ where
             if let Some(mgr) = self.sw_managers.remove(&key) {
                 let _ = mgr.send(ServiceWorkerMsg::Exit);
             }
-            let threads = if key.0 {
-                &self.private_resource_threads
-            } else {
-                &self.public_resource_threads
-            };
-            let _ = threads
-                .core_thread
-                .send(net_traits::CoreResourceMsg::RemoveNetworkMediator(key.1));
+            if let Some(threads) = self.resource_threads_ref(key.0, key.1.as_deref()) {
+                let _ = threads
+                    .core_thread
+                    .send(net_traits::CoreResourceMsg::RemoveNetworkMediator(key.2));
+            }
         }
     }
 
     fn handle_clear_all_service_workers(&mut self) {
-        for ((is_private, origin), mgr) in self.sw_managers.drain() {
+        let entries: Vec<_> = self.sw_managers.drain().collect();
+        for ((is_private, container_id, origin), mgr) in entries {
             let _ = mgr.send(ServiceWorkerMsg::Exit);
-            let threads = if is_private {
-                &self.private_resource_threads
-            } else {
-                &self.public_resource_threads
-            };
-            let _ = threads
-                .core_thread
-                .send(net_traits::CoreResourceMsg::RemoveNetworkMediator(origin));
+            if let Some(threads) = self.resource_threads_ref(is_private, container_id.as_deref()) {
+                let _ = threads
+                    .core_thread
+                    .send(net_traits::CoreResourceMsg::RemoveNetworkMediator(origin));
+            }
         }
     }
 
@@ -3028,6 +3326,8 @@ where
             );
         }
 
+        let source_partition = self.partition_for_pipeline(pipeline_id);
+
         let interested = match self
             .pipeline_interests
             .get(&ConstellationInterest::StorageEvent)
@@ -3039,7 +3339,10 @@ where
         .filter_map(|interested_id| self.pipelines.get(interested_id));
 
         for pipeline in interested {
-            if pipeline.id == pipeline_id || pipeline.url.origin() != origin {
+            if pipeline.id == pipeline_id ||
+                pipeline.url.origin() != origin ||
+                self.partition_for_pipeline(pipeline.id) != source_partition
+            {
                 continue;
             }
 
@@ -3398,6 +3701,12 @@ where
             warn!("Exit private web storage thread failed ({:?})", e);
         }
 
+        let containers: Vec<_> = self.containers.drain().collect();
+        for (cid, (resource_threads, storage_threads)) in containers {
+            debug!("Exiting isolated container threads for '{cid}'.");
+            Self::shutdown_container_threads(resource_threads, storage_threads);
+        }
+
         debug!("Exiting memory profiler.");
         self.mem_profiler_chan.send(mem::ProfilerMsg::Exit);
 
@@ -3534,6 +3843,7 @@ where
         let viewport_details = browsing_context.viewport_details;
         let pipeline_id = browsing_context.pipeline_id;
         let is_private = browsing_context.is_private;
+        let container_id = browsing_context.container_id.clone();
 
         let Some(pipeline) = self.pipelines.get(&pipeline_id) else {
             return warn!("failed pipeline is missing");
@@ -3570,8 +3880,8 @@ where
             ..old_load_data.clone()
         };
 
-        // Preserve the crashed browsing context's privacy isolation across crash recovery
-        // so a crashed private tab is never silently downgraded to public mode.
+        // Preserve the crashed browsing context's privacy and container isolation across crash recovery
+        // so a crashed private or containerized tab is never silently downgraded to public mode.
         self.new_pipeline(
             new_pipeline_id,
             browsing_context_id,
@@ -3581,6 +3891,7 @@ where
             viewport_details,
             new_load_data,
             is_private,
+            container_id.as_deref(),
             TargetSnapshotParams::default(),
             None,
         );
@@ -3812,8 +4123,10 @@ where
             viewport_details,
             user_content_manager_id,
             is_private,
+            container_id,
         }: NewWebViewDetails,
     ) {
+        let container_id = Self::normalize_container_id(is_private, container_id);
         let pipeline_id = PipelineId::new();
         let browsing_context_id = BrowsingContextId::from(webview_id);
         let load_data = LoadData::new_for_new_unrelated_webview(url);
@@ -3827,6 +4140,8 @@ where
             browsing_context_id,
             user_content_manager_id,
             false,
+            is_private,
+            container_id.clone(),
         );
         new_webview.add_pending_change(SessionHistoryChange {
             webview_id,
@@ -3836,6 +4151,7 @@ where
             new_browsing_context_info: Some(NewBrowsingContextInfo {
                 parent_pipeline_id: None,
                 is_private,
+                container_id: container_id.clone(),
                 inherited_secure_context: None,
                 name: String::new(),
                 opener_disowned: false,
@@ -3853,6 +4169,7 @@ where
             viewport_details,
             load_data,
             is_private,
+            container_id.as_deref(),
             TargetSnapshotParams::default(),
             None,
         );
@@ -4004,7 +4321,7 @@ where
             );
         }
 
-        let is_parent_private = {
+        let (is_parent_private, parent_container_id) = {
             let parent_browsing_context_id = match self.pipelines.get(&parent_pipeline_id) {
                 Some(pipeline) => pipeline.browsing_context_id,
                 None => {
@@ -4021,9 +4338,10 @@ where
                      iframe {browsing_context_id} in closed parent browsing context",
                 );
             };
-            ctx.is_private
+            (ctx.is_private, ctx.container_id.clone())
         };
         let is_private = is_private || is_parent_private;
+        let container_id = Self::normalize_container_id(is_private, parent_container_id);
 
         let Some(browsing_context) = self.browsing_contexts.get(&browsing_context_id) else {
             return warn!(
@@ -4097,6 +4415,7 @@ where
             browsing_context_size,
             load_info.load_data,
             is_private,
+            container_id.as_deref(),
             target_snapshot_params,
             name,
         );
@@ -4152,9 +4471,13 @@ where
                     );
                 },
             };
-        let (is_parent_private, is_parent_secure) =
+        let (is_parent_private, parent_container_id, is_parent_secure) =
             match self.browsing_contexts.get(&parent_browsing_context_id) {
-                Some(ctx) => (ctx.is_private, ctx.inherited_secure_context),
+                Some(ctx) => (
+                    ctx.is_private,
+                    ctx.container_id.clone(),
+                    ctx.inherited_secure_context,
+                ),
                 None => {
                     return warn!(
                         "{}: New iframe {} loaded in closed parent browsing context",
@@ -4168,6 +4491,7 @@ where
             .get(&webview_id)
             .map_or((true, false), |webview| (webview.hidden(), webview.muted()));
         let is_private = is_private || is_parent_private;
+        let container_id = Self::normalize_container_id(is_private, parent_container_id);
         let (effective_origin, is_sandboxed_opaque) = Pipeline::resolve_effective_origin(
             &load_info.load_data,
             Some(parent_pipeline_id),
@@ -4202,6 +4526,7 @@ where
                 new_browsing_context_info: Some(NewBrowsingContextInfo {
                     parent_pipeline_id: Some(parent_pipeline_id),
                     is_private,
+                    container_id,
                     inherited_secure_context: is_parent_secure,
                     name: name.unwrap_or_default(),
                     opener_disowned: false,
@@ -4257,6 +4582,7 @@ where
             viewport_details,
             user_content_manager_id,
             is_private: requested_private,
+            container_id: requested_container_id,
         } = match webview_id_receiver.recv() {
             Ok(Some(new_webview_details)) => new_webview_details,
             Ok(None) | Err(_) => {
@@ -4276,9 +4602,13 @@ where
                     );
                 },
             };
-        let (is_opener_private, is_opener_secure) =
+        let (is_opener_private, opener_container_id, is_opener_secure) =
             match self.browsing_contexts.get(&opener_browsing_context_id) {
-                Some(ctx) => (ctx.is_private, ctx.inherited_secure_context),
+                Some(ctx) => (
+                    ctx.is_private,
+                    ctx.container_id.clone(),
+                    ctx.inherited_secure_context,
+                ),
                 None => {
                     return warn!(
                         "{}: New auxiliary {} loaded in closed opener browsing context",
@@ -4286,6 +4616,11 @@ where
                     );
                 },
             };
+        let effective_private = is_opener_private || requested_private;
+        let effective_container_id = Self::normalize_container_id(
+            effective_private,
+            opener_container_id.or(requested_container_id),
+        );
         let new_pipeline_id = PipelineId::new();
         let (effective_origin, is_sandboxed_opaque) =
             Pipeline::resolve_effective_origin(&load_data, None, &self.pipelines);
@@ -4320,6 +4655,8 @@ where
             new_browsing_context_id,
             user_content_manager_id,
             true,
+            effective_private,
+            effective_container_id.clone(),
         );
 
         // Inherit the opener's theme, which is also what script does. This
@@ -4338,7 +4675,8 @@ where
             new_browsing_context_info: Some(NewBrowsingContextInfo {
                 // Auxiliary browsing contexts are always top-level.
                 parent_pipeline_id: None,
-                is_private: is_opener_private || requested_private,
+                is_private: effective_private,
+                container_id: effective_container_id,
                 inherited_secure_context: is_opener_secure,
                 name: String::new(),
                 opener_disowned: noopener,
@@ -4905,28 +5243,36 @@ where
                 return None;
             },
         };
-        let (viewport_details, pipeline_id, parent_pipeline_id, is_private, current_name, opener_disowned) =
-            match self.browsing_contexts.get(&browsing_context_id) {
-                Some(ctx) => (
-                    ctx.viewport_details,
-                    ctx.pipeline_id,
-                    ctx.parent_pipeline_id,
-                    ctx.is_private,
-                    ctx.name.clone(),
-                    ctx.opener_disowned,
-                ),
-                None => {
-                    // This should technically never happen (since `load_url` is
-                    // only called on existing browsing contexts), but we prefer to
-                    // avoid `expect`s or `unwrap`s in `Constellation` to ward
-                    // against future changes that might break things.
-                    warn!(
-                        "{}: Loaded url in closed {}",
-                        source_id, browsing_context_id,
-                    );
-                    return None;
-                },
-            };
+        let (
+            viewport_details,
+            pipeline_id,
+            parent_pipeline_id,
+            is_private,
+            container_id,
+            current_name,
+            opener_disowned,
+        ) = match self.browsing_contexts.get(&browsing_context_id) {
+            Some(ctx) => (
+                ctx.viewport_details,
+                ctx.pipeline_id,
+                ctx.parent_pipeline_id,
+                ctx.is_private,
+                ctx.container_id.clone(),
+                ctx.name.clone(),
+                ctx.opener_disowned,
+            ),
+            None => {
+                // This should technically never happen (since `load_url` is
+                // only called on existing browsing contexts), but we prefer to
+                // avoid `expect`s or `unwrap`s in `Constellation` to ward
+                // against future changes that might break things.
+                warn!(
+                    "{}: Loaded url in closed {}",
+                    source_id, browsing_context_id,
+                );
+                return None;
+            },
+        };
 
         #[cfg(feature = "devtools")]
         if let Some(ref chan) = self.devtools_sender {
@@ -5028,6 +5374,7 @@ where
                     viewport_details,
                     load_data,
                     is_private,
+                    container_id.as_deref(),
                     target_snapshot_params,
                     Some(frame_name),
                 );
@@ -5498,20 +5845,27 @@ where
                 load_data.history_navigation = true;
                 load_data.reload_navigation = false;
 
-                let (webview_id, old_pipeline_id, parent_pipeline_id, viewport_details, is_private) =
-                    match self.browsing_contexts.get(&browsing_context_id) {
-                        Some(ctx) => (
-                            ctx.webview_id,
-                            ctx.pipeline_id,
-                            ctx.parent_pipeline_id,
-                            ctx.viewport_details,
-                            ctx.is_private,
-                        ),
-                        None => {
-                            warn!("No browsing context to traverse!");
-                            return None;
-                        },
-                    };
+                let (
+                    webview_id,
+                    old_pipeline_id,
+                    parent_pipeline_id,
+                    viewport_details,
+                    is_private,
+                    container_id,
+                ) = match self.browsing_contexts.get(&browsing_context_id) {
+                    Some(ctx) => (
+                        ctx.webview_id,
+                        ctx.pipeline_id,
+                        ctx.parent_pipeline_id,
+                        ctx.viewport_details,
+                        ctx.is_private,
+                        ctx.container_id.clone(),
+                    ),
+                    None => {
+                        warn!("No browsing context to traverse!");
+                        return None;
+                    },
+                };
                 let opener = match self.pipelines.get(&old_pipeline_id) {
                     Some(pipeline) => pipeline.opener,
                     None => None,
@@ -5526,6 +5880,7 @@ where
                     viewport_details,
                     load_data.clone(),
                     is_private,
+                    container_id.as_deref(),
                     // TODO(jdm): We need to store the original target snapshot params
                     // with the pipeline when it's created, so we can support reloading
                     // a discarded document properly.
@@ -6401,6 +6756,7 @@ where
                     new_context_info.parent_pipeline_id,
                     change.viewport_details,
                     new_context_info.is_private,
+                    new_context_info.container_id,
                     new_context_info.inherited_secure_context,
                     new_context_info.name,
                     new_context_info.opener_disowned,

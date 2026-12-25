@@ -714,6 +714,31 @@ impl HttpCache {
         }
     }
 
+    /// Create a new [`HttpCache`] with [`HttpCacheAssignment`] storing its persistent disk cache
+    /// inside `<config_dir>/http_cache.sqlite` when `config_dir` is `Some`.
+    pub fn new_with_config_dir(
+        assignment: HttpCacheAssignment,
+        config_dir: Option<&std::path::Path>,
+    ) -> Self {
+        let size = pref!(network_http_cache_size)
+            .try_into()
+            .expect("http_cache_size needs to fit into u64");
+        let (disk_cache, lifecycle) = DiskCache::new_with_config_dir(assignment, config_dir);
+        let memory_cache = Cache::with(
+            size,
+            size as u64,
+            UnitWeighter,
+            DefaultHashBuilder::default(),
+            lifecycle,
+        );
+
+        Self {
+            entries: memory_cache,
+            disk_cache,
+            no_vary_search_index: StdArc::new(ParkingLotRwLock::new(HashMap::new())),
+        }
+    }
+
     #[expect(clippy::len_without_is_empty)]
     /// The number of entries in the memory cache. This does not say anything about the disk cache.
     pub fn len(&self) -> usize {

@@ -89,6 +89,8 @@ mod from_embedder {
                 Self::SetNetworkOnlineState(..) => target!("SetNetworkOnlineState"),
                 Self::ClearServiceWorkersForSites(..) => target!("ClearServiceWorkersForSites"),
                 Self::ClearAllServiceWorkers => target!("ClearAllServiceWorkers"),
+                Self::ClearContainerData(..) => target!("ClearContainerData"),
+                Self::GetWebViewProcessPids(..) => target!("GetWebViewProcessPids"),
             }
         }
     }

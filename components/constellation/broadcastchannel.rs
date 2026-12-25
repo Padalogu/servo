@@ -16,29 +16,39 @@ pub(crate) struct BroadcastChannels {
     /// A map of broadcast routers to their Generic sender.
     routers: FxHashMap<BroadcastChannelRouterId, GenericCallback<BroadcastChannelMsg>>,
 
-    /// Owning `(PipelineId, ImmutableOrigin)` for each registered router, used to authorize
-    /// teardown messages that race with pipeline exit and to clean up routers when a pipeline
-    /// or content process exits abruptly.
-    router_owners: FxHashMap<BroadcastChannelRouterId, (PipelineId, ImmutableOrigin)>,
+    /// Owning `(PipelineId, is_private, container_id, ImmutableOrigin)` for each registered router,
+    /// used to authorize teardown messages that race with pipeline exit, enforce partition
+    /// isolation, and clean up routers when a pipeline or content process exits abruptly.
+    router_owners:
+        FxHashMap<BroadcastChannelRouterId, (PipelineId, bool, Option<String>, ImmutableOrigin)>,
 
-    /// A map of origin to a map of channel name to a list of relevant routers.
-    channels: HashMap<ImmutableOrigin, HashMap<String, Vec<BroadcastChannelRouterId>>>,
+    /// A map of `(is_private, container_id, origin)` to a map of channel name to a list of
+    /// relevant routers. Partitioning by `(is_private, container_id)` ensures BroadcastChannel
+    /// messages never cross between public, private, or distinct container sessions.
+    channels: HashMap<
+        (bool, Option<String>, ImmutableOrigin),
+        HashMap<String, Vec<BroadcastChannelRouterId>>,
+    >,
 }
 
 impl BroadcastChannels {
-    /// Add a new broadcast router owned by `pipeline_id` and `origin`.
+    /// Add a new broadcast router owned by `pipeline_id`, `(is_private, container_id)`, and `origin`.
     #[servo_tracing::instrument(skip_all)]
     pub fn new_broadcast_channel_router(
         &mut self,
         router_id: BroadcastChannelRouterId,
         broadcast_callback: GenericCallback<BroadcastChannelMsg>,
         pipeline_id: PipelineId,
+        is_private: bool,
+        container_id: Option<String>,
         origin: ImmutableOrigin,
     ) {
         if self.routers.insert(router_id, broadcast_callback).is_some() {
             warn!("Multiple attempts to add BroadcastChannel router.");
         }
-        self.router_owners.insert(router_id, (pipeline_id, origin));
+        let container_id = if is_private { None } else { container_id };
+        self.router_owners
+            .insert(router_id, (pipeline_id, is_private, container_id, origin));
     }
 
     /// Returns `true` if `router_id` is currently owned by `(pipeline_id, origin)`.
@@ -50,9 +60,16 @@ impl BroadcastChannels {
     ) -> bool {
         self.router_owners
             .get(router_id)
-            .is_some_and(|(owner_pipeline, owner_origin)| {
+            .is_some_and(|(owner_pipeline, _, _, owner_origin)| {
                 *owner_pipeline == pipeline_id && owner_origin == origin
             })
+    }
+
+    /// Returns the `(is_private, container_id)` partition recorded for `router_id`, if registered.
+    pub fn router_partition(&self, router_id: &BroadcastChannelRouterId) -> Option<(bool, Option<String>)> {
+        self.router_owners
+            .get(router_id)
+            .map(|(_, is_private, container_id, _)| (*is_private, container_id.clone()))
     }
 
     /// Returns `true` if `router_id` is currently registered.
@@ -84,7 +101,7 @@ impl BroadcastChannels {
         let router_ids: Vec<BroadcastChannelRouterId> = self
             .router_owners
             .iter()
-            .filter_map(|(router_id, (owner_pipeline, _))| {
+            .filter_map(|(router_id, (owner_pipeline, _, _, _))| {
                 (*owner_pipeline == pipeline_id).then_some(*router_id)
             })
             .collect();
@@ -99,9 +116,15 @@ impl BroadcastChannels {
         &mut self,
         router_id: BroadcastChannelRouterId,
         channel_name: String,
+        is_private: bool,
+        container_id: Option<String>,
         origin: ImmutableOrigin,
     ) {
-        let channels = self.channels.entry(origin).or_default();
+        let container_id = if is_private { None } else { container_id };
+        let channels = self
+            .channels
+            .entry((is_private, container_id, origin))
+            .or_default();
         let routers = channels.entry(channel_name).or_default();
         if !routers.contains(&router_id) {
             routers.push(router_id);
@@ -114,16 +137,20 @@ impl BroadcastChannels {
         &mut self,
         router_id: BroadcastChannelRouterId,
         channel_name: String,
+        is_private: bool,
+        container_id: Option<String>,
         origin: ImmutableOrigin,
     ) {
-        let remove_origin = if let Some(channels) = self.channels.get_mut(&origin) {
+        let container_id = if is_private { None } else { container_id };
+        let key = (is_private, container_id, origin);
+        let remove_origin = if let Some(channels) = self.channels.get_mut(&key) {
             let is_empty = if let Some(routers) = channels.get_mut(&channel_name) {
                 routers.retain(|router| router != &router_id);
                 routers.is_empty()
             } else {
                 debug!(
                     "BroadcastChannel {:?} at {:?} already removed for router {:?}",
-                    channel_name, origin, router_id
+                    channel_name, key.2, router_id
                 );
                 return;
             };
@@ -134,23 +161,28 @@ impl BroadcastChannels {
         } else {
             debug!(
                 "Attempt to remove a channel name for an origin without channels {:?}",
-                origin
+                key.2
             );
             false
         };
         if remove_origin {
-            self.channels.remove(&origin);
+            self.channels.remove(&key);
         }
     }
 
-    /// Broadcast a message via routers in various event-loops.
+    /// Broadcast a message via routers in various event-loops within the same
+    /// `(is_private, container_id, origin)` partition.
     #[servo_tracing::instrument(skip_all)]
     pub fn schedule_broadcast(
         &self,
         router_id: BroadcastChannelRouterId,
+        is_private: bool,
+        container_id: Option<String>,
         message: BroadcastChannelMsg,
     ) {
-        if let Some(channels) = self.channels.get(&message.origin) {
+        let container_id = if is_private { None } else { container_id };
+        let key = (is_private, container_id, message.origin.clone());
+        if let Some(channels) = self.channels.get(&key) {
             let routers = match channels.get(&message.channel_name) {
                 Some(routers) => routers,
                 None => return debug!("Broadcast to channel name without active routers."),

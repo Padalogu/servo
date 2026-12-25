@@ -146,6 +146,147 @@ pub fn new_resource_threads(
     )
 }
 
+/// Ensures an isolated container storage directory exists with restrictive `0o700` permissions
+/// on Unix and rejects symlinks.
+fn ensure_container_dir_secure(dir: &Path) -> io::Result<()> {
+    #[cfg(unix)]
+    {
+        use std::fs::{DirBuilder, Permissions};
+        use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
+
+        if let Some(parent) = dir.parent() &&
+            !parent.as_os_str().is_empty()
+        {
+            match std::fs::symlink_metadata(parent) {
+                Ok(meta) => {
+                    if meta.file_type().is_symlink() || !meta.file_type().is_dir() {
+                        return Err(io::Error::new(
+                            io::ErrorKind::InvalidInput,
+                            "container parent directory must be a real directory and not a symlink",
+                        ));
+                    }
+                },
+                Err(err) if err.kind() == io::ErrorKind::NotFound => {
+                    DirBuilder::new()
+                        .recursive(true)
+                        .mode(0o700)
+                        .create(parent)?;
+                },
+                Err(err) => return Err(err),
+            }
+        }
+
+        match std::fs::symlink_metadata(dir) {
+            Ok(meta) => {
+                if meta.file_type().is_symlink() || !meta.file_type().is_dir() {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidInput,
+                        "container directory must be a real directory and not a symlink",
+                    ));
+                }
+            },
+            Err(err) if err.kind() == io::ErrorKind::NotFound => {
+                DirBuilder::new().recursive(true).mode(0o700).create(dir)?;
+            },
+            Err(err) => return Err(err),
+        }
+
+        let meta = std::fs::symlink_metadata(dir)?;
+        if meta.file_type().is_symlink() || !meta.file_type().is_dir() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "container directory must be a real directory and not a symlink",
+            ));
+        }
+        std::fs::set_permissions(dir, Permissions::from_mode(0o700))?;
+    }
+    #[cfg(not(unix))]
+    {
+        std::fs::create_dir_all(dir)?;
+    }
+    Ok(())
+}
+
+/// Creates an isolated [`ResourceThreads`] instance for a Rovelo Multi-Account Container,
+/// reusing the existing shared async runtime (never calling `init_async_runtime()` again)
+/// and partitioning `cookie_jar.json`, `auth_cache.json`, `hsts_list.json`, and `DiskCache`
+/// inside `container_dir` (`<config_dir>/containers/<container_id>/`).
+#[expect(clippy::too_many_arguments)]
+pub fn new_container_resource_threads(
+    devtools_sender: Option<crossbeam_channel::Sender<DevtoolsMessage>>,
+    time_profiler_chan: ProfilerChan,
+    mem_profiler_chan: MemProfilerChan,
+    embedder_proxy: GenericEmbedderProxy<NetToEmbedderMsg>,
+    container_dir: Option<PathBuf>,
+    certificate_path: Option<String>,
+    ignore_certificate_errors: bool,
+    protocols: Arc<ProtocolRegistry>,
+    label: &str,
+) -> ResourceThreads {
+    let ca_certificates = certificate_path
+        .and_then(|path| {
+            Some(CACertificates::Override(
+                load_root_cert_store_from_file(path).ok()?,
+            ))
+        })
+        .unwrap_or_default();
+
+    let cookie_version = SharedCookieVersion::new();
+    let (container_setup_chan, container_setup_port) = generic_channel::channel().unwrap();
+    let (report_chan, report_port) = generic_channel::channel().unwrap();
+    let (revoke_sender, revoke_receiver) = generic_channel::channel().unwrap();
+    let (refresh_sender, refresh_receiver) = generic_channel::channel().unwrap();
+
+    let blob_token_communicator = Arc::new(Mutex::new(BlobTokenCommunicator {
+        revoke_sender,
+        refresh_token_sender: refresh_sender,
+    }));
+    let label_owned = label.to_owned();
+    let cookie_version_for_thread = cookie_version.clone();
+    thread::Builder::new()
+        .name(format!("ResourceManager-c-{label_owned}"))
+        .spawn(move || {
+            let resource_manager = CoreResourceManager::new(
+                devtools_sender,
+                time_profiler_chan,
+                embedder_proxy.clone(),
+                ca_certificates.clone(),
+                ignore_certificate_errors,
+                blob_token_communicator,
+            );
+
+            let mut channel_manager = ResourceChannelManager {
+                resource_manager,
+                config_dir: container_dir,
+                ca_certificates,
+                ignore_certificate_errors,
+                cancellation_listeners: Default::default(),
+            };
+
+            let reporter_name = format!("network-cache-reporter-container-{label_owned}");
+            mem_profiler_chan.run_with_memory_reporting(
+                || {
+                    channel_manager.start_container(
+                        container_setup_port,
+                        report_port,
+                        revoke_receiver,
+                        refresh_receiver,
+                        protocols,
+                        embedder_proxy,
+                        cookie_version_for_thread,
+                        &label_owned,
+                    )
+                },
+                reporter_name,
+                report_chan,
+                CoreResourceMsg::CollectMemoryReport,
+            );
+        })
+        .expect("Container resource thread spawning failed");
+
+    ResourceThreads::new_with_cookie_version(container_setup_chan, cookie_version)
+}
+
 /// Create a CoreResourceThread
 #[expect(clippy::too_many_arguments)]
 pub fn new_core_resource_thread(
@@ -287,6 +428,7 @@ fn create_http_states(
         host_gates: Default::default(),
         config_dir: config_dir.map(Path::to_path_buf),
         cookie_persist_scheduled: Default::default(),
+        persist_disabled: Default::default(),
         cookie_listeners: Default::default(),
         sw_managers: Default::default(),
     };
@@ -310,11 +452,70 @@ fn create_http_states(
         host_gates: Default::default(),
         config_dir: None,
         cookie_persist_scheduled: Default::default(),
+        persist_disabled: Default::default(),
         cookie_listeners: Default::default(),
         sw_managers: Default::default(),
     };
 
     (Arc::new(http_state), Arc::new(private_http_state), public_preconnect)
+}
+
+/// Creates a single isolated [`HttpState`] backed by `container_dir` (if persistent).
+fn create_container_http_state(
+    container_dir: Option<&Path>,
+    ca_certificates: CACertificates<'static>,
+    ignore_certificate_errors: bool,
+    embedder_proxy: GenericEmbedderProxy<NetToEmbedderMsg>,
+    cookie_version: SharedCookieVersion,
+) -> (Arc<HttpState>, PreconnectHandle) {
+    let mut hsts_list = HstsList::default();
+    let mut auth_cache = AuthCache::default();
+    let mut cookie_jar = CookieStorage::new(150);
+    let effective_dir = container_dir.and_then(|dir| match ensure_container_dir_secure(dir) {
+        Ok(()) => Some(dir),
+        Err(err) => {
+            warn!(
+                "Failed to prepare isolated container directory {}: {err}",
+                dir.display()
+            );
+            None
+        },
+    });
+    if let Some(dir) = effective_dir {
+        servo_base::read_json_from_file(&mut auth_cache, dir, "auth_cache.json");
+        servo_base::read_json_from_file(&mut hsts_list, dir, "hsts_list.json");
+        servo_base::read_json_from_file(&mut cookie_jar, dir, "cookie_jar.json");
+        if cookie_jar.remove_oversized_cookies() {
+            servo_base::write_json_to_file(&cookie_jar, dir, "cookie_jar.json");
+        }
+    }
+
+    let override_manager = CertificateErrorOverrideManager::new();
+    let (client, preconnect) = create_http_client_with_preconnect(create_tls_config(
+        ca_certificates,
+        ignore_certificate_errors,
+        override_manager.clone(),
+    ));
+    let http_state = HttpState {
+        hsts_list: RwLock::new(hsts_list),
+        cookie_jar: RwLock::new(cookie_jar),
+        cookie_version,
+        auth_cache: RwLock::new(auth_cache),
+        cors_cache: RwLock::new(CorsCache::default()),
+        history_states: RwLock::new(FxHashMap::default()),
+        http_cache: HttpCache::new_with_config_dir(HttpCacheAssignment::Public, effective_dir),
+        client,
+        override_manager,
+        embedder_proxy,
+        host_gates: Default::default(),
+        config_dir: effective_dir.map(Path::to_path_buf),
+        cookie_persist_scheduled: Default::default(),
+        persist_disabled: Default::default(),
+        cookie_listeners: Default::default(),
+        sw_managers: Default::default(),
+    };
+
+    (Arc::new(http_state), preconnect)
 }
 
 impl ResourceChannelManager {
@@ -405,6 +606,95 @@ impl ResourceChannelManager {
                                 group,
                                 is_private,
                                 preconnect,
+                                Arc::clone(&protocols),
+                            ) {
+                                return;
+                            }
+                        }
+                    },
+                }
+            }
+        }
+    }
+
+    #[expect(clippy::too_many_arguments)]
+    fn start_container(
+        &mut self,
+        container_receiver: GenericReceiver<CoreResourceMsg>,
+        memory_reporter: GenericReceiver<CoreResourceMsg>,
+        revoke_receiver: GenericReceiver<CoreResourceMsg>,
+        refresh_receiver: GenericReceiver<CoreResourceMsg>,
+        protocols: Arc<ProtocolRegistry>,
+        embedder_proxy: GenericEmbedderProxy<NetToEmbedderMsg>,
+        cookie_version: SharedCookieVersion,
+        label: &str,
+    ) {
+        let (container_http_state, container_preconnect) = create_container_http_state(
+            self.config_dir.as_deref(),
+            self.ca_certificates.clone(),
+            self.ignore_certificate_errors,
+            embedder_proxy,
+            cookie_version,
+        );
+        self.config_dir = container_http_state.config_dir.clone();
+
+        let mut rx_set = GenericReceiverSet::new();
+        let container_id = rx_set.add(container_receiver);
+        let reporter_id = rx_set.add(memory_reporter);
+        let revoker_id = rx_set.add(revoke_receiver);
+        let refresh_id = rx_set.add(refresh_receiver);
+        let mut selector = rx_set.selector();
+        let report_prefix = format!("container-{label}");
+
+        loop {
+            for received in selector.select().into_iter() {
+                match received {
+                    GenericSelectionResult::ChannelClosed(_) => continue,
+                    GenericSelectionResult::Error(error) => {
+                        log::error!("Found container selection error: {error}")
+                    },
+                    GenericSelectionResult::MessageReceived(id, msg) => {
+                        if id == revoker_id {
+                            let CoreResourceMsg::RevokeTokenForFile(revocation_request) = msg
+                            else {
+                                log::error!("Blob revocation channel received unexpected message");
+                                continue;
+                            };
+                            self.resource_manager.filemanager.invalidate_token(
+                                &FileTokenCheck::Required(revocation_request.token),
+                                &revocation_request.blob_id,
+                            )
+                        } else if id == refresh_id {
+                            let CoreResourceMsg::RefreshTokenForFile(refresh_request) = msg else {
+                                log::error!("Blob revocation channel received unexpected message");
+                                continue;
+                            };
+                            let FileTokenCheck::Required(refreshed_token) = self
+                                .resource_manager
+                                .filemanager
+                                .get_token_for_file(&refresh_request.blob_id, true)
+                            else {
+                                unreachable!();
+                            };
+                            let _ = refresh_request.new_token_sender.send(refreshed_token);
+                        } else if id == reporter_id {
+                            if let CoreResourceMsg::CollectMemoryReport(report_chan) = msg {
+                                perform_memory_report(|ops| {
+                                    let reports =
+                                        container_http_state.memory_reports(&report_prefix, ops);
+                                    report_chan.send(ProcessReports::new(reports));
+                                });
+                                continue;
+                            } else {
+                                log::error!("memory reporter should only send CollectMemoryReport");
+                            }
+                        } else {
+                            assert_eq!(id, container_id);
+                            if !self.process_msg(
+                                msg,
+                                &container_http_state,
+                                false,
+                                Some(&container_preconnect),
                                 Arc::clone(&protocols),
                             ) {
                                 return;
@@ -924,6 +1214,9 @@ impl ResourceChannelManager {
                     servo_base::write_json_to_file(&*hsts, config_dir, "hsts_list.json");
                 }
                 http_state.persist_cookie_jar_now();
+                http_state
+                    .persist_disabled
+                    .store(true, std::sync::atomic::Ordering::Release);
                 self.resource_manager.exit();
 
                 let _ = sender.send(());

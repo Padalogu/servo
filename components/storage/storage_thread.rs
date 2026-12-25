@@ -66,3 +66,18 @@ pub fn new_storage_threads(
 
     (private_storage_threads, public_storage_threads)
 }
+
+pub fn new_container_storage_threads(
+    mem_profiler_chan: MemProfilerChan,
+    container_dir: PathBuf,
+    label: &str,
+) -> StorageThreads {
+    new_storage_thread_group(mem_profiler_chan, Some(container_dir), false, label)
+}
+
+pub fn new_ephemeral_container_storage_threads(
+    mem_profiler_chan: MemProfilerChan,
+    label: &str,
+) -> StorageThreads {
+    new_storage_thread_group(mem_profiler_chan, None, true, label)
+}

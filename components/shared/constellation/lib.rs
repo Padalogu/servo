@@ -31,7 +31,7 @@ use profile_traits::mem::MemoryReportResult;
 use rustc_hash::FxHashMap;
 use serde::{Deserialize, Serialize};
 use servo_base::cross_process_instant::CrossProcessInstant;
-use servo_base::generic_channel::GenericCallback;
+use servo_base::generic_channel::{GenericCallback, GenericSender};
 use servo_base::id::{
     ContainerTimingID, LCPCandidateID, MessagePortId, PipelineId, ScriptEventLoopId, WebViewId,
 };
@@ -139,6 +139,11 @@ pub enum EmbedderToConstellationMessage {
     ClearServiceWorkersForSites(Vec<String>),
     /// Terminate and unregister all active ServiceWorkers.
     ClearAllServiceWorkers,
+    /// Clear all cookies, web storage, cache storage, service workers, HTTP cache, and on-disk
+    /// data for the given Rovelo Container identifier.
+    ClearContainerData(String),
+    /// Query the OS process ID (PID) hosting each active `WebView`'s top-level event loop.
+    GetWebViewProcessPids(GenericSender<Vec<(WebViewId, u32)>>),
 }
 
 pub enum UserContentManagerAction {

@@ -81,8 +81,13 @@ pub(crate) const MINIMUM_WEBVIEW_SIZE: Size2D<i32, DevicePixel> = Size2D::new(1,
 /// instance when repainting a window due to damage, an application may simply perform the final two
 /// steps and Servo will repaint even without first calling the
 /// [`WebViewDelegate::notify_new_frame_ready`] method.
+pub(crate) struct WebViewHandle {
+    inner: RefCell<WebViewInner>,
+    container_id: Option<String>,
+}
+
 #[derive(Clone)]
-pub struct WebView(Rc<RefCell<WebViewInner>>);
+pub struct WebView(Rc<WebViewHandle>);
 
 impl PartialEq for WebView {
     fn eq(&self, other: &Self) -> bool {
@@ -163,40 +168,48 @@ impl WebView {
             .register_rendering_context(builder.rendering_context.clone());
 
         let id = WebViewId::new(painter_id);
-        let webview = Self(Rc::new(RefCell::new(WebViewInner {
-            id,
-            servo: servo.clone(),
-            rendering_context: builder.rendering_context,
-            delegate: builder.delegate,
-            clipboard_delegate: builder
-                .clipboard_delegate
-                .unwrap_or_else(|| Rc::new(DefaultClipboardDelegate)),
-            #[cfg(feature = "gamepad")]
-            gamepad_delegate: builder
-                .gamepad_delegate
-                .unwrap_or_else(|| Rc::new(DefaultGamepadDelegate)),
-            geolocation_delegate: builder
-                .geolocation_delegate
-                .unwrap_or_else(|| Rc::new(DefaultGeolocationDelegate)),
-            accesskit_tree_id: None,
-            grafted_accesskit_tree_id: None,
-            grafted_accesskit_tree_epoch: None,
-            accessibility_viewport_changed: Cell::new(false),
-            hidpi_scale_factor: builder.hidpi_scale_factor,
-            load_status: LoadStatus::Started,
-            status_text: None,
-            page_title: None,
-            favicon: None,
-            focused: true,
-            muted: false,
-            frozen: false,
-            animating: false,
-            cursor: Cursor::Pointer,
-            back_forward_list: Default::default(),
-            back_forward_list_index: 0,
-            user_content_manager: builder.user_content_manager.clone(),
-            is_private: builder.is_private,
-        })));
+        let container_id = if builder.is_private {
+            None
+        } else {
+            builder.container_id.filter(|id| !id.is_empty())
+        };
+        let webview = Self(Rc::new(WebViewHandle {
+            container_id: container_id.clone(),
+            inner: RefCell::new(WebViewInner {
+                id,
+                servo: servo.clone(),
+                rendering_context: builder.rendering_context,
+                delegate: builder.delegate,
+                clipboard_delegate: builder
+                    .clipboard_delegate
+                    .unwrap_or_else(|| Rc::new(DefaultClipboardDelegate)),
+                #[cfg(feature = "gamepad")]
+                gamepad_delegate: builder
+                    .gamepad_delegate
+                    .unwrap_or_else(|| Rc::new(DefaultGamepadDelegate)),
+                geolocation_delegate: builder
+                    .geolocation_delegate
+                    .unwrap_or_else(|| Rc::new(DefaultGeolocationDelegate)),
+                accesskit_tree_id: None,
+                grafted_accesskit_tree_id: None,
+                grafted_accesskit_tree_epoch: None,
+                accessibility_viewport_changed: Cell::new(false),
+                hidpi_scale_factor: builder.hidpi_scale_factor,
+                load_status: LoadStatus::Started,
+                status_text: None,
+                page_title: None,
+                favicon: None,
+                focused: true,
+                muted: false,
+                frozen: false,
+                animating: false,
+                cursor: Cursor::Pointer,
+                back_forward_list: Default::default(),
+                back_forward_list_index: 0,
+                user_content_manager: builder.user_content_manager.clone(),
+                is_private: builder.is_private,
+            }),
+        }));
 
         let viewport_details = webview.viewport_details();
         servo.paint().add_webview(
@@ -221,6 +234,7 @@ impl WebView {
             viewport_details,
             user_content_manager_id,
             is_private: builder.is_private,
+            container_id,
         };
 
         // There are two possibilities here. Either the WebView is a new toplevel
@@ -251,15 +265,15 @@ impl WebView {
     }
 
     fn inner(&self) -> Ref<'_, WebViewInner> {
-        self.0.borrow()
+        self.0.inner.borrow()
     }
 
     fn inner_mut(&self) -> RefMut<'_, WebViewInner> {
-        self.0.borrow_mut()
+        self.0.inner.borrow_mut()
     }
 
     fn servo(&self) -> Servo {
-        self.0.borrow().servo.clone()
+        self.0.inner.borrow().servo.clone()
     }
 
     pub(crate) fn request_create_new(
@@ -291,11 +305,11 @@ impl WebView {
         }
     }
 
-    pub(crate) fn from_weak_handle(inner: &Weak<RefCell<WebViewInner>>) -> Option<Self> {
+    pub(crate) fn from_weak_handle(inner: &Weak<WebViewHandle>) -> Option<Self> {
         inner.upgrade().map(WebView)
     }
 
-    pub(crate) fn weak_handle(&self) -> Weak<RefCell<WebViewInner>> {
+    pub(crate) fn weak_handle(&self) -> Weak<WebViewHandle> {
         Rc::downgrade(&self.0)
     }
 
@@ -307,6 +321,11 @@ impl WebView {
     /// Returns `true` if this [`WebView`] was created in isolated private browsing mode.
     pub fn is_private(&self) -> bool {
         self.inner().is_private
+    }
+
+    /// Returns the isolated container identifier for this [`WebView`], if any.
+    pub fn container_id(&self) -> Option<&str> {
+        self.0.container_id.as_deref()
     }
 
     /// Get the [`ClipboardDelegate`] associated with this [`WebView`].
@@ -1124,7 +1143,7 @@ impl WebView {
 /// renderer, without having the Servo renderer depend on the embedding layer.
 struct ServoRendererWebView {
     id: WebViewId,
-    weak_handle: Weak<RefCell<WebViewInner>>,
+    weak_handle: Weak<WebViewHandle>,
 }
 
 impl WebViewTrait for ServoRendererWebView {
@@ -1164,6 +1183,7 @@ pub struct WebViewBuilder {
     gamepad_delegate: Option<Rc<dyn GamepadDelegate>>,
     geolocation_delegate: Option<Rc<dyn GeolocationDelegate>>,
     is_private: bool,
+    container_id: Option<String>,
 }
 
 impl WebViewBuilder {
@@ -1185,6 +1205,7 @@ impl WebViewBuilder {
             gamepad_delegate: None,
             geolocation_delegate: None,
             is_private: false,
+            container_id: None,
         }
     }
 
@@ -1256,6 +1277,13 @@ impl WebViewBuilder {
     /// Configure whether this [`WebView`] runs in isolated private browsing mode.
     pub fn is_private(mut self, is_private: bool) -> Self {
         self.is_private = is_private;
+        self
+    }
+
+    /// Configure an optional isolated container partition identifier for this [`WebView`].
+    /// Ignored when `is_private` is `true`.
+    pub fn container_id(mut self, container_id: Option<String>) -> Self {
+        self.container_id = container_id;
         self
     }
 

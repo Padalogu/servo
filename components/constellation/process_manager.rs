@@ -198,6 +198,13 @@ impl ProcessManager {
         self.processes.push((process, receiver, event_loop_id));
     }
 
+    /// Returns the OS process ID (PID) hosting `id`, if a live content process owns that event loop.
+    pub fn pid_for_event_loop(&self, id: ScriptEventLoopId) -> Option<u32> {
+        self.processes.iter().find_map(|(process, _, event_loop_id)| {
+            (*event_loop_id == Some(id)).then(|| process.pid())
+        })
+    }
+
     pub fn register<'a>(&'a self, select: &mut Select<'a>) {
         for (_, receiver, _) in &self.processes {
             select.recv(receiver);

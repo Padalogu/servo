@@ -24,6 +24,9 @@ pub struct NewBrowsingContextInfo {
     /// Whether this browsing context is in private browsing mode.
     pub is_private: bool,
 
+    /// Optional isolated container partition identifier (ignored when `is_private` is `true`).
+    pub container_id: Option<String>,
+
     /// Whether this browsing context inherits a secure context.
     pub inherited_secure_context: Option<bool>,
 
@@ -52,6 +55,9 @@ pub struct BrowsingContext {
 
     /// Whether this browsing context is in private browsing mode.
     pub is_private: bool,
+
+    /// Optional isolated container partition identifier (ignored when `is_private` is `true`).
+    pub container_id: Option<String>,
 
     /// Whether this browsing context inherits a secure context.
     pub inherited_secure_context: Option<bool>,
@@ -85,6 +91,7 @@ impl BrowsingContext {
         parent_pipeline_id: Option<PipelineId>,
         viewport_details: ViewportDetails,
         is_private: bool,
+        container_id: Option<String>,
         inherited_secure_context: Option<bool>,
         name: String,
         opener_disowned: bool,
@@ -96,6 +103,7 @@ impl BrowsingContext {
             webview_id,
             viewport_details,
             is_private,
+            container_id: if is_private { None } else { container_id },
             inherited_secure_context,
             name,
             opener_disowned,

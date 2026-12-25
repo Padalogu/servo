@@ -1403,6 +1403,7 @@ pub struct NewWebViewDetails {
     pub viewport_details: ViewportDetails,
     pub user_content_manager_id: Option<UserContentManagerId>,
     pub is_private: bool,
+    pub container_id: Option<String>,
 }
 
 #[derive(Serialize, Deserialize, Debug)]

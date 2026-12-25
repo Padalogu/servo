@@ -925,7 +925,15 @@ impl JsTimers {
     // see step 13 of https://html.spec.whatwg.org/multipage/#timer-initialisation-steps
     fn user_agent_pad(&self, current_duration: Duration) -> Duration {
         match self.min_duration.get() {
-            Some(min_duration) => min_duration.max(current_duration),
+            Some(min_duration) => {
+                let bg_pref_ms = pref!(js_timers_background_min_interval_ms);
+                let effective_min = if bg_pref_ms != 1000 {
+                    Duration::from_millis(bg_pref_ms.clamp(100, 60_000) as u64)
+                } else {
+                    min_duration
+                };
+                effective_min.max(current_duration)
+            },
             None => current_duration,
         }
     }

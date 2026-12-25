@@ -302,6 +302,7 @@ pub struct HttpState {
     pub host_gates: Mutex<FxHashMap<String, StdArc<HostRequestGate>>>,
     pub config_dir: Option<std::path::PathBuf>,
     pub cookie_persist_scheduled: AtomicBool,
+    pub persist_disabled: AtomicBool,
     pub cookie_listeners:
         RwLock<FxHashMap<CookieStoreId, (ServoUrl, GenericCallback<CookieAsyncResponse>)>>,
     pub sw_managers: RwLock<FxHashMap<ImmutableOrigin, GenericSender<CustomResponseMediator>>>,
@@ -337,6 +338,9 @@ impl HttpState {
         }
     }
     pub fn persist_cookie_jar_now(&self) {
+        if self.persist_disabled.load(Ordering::Acquire) {
+            return;
+        }
         let Some(ref config_dir) = self.config_dir else {
             return;
         };
@@ -345,7 +349,7 @@ impl HttpState {
     }
 
     pub fn schedule_cookie_jar_persist(self: &StdArc<Self>) {
-        if self.config_dir.is_none() {
+        if self.config_dir.is_none() || self.persist_disabled.load(Ordering::Acquire) {
             return;
         }
         if self

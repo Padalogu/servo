@@ -122,6 +122,12 @@ pub(crate) struct ConstellationWebView {
 
     /// Whether this `WebView` was created as an auxiliary browsing context.
     is_auxiliary: bool,
+
+    /// Whether this `WebView` runs in private browsing mode.
+    is_private: bool,
+
+    /// Optional isolated container partition identifier (always `None` when `is_private` is `true`).
+    container_id: Option<String>,
 }
 
 impl ConstellationWebView {
@@ -131,6 +137,8 @@ impl ConstellationWebView {
         focused_browsing_context_id: BrowsingContextId,
         user_content_manager_id: Option<UserContentManagerId>,
         is_auxiliary: bool,
+        is_private: bool,
+        container_id: Option<String>,
     ) -> Self {
         Self {
             webview_id,
@@ -155,6 +163,16 @@ impl ConstellationWebView {
             screenshot_readiness_requests: Default::default(),
             next_screenshot_readiness_generation: 1,
             is_auxiliary,
+            is_private,
+            container_id: if is_private { None } else { container_id },
+        }
+    }
+
+    pub(crate) fn partition(&self) -> (bool, Option<String>) {
+        if self.is_private {
+            (true, None)
+        } else {
+            (false, self.container_id.clone())
         }
     }
 
