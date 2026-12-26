@@ -954,7 +954,7 @@ impl Animation {
                     let mut matched_idx = None;
                     for (idx, anim) in set.animations.iter().enumerate() {
                         if anim.state == StyleAnimationState::Canceled
-                            || anim.name.as_ref() != binding.name
+                            || AsRef::<str>::as_ref(&anim.name) != binding.name
                         {
                             continue;
                         }
@@ -967,7 +967,7 @@ impl Animation {
                     if matched_idx.is_none() && was_js_canceled && !wants_canceled {
                         matched_idx = set.animations.iter().position(|anim| {
                             anim.state == StyleAnimationState::Canceled
-                                && anim.name.as_ref() == binding.name
+                                && AsRef::<str>::as_ref(&anim.name) == binding.name
                         });
                     }
                     if let Some(anim) = matched_idx.and_then(|idx| set.animations.get_mut(idx)) {

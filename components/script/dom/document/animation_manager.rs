@@ -92,7 +92,7 @@ fn is_css_animation_tracked(
     name: &Atom,
     occ: u64,
 ) -> bool {
-    let name_str = name.as_ref();
+    let name_str: &str = name.as_ref();
     tracked_css.iter().any(|tracked| {
         !tracked.is_transition
             && tracked.node == key.node
@@ -773,7 +773,7 @@ impl AnimationManager {
                         !tracked.is_transition
                             && tracked.node == key.node
                             && tracked.pseudo_element == key.pseudo_element
-                            && tracked.name == animation.name.as_ref()
+                            && tracked.name == AsRef::<str>::as_ref(&animation.name)
                     })
                 {
                     self.add_animation_event(
