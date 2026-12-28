@@ -7,7 +7,10 @@ use std::collections::{HashMap, VecDeque};
 use std::rc::Rc;
 
 use embedder_traits::user_contents::UserContentManagerId;
-use embedder_traits::{InputEvent, MouseLeftViewportEvent, Theme, ViewportDetails};
+use embedder_traits::{
+    FileDragDropAction, FileDragDropEvent, InputEvent, MouseLeftViewportEvent, Theme,
+    ViewportDetails,
+};
 use euclid::{Point2D, Size2D};
 use log::{debug, warn};
 use paint_api::{PaintMessage, PaintProxy};
@@ -260,7 +263,14 @@ impl ConstellationWebView {
 
         // If there's no hit test, send the event to either the hovered or focused browsing context,
         // depending on the event type.
-        let browsing_context_id = if matches!(event.event.event, InputEvent::MouseLeftViewport(_)) {
+        let browsing_context_id = if matches!(
+            event.event.event,
+            InputEvent::MouseLeftViewport(_) |
+                InputEvent::FileDragDrop(FileDragDropEvent {
+                    action: FileDragDropAction::Cancel,
+                    ..
+                })
+        ) {
             self.hovered_browsing_context_id
                 .unwrap_or(self.focused_browsing_context_id)
         } else {
@@ -334,6 +344,12 @@ impl ConstellationWebView {
                 .as_ref()
                 .expect("MouseMove events should always have hit tests.")
                 .point_in_viewport;
+        } else if let InputEvent::FileDragDrop(FileDragDropEvent {
+            action: FileDragDropAction::Hover { .. },
+            ..
+        }) = &event.event.event
+        {
+            self.hovered_browsing_context_id = Some(pipeline.browsing_context_id);
         }
 
         let _ = pipeline

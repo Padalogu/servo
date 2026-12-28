@@ -104,6 +104,7 @@ mod from_embedder {
             }
             match self.event {
                 InputEvent::EditingAction(..) => target_variant!("EditingAction"),
+                InputEvent::FileDragDrop(..) => target_variant!("FileDragDrop"),
                 #[cfg(feature = "gamepad")]
                 InputEvent::Gamepad(..) => target_variant!("Gamepad"),
                 InputEvent::Ime(..) => target_variant!("Ime"),

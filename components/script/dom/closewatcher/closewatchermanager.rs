@@ -5,7 +5,7 @@
 use std::cell::{Cell, Ref, RefMut};
 use std::rc::Rc;
 
-use js::context::NoGC;
+use js::context::{JSContext, NoGC};
 use script_bindings::cell::DomRefCell;
 
 use crate::dom::internalclosewatcher::InternalCloseWatcher;
@@ -57,5 +57,40 @@ impl CloseWatcherManager {
 
     pub(crate) fn set_next_user_interaction_allows_a_new_group(&self, value: bool) {
         self.next_user_interaction_allows_a_new_group.set(value);
+    }
+
+    /// <https://html.spec.whatwg.org/multipage/#process-close-watchers>
+    pub(crate) fn process_close_watchers(&self, cx: &mut JSContext) -> bool {
+        let mut processed_a_close_watcher = false;
+        let target_group = self
+            .groups
+            .borrow()
+            .iter()
+            .rev()
+            .find(|group| {
+                group
+                    .iter()
+                    .any(|watcher| watcher.is_active() && watcher.get_enabled_state())
+            })
+            .cloned();
+
+        if let Some(group) = target_group {
+            for close_watcher in group.into_iter().rev() {
+                if !close_watcher.is_active() || !close_watcher.get_enabled_state() {
+                    continue;
+                }
+                processed_a_close_watcher = true;
+                if !close_watcher.request_to_close(cx, true) {
+                    break;
+                }
+            }
+        }
+
+        if self.allowed_number_of_groups.get() > 1 {
+            self.allowed_number_of_groups
+                .update(|allowed| allowed.saturating_sub(1));
+        }
+
+        processed_a_close_watcher
     }
 }

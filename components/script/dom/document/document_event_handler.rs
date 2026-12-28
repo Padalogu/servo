@@ -3,13 +3,15 @@
  * file, You can obtain one at https://mozilla.org/MPL/2.0/. */
 
 use std::array::from_ref;
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
 use std::f64::consts::PI;
 use std::mem;
+use std::rc::Rc;
 use std::time::{Duration, Instant};
 
 use embedder_traits::{
-    Cursor, EmbedderMsg, ImeEvent, InputEvent, InputEventId, InputEventOutcome, InputEventResult,
+    Cursor, DroppedFileData, EmbedderMsg, FileDragDropAction, FileDragDropEvent, ImeEvent,
+    InputEvent, InputEventId, InputEventOutcome, InputEventResult,
     KeyboardEvent as EmbedderKeyboardEvent, MouseButton, MouseButtonAction, MouseButtonEvent,
     MouseLeftViewportEvent, MouseMoveEvent, TouchEvent as EmbedderTouchEvent, TouchEventType,
     TouchId, TouchPointerType, UntrustedNodeAddress, WheelEvent as EmbedderWheelEvent,
@@ -79,10 +81,12 @@ use crate::dom::pointerevent::{PointerEvent, PointerId};
 #[cfg(feature = "gamepad")]
 use crate::dom::types::GlobalScope;
 use crate::dom::types::{
-    CompositionEvent, Element, Event, EventTarget, HTMLAnchorElement, HTMLAreaElement, HTMLElement,
-    HTMLLabelElement, MouseEvent, Touch, TouchEvent, TouchList, WheelEvent, Window,
+    CompositionEvent, DataTransfer, DragEvent, Element, Event, EventTarget, HTMLAnchorElement,
+    HTMLAreaElement, HTMLElement, HTMLLabelElement, MouseEvent, Touch, TouchEvent, TouchList,
+    WheelEvent, Window,
 };
 use crate::dom::window::scrolling_box::{ScrollAxisState, ScrollRequirement, ScrollingBoxAxis};
+use crate::drag::drag_data_store::{DragDataStore, Kind, Mode};
 use crate::drag::drag_gesture::DragGesture;
 use crate::navigation::navigate;
 use crate::realms::enter_auto_realm;
@@ -259,6 +263,11 @@ pub(crate) struct DocumentEventHandler {
     /// The current drag gesture, if one exists. Events that affect this drag
     /// gesture will be forwarded to it.
     drag_gesture: DomRefCell<Option<DragGesture>>,
+    /// The element currently targeted by an active native OS file drag-and-drop operation.
+    current_file_drag_target: MutNullableDom<Element>,
+    /// Whether the most recent `dragenter`/`dragover` on `current_file_drag_target` was canceled
+    /// (allowing `drop` per WHATWG HTML drag-and-drop processing model).
+    file_drag_drop_accepted: Cell<bool>,
 }
 
 impl DocumentEventHandler {
@@ -286,6 +295,8 @@ impl DocumentEventHandler {
             pending_pointer_capture: Default::default(),
             pointer_capture_target: Default::default(),
             drag_gesture: Default::default(),
+            current_file_drag_target: Default::default(),
+            file_drag_drop_accepted: Cell::new(false),
         }
     }
 
@@ -439,6 +450,9 @@ impl DocumentEventHandler {
                         .dom_anchor(&document);
                     let editing_context = document.editing_context(cx.no_gc(), &focused_node);
                     document.handle_clipboard_action(cx, &editing_context, clipboard_action)
+                },
+                InputEvent::FileDragDrop(ref file_drag_event) => {
+                    self.handle_file_drag_drop_event(cx, file_drag_event, &event)
                 },
             };
 
@@ -1974,6 +1988,296 @@ impl DocumentEventHandler {
         dom_event.flags().into()
     }
 
+    fn build_file_drag_data_transfer(
+        &self,
+        cx: &mut JSContext,
+        mode: Mode,
+        files: Option<&[DroppedFileData]>,
+        protected_file_count: usize,
+    ) -> DomRoot<DataTransfer> {
+        let mut store = DragDataStore::new();
+        store.set_mode(mode);
+        if let Some(files) = files {
+            for file in files {
+                let _ = store.add(Kind::File {
+                    bytes: file.bytes.clone(),
+                    name: DOMString::from(file.name.clone()),
+                    type_: file.mime_type.clone(),
+                });
+            }
+        } else {
+            let count = protected_file_count.max(1);
+            for _ in 0..count {
+                let _ = store.add(Kind::File {
+                    bytes: Vec::new(),
+                    name: DOMString::new(),
+                    type_: String::new(),
+                });
+            }
+        }
+        DataTransfer::new(cx, &self.window, Rc::new(RefCell::new(Some(store))))
+    }
+
+    #[expect(clippy::too_many_arguments)]
+    fn fire_file_drag_event(
+        &self,
+        cx: &mut JSContext,
+        event_type: Atom,
+        cancelable: EventCancelable,
+        target: &Element,
+        related_target: Option<&EventTarget>,
+        hit_test_result: Option<&HitTestResult>,
+        input_event: &ConstellationInputEvent,
+        data_transfer: &DataTransfer,
+    ) -> bool {
+        let (client_point, page_point) = if let Some(hit) = hit_test_result {
+            (
+                hit.point_in_frame.to_i32(),
+                hit.point_relative_to_initial_containing_block.to_i32(),
+            )
+        } else {
+            (Point2D::zero(), Point2D::zero())
+        };
+        let drag_event = DragEvent::new(
+            cx,
+            &self.window,
+            event_type,
+            EventBubbles::Bubbles,
+            cancelable,
+            Some(&self.window),
+            0,
+            client_point,
+            client_point,
+            page_point,
+            input_event.active_keyboard_modifiers,
+            MouseButton::Primary,
+            input_event.pressed_mouse_buttons,
+            related_target,
+            None,
+            Some(data_transfer),
+        );
+        let event = drag_event.upcast::<Event>();
+        event.set_trusted(true);
+        event.set_composed(true);
+        // Returns `true` if `preventDefault()` was NOT called, `false` if canceled.
+        event.dispatch(cx, target.upcast::<EventTarget>(), false)
+    }
+
+    fn resolve_file_drag_target(
+        &self,
+        input_event: &ConstellationInputEvent,
+    ) -> Option<(DomRoot<Element>, HitTestResult)> {
+        let hit_test_result = self
+            .window
+            .hit_test_from_input_event(HitTestFlags::empty(), input_event)?;
+        let target = hit_test_result
+            .node
+            .inclusive_ancestors(ShadowIncluding::Yes)
+            .find_map(DomRoot::downcast::<Element>)
+            .or_else(|| {
+                let doc = self.window.Document();
+                doc.GetBody()
+                    .map(|b| DomRoot::from_ref(b.upcast::<Element>()))
+                    .or_else(|| doc.GetDocumentElement())
+            })?;
+        Some((target, hit_test_result))
+    }
+
+    /// Handles native OS file drag-and-drop events (`dragenter`, `dragover`, `dragleave`, `drop`)
+    /// per <https://html.spec.whatwg.org/multipage/dnd.html#drag-and-drop-processing-model>.
+    fn handle_file_drag_drop_event(
+        &self,
+        cx: &mut JSContext,
+        file_drag_event: &FileDragDropEvent,
+        input_event: &ConstellationInputEvent,
+    ) -> InputEventResult {
+        match &file_drag_event.action {
+            FileDragDropAction::Cancel => {
+                let prev = self.current_file_drag_target.get();
+                self.current_file_drag_target.set(None);
+                self.file_drag_drop_accepted.set(false);
+                if let Some(prev_target) = prev {
+                    let dt = self.build_file_drag_data_transfer(cx, Mode::Protected, None, 1);
+                    self.fire_file_drag_event(
+                        cx,
+                        Atom::from("dragleave"),
+                        EventCancelable::NotCancelable,
+                        &prev_target,
+                        None,
+                        None,
+                        input_event,
+                        &dt,
+                    );
+                }
+                InputEventResult::Consumed
+            },
+            FileDragDropAction::Hover { file_count } => {
+                let file_count = *file_count;
+                let Some((target, hit_test_result)) = self.resolve_file_drag_target(input_event)
+                else {
+                    return InputEventResult::default();
+                };
+                let prev = self.current_file_drag_target.get();
+                let target_changed = prev.as_deref() != Some(&*target);
+                let mut enter_canceled = false;
+
+                if target_changed {
+                    let enter_dt =
+                        self.build_file_drag_data_transfer(cx, Mode::Protected, None, file_count);
+                    let enter_not_canceled = self.fire_file_drag_event(
+                        cx,
+                        Atom::from("dragenter"),
+                        EventCancelable::Cancelable,
+                        &target,
+                        prev.as_deref().map(Castable::upcast),
+                        Some(&hit_test_result),
+                        input_event,
+                        &enter_dt,
+                    );
+                    enter_canceled = !enter_not_canceled;
+
+                    if let Some(prev_target) = prev.as_deref() {
+                        let leave_dt = self.build_file_drag_data_transfer(
+                            cx,
+                            Mode::Protected,
+                            None,
+                            file_count,
+                        );
+                        self.fire_file_drag_event(
+                            cx,
+                            Atom::from("dragleave"),
+                            EventCancelable::NotCancelable,
+                            prev_target,
+                            Some(target.upcast()),
+                            Some(&hit_test_result),
+                            input_event,
+                            &leave_dt,
+                        );
+                    }
+                    self.current_file_drag_target.set(Some(&target));
+                }
+
+                let over_dt =
+                    self.build_file_drag_data_transfer(cx, Mode::Protected, None, file_count);
+                let over_not_canceled = self.fire_file_drag_event(
+                    cx,
+                    Atom::from("dragover"),
+                    EventCancelable::Cancelable,
+                    &target,
+                    None,
+                    Some(&hit_test_result),
+                    input_event,
+                    &over_dt,
+                );
+                let accepted = enter_canceled || !over_not_canceled;
+                self.file_drag_drop_accepted.set(accepted);
+
+                if accepted {
+                    InputEventResult::Consumed | InputEventResult::DefaultPrevented
+                } else {
+                    InputEventResult::Consumed
+                }
+            },
+            FileDragDropAction::Drop { files } => {
+                let resolved = self.resolve_file_drag_target(input_event);
+                let prev = self.current_file_drag_target.get();
+                let mut accepted = self.file_drag_drop_accepted.get();
+
+                let Some((target, hit_test_result)) = resolved else {
+                    self.current_file_drag_target.set(None);
+                    self.file_drag_drop_accepted.set(false);
+                    return InputEventResult::default();
+                };
+
+                // If Drop arrived directly without a prior Hover on this target, fire
+                // dragenter + dragover first so dropzone listeners can cancel dragover.
+                if prev.as_deref() != Some(&*target) {
+                    let count = files.len().max(1);
+                    let enter_dt =
+                        self.build_file_drag_data_transfer(cx, Mode::Protected, None, count);
+                    let enter_not_canceled = self.fire_file_drag_event(
+                        cx,
+                        Atom::from("dragenter"),
+                        EventCancelable::Cancelable,
+                        &target,
+                        prev.as_deref().map(Castable::upcast),
+                        Some(&hit_test_result),
+                        input_event,
+                        &enter_dt,
+                    );
+                    if let Some(prev_target) = prev.as_deref() {
+                        let leave_dt =
+                            self.build_file_drag_data_transfer(cx, Mode::Protected, None, count);
+                        self.fire_file_drag_event(
+                            cx,
+                            Atom::from("dragleave"),
+                            EventCancelable::NotCancelable,
+                            prev_target,
+                            Some(target.upcast()),
+                            Some(&hit_test_result),
+                            input_event,
+                            &leave_dt,
+                        );
+                    }
+                    let over_dt =
+                        self.build_file_drag_data_transfer(cx, Mode::Protected, None, count);
+                    let over_not_canceled = self.fire_file_drag_event(
+                        cx,
+                        Atom::from("dragover"),
+                        EventCancelable::Cancelable,
+                        &target,
+                        None,
+                        Some(&hit_test_result),
+                        input_event,
+                        &over_dt,
+                    );
+                    accepted = !enter_not_canceled || !over_not_canceled;
+                }
+
+                self.current_file_drag_target.set(None);
+                self.file_drag_drop_accepted.set(false);
+
+                if accepted {
+                    let drop_dt =
+                        self.build_file_drag_data_transfer(cx, Mode::ReadOnly, Some(files), 0);
+                    let drop_not_canceled = self.fire_file_drag_event(
+                        cx,
+                        Atom::from("drop"),
+                        EventCancelable::Cancelable,
+                        &target,
+                        None,
+                        Some(&hit_test_result),
+                        input_event,
+                        &drop_dt,
+                    );
+                    if !drop_not_canceled {
+                        InputEventResult::Consumed | InputEventResult::DefaultPrevented
+                    } else {
+                        InputEventResult::Consumed
+                    }
+                } else {
+                    let leave_dt = self.build_file_drag_data_transfer(
+                        cx,
+                        Mode::Protected,
+                        None,
+                        files.len().max(1),
+                    );
+                    self.fire_file_drag_event(
+                        cx,
+                        Atom::from("dragleave"),
+                        EventCancelable::NotCancelable,
+                        &target,
+                        None,
+                        Some(&hit_test_result),
+                        input_event,
+                        &leave_dt,
+                    );
+                    InputEventResult::Consumed
+                }
+            },
+        }
+    }
+
     #[cfg(feature = "gamepad")]
     fn handle_gamepad_event(&self, gamepad_event: EmbedderGamepadEvent) {
         match gamepad_event {
@@ -2310,6 +2614,9 @@ impl DocumentEventHandler {
             Key::Named(NamedKey::Escape) => {
                 if let Some(popover) = document.topmost_auto_popover() {
                     let _ = popover.hide_popover(cx, true, true, false);
+                    return input_event_result | InputEventResult::Consumed;
+                }
+                if self.window.close_watcher_manager().process_close_watchers(cx) {
                     return input_event_result | InputEventResult::Consumed;
                 }
                 return input_event_result;

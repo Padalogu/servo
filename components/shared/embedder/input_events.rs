@@ -52,6 +52,7 @@ pub struct InputEventOutcome {
 #[derive(Clone, Debug, Deserialize, MallocSizeOf, Serialize)]
 pub enum InputEvent {
     EditingAction(ClipboardAction),
+    FileDragDrop(FileDragDropEvent),
     #[cfg(feature = "gamepad")]
     Gamepad(GamepadEvent),
     Ime(ImeEvent),
@@ -130,10 +131,37 @@ pub enum EditingAction {
     StartComposition,
 }
 
+/// A validated OS file payload delivered during a native [`FileDragDropAction::Drop`].
+#[derive(Clone, Debug, Deserialize, MallocSizeOf, PartialEq, Serialize)]
+pub struct DroppedFileData {
+    pub name: String,
+    pub mime_type: String,
+    pub bytes: Vec<u8>,
+}
+
+/// Phase of a native OS file drag-and-drop sequence forwarded from the embedder.
+#[derive(Clone, Debug, Deserialize, MallocSizeOf, PartialEq, Serialize)]
+pub enum FileDragDropAction {
+    /// OS files are hovering over `point` (file contents withheld; `DataTransfer` is `Protected`).
+    Hover { file_count: usize },
+    /// OS file drag left the window or was cancelled (`dragleave` on last target).
+    Cancel,
+    /// OS files were dropped at `point` (`DataTransfer` is `ReadOnly` with `Kind::File` items).
+    Drop { files: Vec<DroppedFileData> },
+}
+
+/// Native OS file drag-and-drop event forwarded from the embedder into Servo.
+#[derive(Clone, Debug, Deserialize, MallocSizeOf, PartialEq, Serialize)]
+pub struct FileDragDropEvent {
+    pub action: FileDragDropAction,
+    pub point: Option<WebViewPoint>,
+}
+
 impl InputEvent {
     pub fn point(&self) -> Option<WebViewPoint> {
         match self {
             InputEvent::EditingAction(..) => None,
+            InputEvent::FileDragDrop(event) => event.point,
             #[cfg(feature = "gamepad")]
             InputEvent::Gamepad(..) => None,
             InputEvent::Ime(..) => None,
