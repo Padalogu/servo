@@ -3,6 +3,7 @@
  * file, You can obtain one at https://mozilla.org/MPL/2.0/. */
 
 use std::cell::RefCell;
+use std::cmp::Ordering;
 use std::rc::Rc;
 
 use embedder_traits::{
@@ -17,19 +18,32 @@ use keyboard_types::{
 use layout_api::{QueryMsg, SegmentGranularity};
 use script_bindings::codegen::GenericBindings::DocumentBinding::DocumentMethods;
 use script_bindings::codegen::GenericBindings::EventBinding::EventMethods;
+use script_bindings::codegen::GenericBindings::HTMLElementBinding::HTMLElementMethods;
+use script_bindings::codegen::GenericBindings::NodeBinding::NodeMethods;
 use script_bindings::codegen::GenericBindings::SelectionBinding::SelectionMethods;
 use script_bindings::codegen::GenericBindings::UIEventBinding::UIEventMethods as _;
 use script_bindings::dom::UnrootedDom;
 use script_bindings::inheritance::Castable;
+use script_bindings::refcounted::Trusted;
 use script_bindings::root::DomRoot;
 use script_bindings::str::DOMString;
 use servo_base::generic_channel::GenericCallback;
+use servo_base::{Rope, RopeIndex, RopeMovement};
 
+use crate::dom::abstractrange::bp_position;
+use crate::dom::bindings::reflector::DomGlobal;
 use crate::dom::clipboardevent::ClipboardEventType;
+use crate::dom::event::inputevent::{InputEvent, InputEventFlags};
 use crate::dom::event::{EventBubbles, EventCancelable};
-use crate::dom::execcommand::execcommands::DocumentExecCommandSupport;
+use crate::dom::execcommand::execcommands::{DocumentExecCommandSupport, ExecCommandOptions};
+use crate::dom::html::htmlbrelement::HTMLBRElement;
+use crate::dom::html::htmlelement::HTMLElement;
+use crate::dom::html::htmlhrelement::HTMLHRElement;
+use crate::dom::html::htmlimageelement::HTMLImageElement;
 use crate::dom::inputevent::HitTestResult;
 use crate::dom::selection_range::{RootedSelectionBoundary, SelectionRange};
+use crate::dom::staticrange::StaticRange;
+use crate::dom::text::Text;
 use crate::dom::text_control::TextControlElement;
 use crate::dom::text_input::InputEventType;
 use crate::dom::types::{
@@ -379,9 +393,7 @@ impl Document {
 
     /// <https://w3c.github.io/editing/docs/execCommand/#additional-requirements>
     ///
-    /// This function does not do any checks for whether or not we are actually inside an
-    /// editing host, since those checks are performed by exec_command_for_command_id
-    /// either way.
+    /// This function handles user-triggered editing actions inside contenteditable editing hosts.
     pub(crate) fn perform_editing_action(
         &self,
         cx: &mut JSContext,
@@ -391,15 +403,83 @@ impl Document {
             return false;
         }
 
-        // This function does not do any checks for whether or not we are actually inside an
-        // editing host, since those checks are performed by exec_command_for_command_id either way.
-        let (command, argument) = match editing_action {
-            // TODO: composition should be supported once editing hosts have selection support
-            EditingAction::MoveCursor(..) |
-            EditingAction::StartComposition |
-            EditingAction::EndComposition(..) => return false,
+        match editing_action {
             EditingAction::SelectAll | EditingAction::Clipboard(_) => {
                 unreachable!("Should have been handled before this point.")
+            },
+            EditingAction::MoveCursor(direction, motion, modify_selection) => {
+                self.move_cursor_in_editing_host(cx, *direction, *motion, *modify_selection)
+            },
+            EditingAction::StartComposition => self.active_editing_host().is_some(),
+            EditingAction::InsertCompositionText(text) => {
+                if self.active_editing_host().is_none() {
+                    return false;
+                }
+                if text.is_empty() {
+                    let has_range = self
+                        .selection()
+                        .is_some_and(|selection| !selection.collapsed());
+                    if has_range {
+                        return self.exec_command_with_options(
+                            cx,
+                            DOMString::from_static("delete"),
+                            DOMString::new(),
+                            ExecCommandOptions::user_composition_update(DOMString::new()),
+                        );
+                    }
+                    return true;
+                }
+                let value = DOMString::from(text.as_str());
+                let handled = self.exec_command_with_options(
+                    cx,
+                    DOMString::from_static("inserttext"),
+                    value.clone(),
+                    ExecCommandOptions::user_composition_update(value),
+                );
+                if handled {
+                    // Select the newly inserted preedit span so subsequent composition updates
+                    // or the final composition commit replace it cleanly.
+                    let utf16_len = text.encode_utf16().count() as u32;
+                    if utf16_len > 0 &&
+                        let Some(selection) = self.selection() &&
+                        let Some(range) = selection.active_range(cx) &&
+                        range.collapsed()
+                    {
+                        let end_container = range.end_container();
+                        let end_offset = range.end_offset();
+                        if end_container.is::<Text>() && end_offset >= utf16_len {
+                            let start_offset = end_offset - utf16_len;
+                            let _ = selection.SetBaseAndExtent(
+                                cx,
+                                &end_container,
+                                start_offset,
+                                &end_container,
+                                end_offset,
+                            );
+                        }
+                    }
+                }
+                handled
+            },
+            EditingAction::EndComposition(text) => {
+                if self.active_editing_host().is_none() {
+                    return false;
+                }
+                if text.is_empty() {
+                    if let Some(selection) = self.selection() &&
+                        selection.RangeCount() > 0
+                    {
+                        let _ = selection.CollapseToEnd(cx);
+                    }
+                    return true;
+                }
+                let value = DOMString::from(text.as_str());
+                self.exec_command_with_options(
+                    cx,
+                    DOMString::from_static("inserttext"),
+                    value.clone(),
+                    ExecCommandOptions::user_action(Some(value)),
+                )
             },
             EditingAction::InsertNewline => {
                 // > When the user instructs the user agent to insert a line break inside an
@@ -407,41 +487,236 @@ impl Document {
                 // > pressing Shift-Enter or Option-Enter while the cursor is in an editable
                 // > node, the user agent must call execCommand("insertlinebreak") on the
                 // > relevant document.
-                (DOMString::from_static("insertlinebreak"), DOMString::new())
+                self.exec_command_with_options(
+                    cx,
+                    DOMString::from_static("insertlinebreak"),
+                    DOMString::new(),
+                    ExecCommandOptions::user_action(None),
+                )
             },
             EditingAction::InsertParagraph => {
                 // > When the user instructs the user agent to insert a line break inside an
                 // > editing host, such as by pressing the Enter key while the cursor is in an
                 // > editable node, the user agent must call execCommand("insertparagraph") on
                 // > the relevant document.
-                (DOMString::from_static("insertparagraph"), DOMString::new())
+                self.exec_command_with_options(
+                    cx,
+                    DOMString::from_static("insertparagraph"),
+                    DOMString::new(),
+                    ExecCommandOptions::user_action(None),
+                )
             },
             // > When the user instructs the user agent to delete the previous character inside an
             // > editing host, such as by pressing the Backspace key while the cursor is in an
             // > editable node, the user agent must call execCommand("delete") on the relevant
             // > document.
-            //
-            // TODO: Handle other types of motions here.
-            EditingAction::Backspace(..) => (DOMString::from_static("delete"), DOMString::new()),
+            EditingAction::Backspace(..) => self.exec_command_with_options(
+                cx,
+                DOMString::from_static("delete"),
+                DOMString::new(),
+                ExecCommandOptions::user_action(None),
+            ),
             // > When the user instructs the user agent to delete the next character inside an
             // > editing host, such as by pressing the Delete key while the cursor is in an
             // > editable node, the user agent must call execCommand("forwarddelete") on the
             // > relevant document
-            EditingAction::Delete => (DOMString::from_static("forwarddelete"), DOMString::new()),
+            EditingAction::Delete => self.exec_command_with_options(
+                cx,
+                DOMString::from_static("forwarddelete"),
+                DOMString::new(),
+                ExecCommandOptions::user_action(None),
+            ),
             // > When the user instructs the user agent to insert text inside an editing host, such
             // > as by typing on the keyboard while the cursor is in an editable node, the user
             // > agent must call execCommand("inserttext", false, value) on the relevant document,
-            // > with value equal to the text the user provided. If the user inserts multiple
-            // > characters at once or in quick succession, this specification does not define
-            // > whether it is treated as one insertion or several consecutive insertions.
-            // TODO: composition should be supported once editing hosts have selection support
-            EditingAction::InsertText(text) | EditingAction::InsertCompositionText(text) => (
-                DOMString::from_static("inserttext"),
-                DOMString::from(text.as_str()),
-            ),
+            // > with value equal to the text the user provided.
+            EditingAction::InsertText(text) => {
+                let value = DOMString::from(text.as_str());
+                self.exec_command_with_options(
+                    cx,
+                    DOMString::from_static("inserttext"),
+                    value.clone(),
+                    ExecCommandOptions::user_action(Some(value)),
+                )
+            },
+        }
+    }
+
+    pub(crate) fn active_editing_host(&self) -> Option<DomRoot<Node>> {
+        if let Some(host) = self
+            .selection()
+            .and_then(|selection| selection.composed_anchor_position())
+            .and_then(|anchor| anchor.container.editing_host_of())
+        {
+            return Some(host);
+        }
+        self.focus_handler()
+            .focused_area()
+            .element()
+            .and_then(|el| el.upcast::<Node>().editing_host_of())
+    }
+
+    fn fire_contenteditable_beforeinput_event(
+        &self,
+        cx: &mut JSContext,
+        data: Option<&str>,
+        input_type: InputEventType,
+    ) -> bool {
+        let Some(editing_host) = self.active_editing_host() else {
+            return false;
+        };
+        let target_ranges = self
+            .selection()
+            .and_then(|selection| selection.active_range(cx))
+            .map(|range| {
+                vec![StaticRange::new(
+                    cx,
+                    self,
+                    &range.start_container(),
+                    range.start_offset(),
+                    &range.end_container(),
+                    range.end_offset(),
+                )]
+            })
+            .unwrap_or_default();
+        let mut flags = InputEventFlags::BUBBLES;
+        if input_type.is_beforeinput_cancelable() {
+            flags |= InputEventFlags::CANCELABLE;
+        }
+        if input_type.is_composing() {
+            flags |= InputEventFlags::COMPOSING;
+        }
+        let window = self.window();
+        let event = InputEvent::new_with_target_ranges(
+            cx,
+            window,
+            None,
+            atom!("beforeinput"),
+            flags,
+            Some(window),
+            0,
+            data.map(DOMString::from),
+            input_type.as_str().into(),
+            target_ranges,
+        );
+        let event = event.upcast::<Event>();
+        event.set_composed(true);
+        !event.fire(cx, editing_host.upcast())
+    }
+
+    fn queue_contenteditable_input_event(
+        &self,
+        data: Option<String>,
+        input_type: InputEventType,
+    ) {
+        let Some(editing_host) = self.active_editing_host() else {
+            return;
+        };
+        let target = Trusted::new(editing_host.upcast::<EventTarget>());
+        self.window()
+            .as_global_scope()
+            .task_manager()
+            .user_interaction_task_source()
+            .queue(task!(fire_contenteditable_input_event: move |cx| {
+                let target = target.root();
+                let global = target.global();
+                let window = global.as_window();
+                let mut flags = InputEventFlags::BUBBLES;
+                if input_type.is_composing() {
+                    flags |= InputEventFlags::COMPOSING;
+                }
+                let event = InputEvent::new(
+                    cx,
+                    window,
+                    None,
+                    atom!("input"),
+                    flags,
+                    Some(window),
+                    0,
+                    data.map(DOMString::from),
+                    input_type.as_str().into(),
+                );
+                let event = event.upcast::<Event>();
+                event.set_composed(true);
+                event.fire(cx, &target);
+            }));
+    }
+
+    fn move_cursor_in_editing_host(
+        &self,
+        cx: &mut JSContext,
+        direction: EditingDirection,
+        motion: EditingMotion,
+        modify_selection: ModifySelection,
+    ) -> bool {
+        let Some(editing_host) = self.active_editing_host() else {
+            return false;
+        };
+        let Some(selection) = self.GetSelection(cx) else {
+            return false;
         };
 
-        self.exec_command_for_command_id(cx, command, argument)
+        // Ensure there is an active range inside the editing host.
+        if selection.active_range(cx).is_none() {
+            if let Some(html_host) = editing_host.downcast::<HTMLElement>() {
+                let (node, offset) = html_host.initial_selection_position_for_contenteditable();
+                let _ = selection.Collapse(cx, Some(&node), offset);
+            } else {
+                let _ = selection.Collapse(cx, Some(&editing_host), 0);
+            }
+            return true;
+        }
+
+        // Collapsing a non-collapsed selection on bare Left/Right arrow matches standard editors.
+        if modify_selection == ModifySelection::No &&
+            !selection.collapsed() &&
+            matches!(motion, EditingMotion::Character | EditingMotion::Grapheme)
+        {
+            match direction {
+                EditingDirection::Backward => {
+                    let _ = selection.CollapseToStart(cx);
+                },
+                EditingDirection::Forward => {
+                    let _ = selection.CollapseToEnd(cx);
+                },
+            }
+            return true;
+        }
+
+        let Some(focus_node) = selection.GetFocusNode(cx) else {
+            return true;
+        };
+        let focus_offset = selection.FocusOffset(cx);
+
+        let model = EditableHostModel::from_editing_host(&editing_host);
+        let origin = model.find_rope_index(cx.no_gc(), &focus_node, focus_offset);
+        let movement = match motion {
+            EditingMotion::Character => RopeMovement::Character,
+            EditingMotion::Grapheme => RopeMovement::Grapheme,
+            EditingMotion::Word => RopeMovement::Word,
+            EditingMotion::Line => RopeMovement::Line,
+            EditingMotion::LineStartOrEnd => RopeMovement::LineStartOrEnd,
+            EditingMotion::Page => RopeMovement::Line,
+            EditingMotion::DocumentStartOrEnd => RopeMovement::RopeStartOrEnd,
+        };
+        let amount = match (direction, motion) {
+            (EditingDirection::Forward, EditingMotion::Page) => 28,
+            (EditingDirection::Backward, EditingMotion::Page) => -28,
+            (EditingDirection::Forward, _) => 1,
+            (EditingDirection::Backward, _) => -1,
+        };
+        let target_index = model.rope.move_by(origin, movement, amount);
+        let (target_node, target_offset) = model.dom_position_for_rope_index(target_index);
+
+        match modify_selection {
+            ModifySelection::Yes => {
+                let _ = selection.Extend(cx, &target_node, target_offset);
+            },
+            ModifySelection::No => {
+                let _ = selection.Collapse(cx, Some(&target_node), target_offset);
+            },
+        }
+        true
     }
 
     fn handle_mousedown_event(
@@ -473,15 +748,28 @@ impl Document {
         // When the hit test cannot find a suitable DOM position for selection, just
         // use the first offset within the target node of the `mousedown` event. This
         // is a reasonable place to start the selection from.
+        let had_dom_position = hit_test_result.dom_position_for_selection.is_some();
         let boundary = hit_test_result
             .dom_position_for_selection
             .clone()
             .unwrap_or_else(|| RootedSelectionBoundary::start_of(&hit_test_result.node));
-        let Some((boundary, user_select_contain_node)) =
-            adjust_anchor_for_user_select(cx, boundary)
-        else {
-            return;
+        let editing_host = boundary
+            .container
+            .editing_host_of()
+            .or_else(|| hit_test_result.node.editing_host_of());
+        let boundary = if let Some(ref host) = editing_host {
+            normalize_boundary_for_editing_host(boundary, host, had_dom_position)
+        } else {
+            boundary
         };
+        let (boundary, user_select_contain_node) =
+            match adjust_anchor_for_user_select(cx.no_gc(), boundary.clone()) {
+                Some(adjusted) => adjusted,
+                // Never discard a click inside an editing host due to `user-select: none` on
+                // an ancestor or wrapper; instead contain selection within the editing host.
+                None if editing_host.is_some() => (boundary, editing_host.clone()),
+                None => return,
+            };
 
         let segment_data = match action {
             MouseButtonSelectionAction::MoveCursor => {
@@ -655,9 +943,9 @@ impl EditingContext {
             EditingContext::TextControl(element) => {
                 !element.text_control_element().read_only_or_disabled()
             },
-            EditingContext::Document(..) => {
-                // TODO(mrobinson): Add support for integration with contenteditable.
-                false
+            EditingContext::Document(document) => {
+                servo_config::pref!(dom_exec_command_enabled) &&
+                    document.active_editing_host().is_some()
             },
         }
     }
@@ -669,8 +957,13 @@ impl EditingContext {
                     .text_control_element()
                     .remove_the_contents_of_the_selection(cx);
             },
-            EditingContext::Document(..) => {
-                // TODO(mrobinson): Add support for integration with contenteditable.
+            EditingContext::Document(document) => {
+                document.exec_command_with_options(
+                    cx,
+                    DOMString::from_static("delete"),
+                    DOMString::new(),
+                    ExecCommandOptions::without_input_events(),
+                );
             },
         }
     }
@@ -681,7 +974,11 @@ impl EditingContext {
             EditingContext::TextControl(element) => element
                 .text_control_element()
                 .fire_beforeinput_event(cx, None, InputEventType::DeleteByCut),
-            EditingContext::Document(..) => false,
+            EditingContext::Document(document) => document.fire_contenteditable_beforeinput_event(
+                cx,
+                None,
+                InputEventType::DeleteByCut,
+            ),
         }
     }
 
@@ -691,7 +988,11 @@ impl EditingContext {
             EditingContext::TextControl(element) => element
                 .text_control_element()
                 .fire_beforeinput_event(cx, Some(text), InputEventType::InsertFromPaste),
-            EditingContext::Document(..) => false,
+            EditingContext::Document(document) => document.fire_contenteditable_beforeinput_event(
+                cx,
+                Some(text),
+                InputEventType::InsertFromPaste,
+            ),
         }
     }
 
@@ -702,7 +1003,9 @@ impl EditingContext {
                     .text_control_element()
                     .queue_input_event(None, InputEventType::DeleteByCut);
             },
-            EditingContext::Document(..) => {},
+            EditingContext::Document(document) => {
+                document.queue_contenteditable_input_event(None, InputEventType::DeleteByCut);
+            },
         }
     }
 
@@ -713,8 +1016,14 @@ impl EditingContext {
                     .text_control_element()
                     .insert_content(cx, text_content);
             },
-            EditingContext::Document(..) => {
-                // TODO(mrobinson): Add support for integration with contenteditable.
+            EditingContext::Document(document) => {
+                let normalized = text_content.replace("\r\n", "\n").replace('\r', "\n");
+                document.exec_command_with_options(
+                    cx,
+                    DOMString::from_static("inserttext"),
+                    DOMString::from(normalized),
+                    ExecCommandOptions::without_input_events(),
+                );
             },
         }
     }
@@ -727,7 +1036,12 @@ impl EditingContext {
                     InputEventType::InsertFromPaste,
                 );
             },
-            EditingContext::Document(..) => {},
+            EditingContext::Document(document) => {
+                document.queue_contenteditable_input_event(
+                    Some(text_content.to_owned()),
+                    InputEventType::InsertFromPaste,
+                );
+            },
         }
     }
 
@@ -738,6 +1052,10 @@ impl EditingContext {
                 let Some(selection) = document.GetSelection(cx) else {
                     return;
                 };
+                if let Some(editing_host) = document.active_editing_host() {
+                    let _ = selection.SelectAllChildren(cx, &editing_host);
+                    return;
+                }
                 if let Some(node) = document
                     .GetBody()
                     .map(DomRoot::upcast::<Node>)
@@ -991,4 +1309,278 @@ pub(crate) fn editing_action_from_composition_event(event: &CompositionEvent) ->
         CompositionState::Update => EditingAction::InsertCompositionText(event.data.to_string()),
         CompositionState::End => EditingAction::EndComposition(event.data.to_string()),
     }
+}
+
+fn is_void_selection_container(node: &Node) -> bool {
+    node.is::<HTMLBRElement>() ||
+        node.is::<HTMLHRElement>() ||
+        node.is::<HTMLImageElement>() ||
+        node.is::<HTMLInputElement>() ||
+        node.is::<HTMLTextAreaElement>()
+}
+
+/// Normalizes a click-derived selection boundary inside an editing host so that:
+/// - Void targets like `<br>` map to `(parent, index_of_void)` instead of trapping the caret.
+/// - Clicking an empty container area of the editing host (e.g. `<div contenteditable><p><br></p></div>`
+///   without a text hit-test) descends into the initial editable block position `(<p>, 0)`.
+/// - Clicking a block whose sole child is a placeholder `<br>` clamps offset to `0`.
+fn normalize_boundary_for_editing_host(
+    mut boundary: RootedSelectionBoundary,
+    host: &Node,
+    had_dom_position: bool,
+) -> RootedSelectionBoundary {
+    if is_void_selection_container(&boundary.container) {
+        if let Some(parent) = boundary.container.GetParentNode() &&
+            host.is_inclusive_ancestor_of(&parent)
+        {
+            boundary =
+                RootedSelectionBoundary::new_with_utf16_offset(parent, boundary.container.index());
+        } else {
+            boundary = RootedSelectionBoundary::start_of(host);
+        }
+    }
+
+    if !had_dom_position &&
+        &*boundary.container == host &&
+        boundary.offset == 0 &&
+        let Some(html_host) = host.downcast::<HTMLElement>()
+    {
+        let (node, offset) = html_host.initial_selection_position_for_contenteditable();
+        boundary = RootedSelectionBoundary::new_with_utf16_offset(node, offset);
+    }
+
+    if (boundary.container.is_block_node() || &*boundary.container == host) &&
+        boundary.container.children_count() == 1 &&
+        boundary
+            .container
+            .GetFirstChild()
+            .is_some_and(|child| child.is::<HTMLBRElement>()) &&
+        boundary.offset > 0
+    {
+        boundary.offset = 0;
+    }
+
+    boundary
+}
+
+struct EditableRun {
+    node: DomRoot<Node>,
+    node_utf8_start: usize,
+    line_utf8_start: usize,
+    line_utf8_end: usize,
+}
+
+struct EditableLine {
+    text: String,
+    runs: Vec<EditableRun>,
+    empty_boundary: (DomRoot<Node>, u32),
+}
+
+impl EditableLine {
+    fn empty(node: &Node, offset: u32) -> Self {
+        Self {
+            text: String::new(),
+            runs: Vec::new(),
+            empty_boundary: (DomRoot::from_ref(node), offset),
+        }
+    }
+}
+
+struct EditableHostModel {
+    lines: Vec<EditableLine>,
+    rope: Rope,
+}
+
+impl EditableHostModel {
+    fn from_editing_host(host: &Node) -> Self {
+        let mut lines = Vec::new();
+        let mut current_line_has_content = false;
+        Self::collect_lines(host, host, &mut lines, &mut current_line_has_content);
+        if lines.is_empty() {
+            lines.push(EditableLine::empty(host, 0));
+        }
+        let joined = lines
+            .iter()
+            .map(|line| line.text.as_str())
+            .collect::<Vec<_>>()
+            .join("\n");
+        let rope = Rope::new(joined);
+        Self { lines, rope }
+    }
+
+    fn collect_lines(
+        container: &Node,
+        host: &Node,
+        lines: &mut Vec<EditableLine>,
+        current_line_has_content: &mut bool,
+    ) {
+        for child in container.children() {
+            if child
+                .downcast::<HTMLElement>()
+                .is_some_and(|el| el.ContentEditable().str() == "false")
+            {
+                continue;
+            }
+
+            if let Some(text) = child.downcast::<Text>() {
+                if lines.is_empty() {
+                    lines.push(EditableLine::empty(container, child.index()));
+                }
+                let data = text.data();
+                let mut node_byte_cursor = 0usize;
+                let mut utf16_cursor = 0u32;
+                for (segment_idx, segment) in data.split('\n').enumerate() {
+                    if segment_idx > 0 {
+                        // Advance past the '\n' separator.
+                        node_byte_cursor += 1;
+                        utf16_cursor += 1;
+                        lines.push(EditableLine::empty(&child, utf16_cursor));
+                    }
+                    let line = lines.last_mut().expect("at least one line");
+                    let line_utf8_start = line.text.len();
+                    line.text.push_str(segment);
+                    let line_utf8_end = line.text.len();
+                    line.runs.push(EditableRun {
+                        node: child.clone(),
+                        node_utf8_start: node_byte_cursor,
+                        line_utf8_start,
+                        line_utf8_end,
+                    });
+                    node_byte_cursor += segment.len();
+                    utf16_cursor += segment.encode_utf16().count() as u32;
+                }
+                *current_line_has_content = true;
+                continue;
+            }
+
+            if child.is::<HTMLBRElement>() {
+                if lines.is_empty() {
+                    lines.push(EditableLine::empty(container, child.index()));
+                }
+                let is_trailing_block_br = child.GetNextSibling().is_none() &&
+                    (container.is_block_node() || container == host);
+                if !is_trailing_block_br {
+                    lines.push(EditableLine::empty(container, child.index() + 1));
+                    *current_line_has_content = false;
+                } else if !*current_line_has_content {
+                    if let Some(last) = lines.last_mut() {
+                        last.empty_boundary = (DomRoot::from_ref(container), child.index());
+                    }
+                    *current_line_has_content = true;
+                }
+                continue;
+            }
+
+            if child.is_block_node() {
+                if lines.is_empty() || *current_line_has_content {
+                    lines.push(EditableLine::empty(&child, 0));
+                    *current_line_has_content = false;
+                } else if let Some(last) = lines.last_mut() {
+                    last.empty_boundary = (child.clone(), 0);
+                }
+                Self::collect_lines(&child, host, lines, current_line_has_content);
+                *current_line_has_content = true;
+                continue;
+            }
+
+            Self::collect_lines(&child, host, lines, current_line_has_content);
+        }
+    }
+
+    fn find_rope_index(&self, no_gc: &NoGC, focus_node: &Node, focus_offset: u32) -> RopeIndex {
+        if let Some(text) = focus_node.downcast::<Text>() {
+            let focus_byte = utf16_offset_to_utf8(&text.data(), focus_offset);
+            for (line_idx, line) in self.lines.iter().enumerate() {
+                for run in &line.runs {
+                    if &*run.node == focus_node {
+                        let run_len = run.line_utf8_end - run.line_utf8_start;
+                        let run_node_end = run.node_utf8_start + run_len;
+                        if focus_byte >= run.node_utf8_start && focus_byte <= run_node_end {
+                            return RopeIndex::new(
+                                line_idx,
+                                run.line_utf8_start + (focus_byte - run.node_utf8_start),
+                            );
+                        }
+                    }
+                }
+            }
+        }
+
+        for (line_idx, line) in self.lines.iter().enumerate() {
+            if line.runs.is_empty() {
+                if matches!(
+                    bp_position(
+                        no_gc,
+                        focus_node,
+                        focus_offset,
+                        &line.empty_boundary.0,
+                        line.empty_boundary.1,
+                    ),
+                    Ordering::Less | Ordering::Equal
+                ) {
+                    return RopeIndex::new(line_idx, 0);
+                }
+            } else {
+                for run in &line.runs {
+                    if matches!(
+                        bp_position(no_gc, focus_node, focus_offset, &run.node, 0),
+                        Ordering::Less | Ordering::Equal
+                    ) {
+                        return RopeIndex::new(line_idx, run.line_utf8_start);
+                    }
+                    if bp_position(no_gc, focus_node, focus_offset, &run.node, run.node.len()) ==
+                        Ordering::Less
+                    {
+                        return RopeIndex::new(line_idx, run.line_utf8_end);
+                    }
+                }
+            }
+        }
+
+        let last_line = self.lines.len().saturating_sub(1);
+        RopeIndex::new(last_line, self.lines[last_line].text.len())
+    }
+
+    fn dom_position_for_rope_index(&self, index: RopeIndex) -> (DomRoot<Node>, u32) {
+        let line_idx = index.line.min(self.lines.len().saturating_sub(1));
+        let line = &self.lines[line_idx];
+        let byte_offset = index.code_point.min(line.text.len());
+        if line.runs.is_empty() {
+            return line.empty_boundary.clone();
+        }
+        let run = line
+            .runs
+            .iter()
+            .find(|run| byte_offset <= run.line_utf8_end)
+            .unwrap_or_else(|| line.runs.last().expect("runs non-empty"));
+        let run_len = run.line_utf8_end - run.line_utf8_start;
+        let rel_byte = byte_offset.saturating_sub(run.line_utf8_start).min(run_len);
+        let node_byte = run.node_utf8_start + rel_byte;
+        let utf16_offset = run
+            .node
+            .downcast::<Text>()
+            .map(|text| {
+                let data = text.data();
+                data.get(..node_byte)
+                    .map(|prefix| prefix.encode_utf16().count() as u32)
+                    .unwrap_or_else(|| run.node.len())
+            })
+            .unwrap_or(0);
+        (run.node.clone(), utf16_offset)
+    }
+}
+
+fn utf16_offset_to_utf8(s: &str, utf16_offset: u32) -> usize {
+    let mut remaining = utf16_offset as usize;
+    for (byte_idx, ch) in s.char_indices() {
+        if remaining == 0 {
+            return byte_idx;
+        }
+        let len16 = ch.len_utf16();
+        if remaining < len16 {
+            return byte_idx;
+        }
+        remaining -= len16;
+    }
+    s.len()
 }

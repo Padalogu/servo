@@ -19,6 +19,7 @@ use crate::dom::element::Element;
 use crate::dom::execcommand::basecommand::{CommandName, CssPropertyName};
 use crate::dom::execcommand::contenteditable::node::move_preserving_ranges;
 use crate::dom::html::htmlanchorelement::HTMLAnchorElement;
+use crate::dom::html::htmlbrelement::HTMLBRElement;
 use crate::dom::html::htmlelement::HTMLElement;
 use crate::dom::html::htmlfontelement::HTMLFontElement;
 use crate::dom::iterators::ShadowIncluding;
@@ -171,31 +172,9 @@ impl HTMLElement {
         element.set_the_tag_name(cx, "span");
     }
 
-    /// There is no specification for this implementation. Instead, it is
-    /// reverse-engineered based on the WPT test
-    /// /selection/contenteditable/initial-selection-on-focus.tentative.html
-    pub(crate) fn handle_focus_state_for_contenteditable(&self, cx: &mut JSContext) {
-        if !self.is_editing_host() {
-            return;
-        }
-        let document = self.owner_document();
-        let Some(selection) = document.GetSelection(cx) else {
-            return;
-        };
-        let range = self
-            .upcast::<Element>()
-            .ensure_contenteditable_selection_range(cx, &document);
-        // If the current range is already associated with this contenteditable
-        // element, then we shouldn't do anything. This is important when focus
-        // is lost and regained, but selection was changed beforehand. In that
-        // case, we should maintain the selection as it were, by not creating
-        // a new range.
-        if selection
-            .active_range(cx)
-            .is_some_and(|active| active == range)
-        {
-            return;
-        }
+    /// Computes the initial editable caret position inside an editing host,
+    /// landing inside the first eligible text node or block container (never inside `<br>`).
+    pub(crate) fn initial_selection_position_for_contenteditable(&self) -> (DomRoot<Node>, u32) {
         let node = self.upcast::<Node>();
         let mut selected_node = DomRoot::from_ref(node);
         let mut previous_eligible_node = DomRoot::from_ref(node);
@@ -262,8 +241,43 @@ impl HTMLElement {
             }
             previous_node = child;
         }
+        (selected_node, selected_offset)
+    }
+
+    /// There is no specification for this implementation. Instead, it is
+    /// reverse-engineered based on the WPT test
+    /// /selection/contenteditable/initial-selection-on-focus.tentative.html
+    pub(crate) fn handle_focus_state_for_contenteditable(&self, cx: &mut JSContext) {
+        if !self.is_editing_host() {
+            return;
+        }
+        let document = self.owner_document();
+        let Some(selection) = document.GetSelection(cx) else {
+            return;
+        };
+        let node = self.upcast::<Node>();
+        // If selection already has an active range inside this editing host (for example,
+        // placed by `handle_mousedown_event` or preserved across blur/refocus), keep it intact.
+        if let Some(active) = selection.active_range(cx) {
+            let start_container = active.start_container();
+            let end_container = active.end_container();
+            if node.is_inclusive_ancestor_of(&start_container) &&
+                node.is_inclusive_ancestor_of(&end_container) &&
+                !start_container.is::<HTMLBRElement>() &&
+                !end_container.is::<HTMLBRElement>()
+            {
+                return;
+            }
+        }
+        let range = self
+            .upcast::<Element>()
+            .ensure_contenteditable_selection_range(cx, &document);
+        let (selected_node, selected_offset) = self.initial_selection_position_for_contenteditable();
         let _ = range.SetStart(cx.no_gc(), &selected_node, selected_offset);
         let _ = range.SetEnd(cx.no_gc(), &selected_node, selected_offset);
+        // `Selection::AddRange` silently aborts if `RangeCount() != 0`, so clear any
+        // pre-existing selection range outside this editing host first.
+        selection.RemoveAllRanges(cx.no_gc());
         selection.AddRange(cx.no_gc(), &range);
     }
 }

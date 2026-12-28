@@ -16,7 +16,7 @@ use style_traits::CSSPixel;
 use crate::dom::bindings::codegen::Bindings::InputEventBinding::{self, InputEventMethods};
 use crate::dom::bindings::codegen::Bindings::UIEventBinding::UIEvent_Binding::UIEventMethods;
 use crate::dom::bindings::error::Fallible;
-use crate::dom::bindings::root::DomRoot;
+use crate::dom::bindings::root::{Dom, DomRoot};
 use crate::dom::bindings::str::DOMString;
 use crate::dom::datatransfer::DataTransfer;
 use crate::dom::node::Node;
@@ -31,6 +31,7 @@ pub(crate) struct InputEvent {
     data: Option<TracedDOMString>,
     is_composing: bool,
     input_type: TracedDOMString,
+    target_ranges: Vec<Dom<StaticRange>>,
 }
 
 impl InputEvent {
@@ -46,6 +47,33 @@ impl InputEvent {
         data: Option<DOMString>,
         input_type: DOMString,
     ) -> DomRoot<InputEvent> {
+        Self::new_with_target_ranges(
+            cx,
+            window,
+            proto,
+            event_type,
+            flags,
+            view,
+            detail,
+            data,
+            input_type,
+            Vec::new(),
+        )
+    }
+
+    #[expect(clippy::too_many_arguments)]
+    pub(crate) fn new_with_target_ranges(
+        cx: &mut JSContext,
+        window: &Window,
+        proto: Option<HandleObject>,
+        event_type: Atom,
+        flags: InputEventFlags,
+        view: Option<&Window>,
+        detail: i32,
+        data: Option<DOMString>,
+        input_type: DOMString,
+        target_ranges: Vec<DomRoot<StaticRange>>,
+    ) -> DomRoot<InputEvent> {
         let event = reflect_dom_object_with_proto(
             cx,
             Box::new(InputEvent {
@@ -53,6 +81,10 @@ impl InputEvent {
                 data: data.map(|domstring| domstring.traced()),
                 is_composing: flags.intersects(InputEventFlags::COMPOSING),
                 input_type: input_type.traced(),
+                target_ranges: target_ranges
+                    .iter()
+                    .map(|range| Dom::from_ref(&**range))
+                    .collect(),
             }),
             window,
             proto,
@@ -87,7 +119,7 @@ impl InputEventMethods<crate::DomTypeHolder> for InputEvent {
         if init.isComposing {
             flags |= InputEventFlags::COMPOSING;
         }
-        let event = InputEvent::new(
+        let event = InputEvent::new_with_target_ranges(
             cx,
             window,
             proto,
@@ -97,6 +129,7 @@ impl InputEventMethods<crate::DomTypeHolder> for InputEvent {
             init.parent.detail,
             init.data.clone(),
             init.inputType.clone(),
+            init.targetRanges.clone(),
         );
         Ok(event)
     }
@@ -124,8 +157,10 @@ impl InputEventMethods<crate::DomTypeHolder> for InputEvent {
 
     /// <https://w3c.github.io/input-events/#dom-inputevent-gettargetranges>
     fn GetTargetRanges(&self) -> Vec<DomRoot<StaticRange>> {
-        // TODO: Populate targetRanges for contenteditable
-        Vec::new()
+        self.target_ranges
+            .iter()
+            .map(|range| range.as_rooted())
+            .collect()
     }
 
     /// <https://dom.spec.whatwg.org/#dom-event-istrusted>

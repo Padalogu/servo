@@ -6,13 +6,16 @@ use std::cell::{Cell, Ref};
 use std::cmp::Ordering;
 
 use bitflags::bitflags;
-use embedder_traits::FocusSequenceNumber;
+use embedder_traits::{
+    EmbedderControlRequest, FocusSequenceNumber, InputMethodRequest, InputMethodType,
+};
 use js::context::{JSContext, NoGC};
 use js::gc::RootedGuard;
 use keyboard_types::{KeyboardEvent as KeyboardTypesEvent, Modifiers};
 use script_bindings::cell::DomRefCell;
 use script_bindings::codegen::GenericBindings::ElementBinding::ScrollLogicalPosition;
 use script_bindings::codegen::GenericBindings::HTMLIFrameElementBinding::HTMLIFrameElementMethods;
+use script_bindings::codegen::GenericBindings::NodeBinding::NodeMethods;
 use script_bindings::codegen::GenericBindings::ShadowRootBinding::ShadowRootMethods;
 use script_bindings::codegen::GenericBindings::WindowBinding::{ScrollBehavior, WindowMethods};
 use script_bindings::inheritance::Castable;
@@ -23,6 +26,7 @@ use servo_constellation_traits::{
 };
 
 use crate::dom::bindings::root::MutNullableDom;
+use crate::dom::document::document_embedder_controls::ControlElement;
 use crate::dom::focusevent::FocusEventType;
 use crate::dom::html::form_controls::htmlinputelement::HTMLInputElement;
 use crate::dom::html::htmltextareaelement::HTMLTextAreaElement;
@@ -298,6 +302,17 @@ impl DocumentFocusHandler {
     /// Return the element that currently has focus. If `None` is returned the viewport itself has focus.
     pub(crate) fn focused_area(&self) -> Ref<'_, FocusableArea> {
         self.focused_area.borrow()
+    }
+
+    /// Returns the element as an [`HTMLElement`] if it is an editing host that does not
+    /// manage its own IME control (i.e. not `<input>` or `<textarea>`).
+    fn contenteditable_ime_host(element: &Element) -> Option<&HTMLElement> {
+        if element.is::<HTMLInputElement>() || element.is::<HTMLTextAreaElement>() {
+            return None;
+        }
+        element
+            .downcast::<HTMLElement>()
+            .filter(|html_element| html_element.is_editing_host())
     }
 
     /// <https://drafts.csswg.org/selectors/#the-focus-visible-pseudo>
@@ -589,6 +604,15 @@ impl DocumentFocusHandler {
                 related_blur_target,
             );
 
+            if let Some(element) = entry.element() &&
+                Self::contenteditable_ime_host(element).is_some()
+            {
+                self.window
+                    .Document()
+                    .embedder_controls()
+                    .hide_embedder_control(element);
+            }
+
             self.fire_focus_event(
                 cx,
                 FocusEventType::FocusOut,
@@ -671,6 +695,33 @@ impl DocumentFocusHandler {
                 focus_event_target,
                 related_focus_target,
             );
+
+            if index == 0 &&
+                let Some(element) = entry.element() &&
+                let Some(html_element) = Self::contenteditable_ime_host(element)
+            {
+                let still_focused = self.focused_area().element() == Some(element);
+                if still_focused {
+                    let html_element = DomRoot::from_ref(html_element);
+                    let document = self.window.Document();
+                    document.embedder_controls().show_embedder_control(
+                        cx,
+                        ControlElement::Ime(Dom::from_ref(&*html_element)),
+                        EmbedderControlRequest::InputMethod(InputMethodRequest {
+                            input_method_type: InputMethodType::Text,
+                            text: html_element
+                                .upcast::<Node>()
+                                .GetTextContent()
+                                .map(String::from)
+                                .unwrap_or_default(),
+                            insertion_point: None,
+                            multiline: true,
+                            allow_virtual_keyboard: self.window.has_sticky_activation(),
+                        }),
+                        None,
+                    );
+                }
+            }
 
             self.fire_focus_event(
                 cx,

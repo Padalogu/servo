@@ -9,6 +9,7 @@ use script_bindings::codegen::GenericBindings::SelectionBinding::SelectionMethod
 use script_bindings::inheritance::Castable;
 
 use crate::dom::Node;
+use crate::dom::bindings::codegen::Bindings::NodeBinding::NodeMethods;
 use crate::dom::bindings::codegen::Bindings::RangeBinding::RangeMethods;
 use crate::dom::bindings::str::DOMString;
 use crate::dom::characterdata::CharacterData;
@@ -16,6 +17,7 @@ use crate::dom::document::Document;
 use crate::dom::execcommand::basecommand::CommandName;
 use crate::dom::execcommand::commands::insertparagraph::execute_insert_paragraph_command;
 use crate::dom::execcommand::contenteditable::selection::SelectionDeletionStripWrappers;
+use crate::dom::html::htmlbrelement::HTMLBRElement;
 use crate::dom::selection::Selection;
 use crate::dom::text::Text;
 
@@ -73,6 +75,14 @@ pub(crate) fn execute_insert_text_command(
     // Step 6. Let node and offset be the active range's start node and offset.
     let mut node = active_range.start_container();
     let mut offset = active_range.start_offset();
+
+    // Never trap text insertion inside a void <br> element.
+    if node.is::<HTMLBRElement>() &&
+        let Some(parent) = node.GetParentNode()
+    {
+        offset = node.index();
+        node = parent;
+    }
 
     // Step 7. If node has a child whose index is offset − 1, and that child is a Text node, set node to that child, then set offset to node's length.
     if offset > 0 &&
@@ -141,7 +151,17 @@ pub(crate) fn execute_insert_text_command(
     // Step 14. Otherwise:
     else {
         // Step 14.1. If node has only one child, which is a collapsed line break, remove its child from it.
-        // TODO: Implement this.
+        if (node.is_block_node() || node.is_editing_host()) &&
+            node.children_count() == 1 &&
+            let Some(only_child) = node.GetFirstChild() &&
+            only_child.is::<HTMLBRElement>()
+        {
+            only_child.remove_self(cx);
+            let _ = selection.Collapse(cx, Some(&node), 0);
+            active_range = selection
+                .active_range(cx)
+                .expect("Must always have an active range.");
+        }
 
         // Step 14.2. Let text be the result of calling createTextNode(value) on the context object.
         let text = document.CreateTextNode(cx, value.clone());
