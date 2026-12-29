@@ -317,6 +317,10 @@ pub(crate) struct GlobalScope {
     /// Is considered in a secure context
     inherited_secure_context: Option<bool>,
 
+    /// Whether this global's agent cluster is cross-origin isolated (COOP + COEP).
+    /// <https://html.spec.whatwg.org/multipage/#concept-settings-object-cross-origin-isolated-capability>
+    cross_origin_isolated: Cell<bool>,
+
     /// Directory to store unminified scripts for this window if unminify-js
     /// opt is enabled.
     unminified_js_dir: Option<String>,
@@ -455,6 +459,7 @@ impl GlobalScope {
             console_group_stack: DomRefCell::new(Vec::new()),
             console_count_map: Default::default(),
             inherited_secure_context,
+            cross_origin_isolated: Cell::new(false),
             unminified_js_dir: unminify_js.then(|| unminified_path("unminified-js")),
             byte_length_queuing_strategy_size_function: OnceCell::new(),
             count_queuing_strategy_size_function: OnceCell::new(),
@@ -3006,6 +3011,15 @@ impl GlobalScope {
 
     pub(crate) fn inherited_secure_context(&self) -> Option<bool> {
         self.inherited_secure_context
+    }
+
+    /// <https://html.spec.whatwg.org/multipage/#concept-settings-object-cross-origin-isolated-capability>
+    pub(crate) fn cross_origin_isolated(&self) -> bool {
+        self.cross_origin_isolated.get()
+    }
+
+    pub(crate) fn set_cross_origin_isolated(&self, cross_origin_isolated: bool) {
+        self.cross_origin_isolated.set(cross_origin_isolated);
     }
 
     /// <https://html.spec.whatwg.org/multipage/#secure-context>

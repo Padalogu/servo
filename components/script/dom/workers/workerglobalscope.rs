@@ -27,7 +27,7 @@ use js::realm::CurrentRealm;
 use js::rust::{HandleValue, MutableHandleValue, ParentRuntime};
 use mime::Mime;
 use net_traits::blob_url_store::UrlWithBlobClaim;
-use net_traits::policy_container::PolicyContainer;
+use net_traits::policy_container::{EmbedderPolicy, PolicyContainer};
 use net_traits::request::{
     CredentialsMode, Destination, InsecureRequestsPolicy, ParserMetadata, RequestBuilder, RequestId,
 };
@@ -231,6 +231,25 @@ impl FetchResponseListener for ScriptFetchContext {
         // The processResponseConsumeBody steps defined inside
         // [run a worker](https://html.spec.whatwg.org/multipage/#run-a-worker)
         scope.process_response_for_workerscope(&metadata, &self.policy_container);
+
+        // <https://html.spec.whatwg.org/multipage/#check-a-global-object's-embedder-policy>
+        // If a cross-origin-isolated owner spawns a non-local dedicated worker whose
+        // script response does not opt into a COI-compatible COEP, fail the worker load.
+        if scope.is::<DedicatedWorkerGlobalScope>() &&
+            !metadata.final_url.is_local_scheme() &&
+            self.policy_container
+                .embedder_policy
+                .value
+                .is_compatible_with_cross_origin_isolation() &&
+            !scope
+                .policy_container()
+                .embedder_policy
+                .value
+                .is_compatible_with_cross_origin_isolation()
+        {
+            scope.on_complete(cx, None);
+            return;
+        }
 
         // The processResponseConsumeBody steps defined inside
         // [fetch a classic worker script](https://html.spec.whatwg.org/multipage/#fetch-a-classic-worker-script)
@@ -588,6 +607,11 @@ impl WorkerGlobalScope {
             .set_referrer_policy(referrer_policy);
     }
 
+    pub(crate) fn set_embedder_policy(&self, embedder_policy: EmbedderPolicy) {
+        Arc::make_mut(&mut *self.policy_container.borrow_mut())
+            .set_embedder_policy(embedder_policy);
+    }
+
     pub(crate) fn append_reporting_observer(&self, reporting_observer: &ReportingObserver) {
         self.reporting_observer_list
             .borrow_mut()
@@ -662,11 +686,19 @@ impl WorkerGlobalScope {
             // Step 1. If response's URL's scheme is "blob", then return a clone of response's URL's
             // blob URL entry's environment's policy container.
             self.set_csp_list(parent_policy_container.csp_list.clone());
+            self.set_embedder_policy(parent_policy_container.embedder_policy.clone());
             self.set_referrer_policy(parent_policy_container.get_referrer_policy());
             return;
         }
         // Step 3. Set result's CSP list to the result of parsing a response's Content Security Policies given response.
         self.set_csp_list(parse_csp_list_from_metadata(&metadata.headers));
+        // Step 4. Obtain an embedder policy given response and environment.
+        let embedder_policy = if metadata.final_url.is_potentially_trustworthy() {
+            EmbedderPolicy::parse_from_headers(metadata.headers.as_deref())
+        } else {
+            EmbedderPolicy::default()
+        };
+        self.set_embedder_policy(embedder_policy);
         // Step 5. Set result's referrer policy to the result of parsing the `Referrer-Policy`
         // header given response. [REFERRERPOLICY]
         let referrer_policy = metadata
@@ -1127,6 +1159,11 @@ impl WorkerGlobalScopeMethods<crate::DomTypeHolder> for WorkerGlobalScope {
     /// <https://w3c.github.io/webappsec-secure-contexts/#dom-windoworworkerglobalscope-issecurecontext>
     fn IsSecureContext(&self) -> bool {
         self.upcast::<GlobalScope>().is_secure_context()
+    }
+
+    /// <https://html.spec.whatwg.org/multipage/#dom-crossoriginisolated>
+    fn CrossOriginIsolated(&self) -> bool {
+        self.upcast::<GlobalScope>().cross_origin_isolated()
     }
 
     /// <https://html.spec.whatwg.org/multipage/#dom-structuredclone>

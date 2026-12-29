@@ -123,7 +123,7 @@ impl ServiceWorker {
         }
         // Step 7
         let data = structuredclone::write(cx, message, Some(transfer))?;
-        let incumbent = GlobalScope::incumbent().expect("no incumbent global?");
+        let incumbent = GlobalScope::incumbent().unwrap_or_else(|| self.global());
         let pipeline_id = incumbent.pipeline_id();
         let msg_vec = DOMMessage {
             origin: incumbent.origin().immutable().clone(),

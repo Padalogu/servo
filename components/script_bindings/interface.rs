@@ -12,12 +12,13 @@ use js::error::throw_type_error;
 use js::glue::UncheckedUnwrapObject;
 use js::jsapi::JS::CompartmentIterResult;
 use js::jsapi::{
-    CallArgs, CheckedUnwrapStatic, Compartment, CompartmentSpecifier, GetNonCCWObjectGlobal,
+    CallArgs, CheckedUnwrapStatic, Compartment, CompartmentHasLiveGlobal, CompartmentSpecifier,
+    GetFirstGlobalInCompartment, GetNonCCWObjectGlobal, GetObjectRealmOrNull,
     GetRealmGlobalOrNull, HandleObject as RawHandleObject, IsSharableCompartment,
     IsSystemCompartment, JS_GetFunctionObject, JS_NewStringCopyN, JS_SetReservedSlot, JSClass,
     JSClassOps, JSContext, JSFUN_CONSTRUCTOR, JSFunctionSpec, JSObject, JSPROP_PERMANENT,
     JSPROP_READONLY, JSPROP_RESOLVING, JSPropertySpec, JSString, JSTracer, ObjectOps,
-    OnNewGlobalHookOption, SymbolCode, TrueHandleValue, Value, jsid,
+    OnNewGlobalHookOption, RealmCreationOptionsRef, SymbolCode, TrueHandleValue, Value, jsid,
 };
 use js::jsval::{JSVal, NullValue, PrivateValue};
 use js::realm::AutoRealm;
@@ -134,6 +135,7 @@ impl InterfaceConstructorBehavior {
 pub(crate) type TraceHook = unsafe extern "C" fn(trc: *mut JSTracer, obj: *mut JSObject);
 
 /// Create a global object with the given class.
+#[expect(clippy::too_many_arguments)]
 pub(crate) unsafe fn create_global_object<D: DomTypes>(
     cx: &mut js::context::JSContext,
     class: &'static JSClass,
@@ -142,18 +144,22 @@ pub(crate) unsafe fn create_global_object<D: DomTypes>(
     mut rval: MutableHandleObject,
     origin: &MutableOrigin,
     use_system_compartment: bool,
+    cross_origin_isolated: bool,
 ) {
     assert!(rval.is_null());
 
+    let shared_memory_enabled =
+        cross_origin_isolated || servo_config::pref!(js_shared_memory_enabled);
+
     let mut options = RealmOptions::default();
     options.creationOptions_.traceGlobal_ = Some(trace);
-    options.creationOptions_.sharedMemoryAndAtomics_ =
-        servo_config::pref!(js_shared_memory_enabled);
+    options.creationOptions_.sharedMemoryAndAtomics_ = shared_memory_enabled;
+    options.creationOptions_.coopAndCoep_ = cross_origin_isolated;
     if use_system_compartment {
         options.creationOptions_.compSpec_ = CompartmentSpecifier::NewCompartmentAndZone;
         options.creationOptions_.__bindgen_anon_1.comp_ = std::ptr::null_mut();
     } else {
-        select_compartment(cx, &mut options);
+        select_compartment(cx, &mut options, shared_memory_enabled);
     }
 
     // “System or addon” principals control JIT policy (IsBaselineJitEnabled, IsIonEnabled) and WASM policy
@@ -197,42 +203,71 @@ pub(crate) unsafe fn create_global_object<D: DomTypes>(
 }
 
 /// Choose the compartment to create a new global object in.
-fn select_compartment(cx: &mut js::context::JSContext, options: &mut RealmOptions) {
-    type Data = *mut Compartment;
+fn select_compartment(
+    cx: &mut js::context::JSContext,
+    options: &mut RealmOptions,
+    shared_memory_enabled: bool,
+) {
+    struct Data {
+        compartment: *mut Compartment,
+        shared_memory_enabled: bool,
+    }
     unsafe extern "C" fn callback(
         _cx: *mut JSContext,
         data: *mut libc::c_void,
         compartment: *mut Compartment,
     ) -> CompartmentIterResult {
-        let data = data as *mut Data;
+        let data = unsafe { &mut *(data as *mut Data) };
 
         unsafe {
-            if !IsSharableCompartment(compartment) || IsSystemCompartment(compartment) {
+            if !IsSharableCompartment(compartment) ||
+                IsSystemCompartment(compartment) ||
+                !CompartmentHasLiveGlobal(compartment)
+            {
                 return CompartmentIterResult::KeepGoing;
             }
 
-            // Choose any sharable, non-system compartment in this context to allow
-            // same-agent documents to share JS and DOM objects.
-            *data = compartment;
+            let first_global = GetFirstGlobalInCompartment(compartment);
+            if first_global.is_null() {
+                return CompartmentIterResult::KeepGoing;
+            }
+            let realm = GetObjectRealmOrNull(first_global);
+            if realm.is_null() {
+                return CompartmentIterResult::KeepGoing;
+            }
+            let realm_options = RealmCreationOptionsRef(realm);
+            if realm_options.is_null() ||
+                (*realm_options).sharedMemoryAndAtomics_ != data.shared_memory_enabled
+            {
+                return CompartmentIterResult::KeepGoing;
+            }
+
+            // Choose any sharable, non-system compartment in this context with matching
+            // shared-memory isolation state, allowing same-agent documents to share JS
+            // and DOM objects while isolating cross-origin-isolated realms.
+            data.compartment = compartment;
         }
 
         CompartmentIterResult::Stop
     }
 
-    let mut compartment: Data = ptr::null_mut();
+    let mut data = Data {
+        compartment: ptr::null_mut(),
+        shared_memory_enabled,
+    };
     unsafe {
         JS_IterateCompartments(
             cx,
-            (&mut compartment) as *mut Data as *mut libc::c_void,
+            (&mut data) as *mut Data as *mut libc::c_void,
             Some(callback),
         );
     }
 
-    if compartment.is_null() {
+    if data.compartment.is_null() {
         options.creationOptions_.compSpec_ = CompartmentSpecifier::NewCompartmentAndZone;
     } else {
         options.creationOptions_.compSpec_ = CompartmentSpecifier::ExistingCompartment;
-        options.creationOptions_.__bindgen_anon_1.comp_ = compartment;
+        options.creationOptions_.__bindgen_anon_1.comp_ = data.compartment;
     }
 }
 

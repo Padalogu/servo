@@ -60,7 +60,10 @@ use crate::fetch::headers::determine_nosniff;
 use crate::filemanager_thread::FileManagerThreadMsg;
 use crate::http_status::HttpStatus;
 use crate::mime_classifier::{ApacheBugFlag, MimeClassifier};
-use crate::request::{Request, RequestBuilder};
+use crate::request::{
+    CacheMode, CredentialsMode, Destination, RedirectMode, Referrer, Request, RequestBuilder,
+    RequestMode,
+};
 use crate::pub_domains::Site;
 use crate::response::{Response, ResponseInit};
 
@@ -144,10 +147,24 @@ impl CustomResponse {
 #[derive(Clone, Debug, Deserialize, MallocSizeOf, Serialize)]
 pub struct CustomResponseMediator {
     pub response_chan: GenericCallback<Option<CustomResponse>>,
+    pub abort_register_chan: Option<GenericCallback<GenericCallback<Option<Vec<u8>>>>>,
     pub load_url: ServoUrl,
     pub scope_match_url: ServoUrl,
     pub method: String,
     pub headers: Vec<(String, Vec<u8>)>,
+    pub mode: RequestMode,
+    pub destination: Destination,
+    pub credentials_mode: CredentialsMode,
+    pub redirect_mode: RedirectMode,
+    pub cache_mode: CacheMode,
+    pub referrer: Referrer,
+    pub referrer_policy: ReferrerPolicy,
+    pub integrity_metadata: String,
+    pub keep_alive: bool,
+    pub reload_navigation: bool,
+    pub history_navigation: bool,
+    pub client_id: String,
+    pub resulting_client_id: String,
 }
 
 /// [Policies](https://w3c.github.io/webappsec-referrer-policy/#referrer-policy-states)
@@ -991,6 +1008,8 @@ pub enum FetchChannels {
 pub enum CoreResourceMsg {
     Fetch(RequestBuilder, FetchChannels),
     Cancel(Vec<RequestId>),
+    /// Cancel a single request carrying an optional serialized JS abort reason for ServiceWorker FetchEvent.
+    CancelWithReason(RequestId, Option<Vec<u8>>),
     /// Initiate a fetch in response to processing a redirection
     FetchRedirect(
         RequestBuilder,
@@ -1143,6 +1162,11 @@ enum ToFetchThreadMessage {
         forget: bool,
         core_resource_thread: CoreResourceThread,
     },
+    CancelWithReason {
+        request_id: RequestId,
+        reason: Option<Vec<u8>>,
+        core_resource_thread: CoreResourceThread,
+    },
     StartFetch(
         /* request_builder */ RequestBuilder,
         /* response_init */ Option<ResponseInit>,
@@ -1271,6 +1295,14 @@ impl FetchThread {
                     // during this time.
                     let _ = core_resource_thread.send(CoreResourceMsg::Cancel(request_ids));
                 },
+                Ok(ToFetchThreadMessage::CancelWithReason {
+                    request_id,
+                    reason,
+                    core_resource_thread,
+                }) => {
+                    let _ = core_resource_thread
+                        .send(CoreResourceMsg::CancelWithReason(request_id, reason));
+                },
                 Ok(ToFetchThreadMessage::Exit) | Err(_) => break,
             }
         }
@@ -1303,6 +1335,22 @@ impl FetchThread {
                 forget,
                 core_resource_thread: core_resource_thread.clone(),
             });
+        }
+    }
+
+    fn cancel_async_fetch_with_reason(
+        request_id: RequestId,
+        reason: Option<Vec<u8>>,
+        core_resource_thread: &CoreResourceThread,
+    ) {
+        if let Some(fetch_thread) = FETCH_THREAD.get() {
+            let _ = fetch_thread
+                .sender
+                .send(ToFetchThreadMessage::CancelWithReason {
+                    request_id,
+                    reason,
+                    core_resource_thread: core_resource_thread.clone(),
+                });
         }
     }
 
@@ -1341,6 +1389,16 @@ pub fn fetch_async(
 /// request has already completed or has not been fetched yet.
 pub fn cancel_async_fetch(request_ids: Vec<RequestId>, core_resource_thread: &CoreResourceThread) {
     FetchThread::cancel_async_fetch(request_ids, core_resource_thread, false /* forget */);
+}
+
+/// Instruct the resource thread to cancel an existing request and propagate an optional
+/// serialized JS abort reason to any intercepting ServiceWorker FetchEvent.
+pub fn cancel_async_fetch_with_reason(
+    request_id: RequestId,
+    reason: Option<Vec<u8>>,
+    core_resource_thread: &CoreResourceThread,
+) {
+    FetchThread::cancel_async_fetch_with_reason(request_id, reason, core_resource_thread);
 }
 
 /// Instruct the resource thread to cancel an existing request. Does nothing if the

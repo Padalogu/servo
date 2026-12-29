@@ -195,17 +195,12 @@ pub(crate) fn longest_prefix_match(stored_scope: &ServoUrl, potential_match: &Se
     if stored_scope.origin() != potential_match.origin() {
         return false;
     }
-    let scope_chars = stored_scope.path().chars();
-    let matching_chars = potential_match.path().chars();
-    if scope_chars.count() > matching_chars.count() {
-        return false;
-    }
-
-    stored_scope
-        .path()
-        .chars()
-        .zip(potential_match.path().chars())
-        .all(|(scope, matched)| scope == matched)
+    // Per W3C Service Worker spec (§ 3.2.2 Match Service Worker Registration),
+    // scope matching compares serialized URLs with exclude-fragment = true
+    // (preserving query strings so distinct `?q=...` / `?name=...` scopes do not collide).
+    let scope_str = stored_scope.as_str().split('#').next().unwrap_or("");
+    let match_str = potential_match.as_str().split('#').next().unwrap_or("");
+    match_str.starts_with(scope_str)
 }
 
 impl ServiceWorkerRegistrationMethods<crate::DomTypeHolder> for ServiceWorkerRegistration {

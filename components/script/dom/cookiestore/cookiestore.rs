@@ -38,6 +38,7 @@ use crate::dom::event::{Event, EventBubbles, EventCancelable};
 use crate::dom::eventtarget::EventTarget;
 use crate::dom::globalscope::GlobalScope;
 use crate::dom::promise::Promise;
+use crate::dom::serviceworkerglobalscope::ServiceWorkerGlobalScope;
 use crate::dom::window::Window;
 use crate::dom::{RootedPromise, TracedPromise};
 use crate::tasks::task_source::SendableTaskSource;
@@ -191,7 +192,7 @@ impl CookieStore {
             .send(CoreResourceMsg::NewCookieListener(
                 self.droppable.store_id,
                 callback,
-                self.global().creation_url(),
+                CookieStore::default_url(&self.global()),
             ));
         if res.is_err() {
             error!("Failed to send cookiestore message to resource threads");
@@ -238,8 +239,8 @@ impl CookieStoreMethods<crate::DomTypeHolder> for CookieStore {
             return p;
         }
 
-        // 4. Let url be settings’s creation URL.
-        let creation_url = global.creation_url();
+        // 4. Let url be settings’s creation URL (or registration scope URL in a ServiceWorker).
+        let creation_url = CookieStore::default_url(&global);
 
         let name = CookieStore::normalize(&name);
 
@@ -254,6 +255,10 @@ impl CookieStoreMethods<crate::DomTypeHolder> for CookieStore {
             ));
         if res.is_err() {
             error!("Failed to send cookiestore message to resource threads");
+            p.reject_error(
+                cx,
+                Error::Type(c"CookieStore communication failed".to_owned()),
+            );
         } else {
             self.in_flight
                 .safe_borrow_mut(cx.no_gc())
@@ -281,8 +286,8 @@ impl CookieStoreMethods<crate::DomTypeHolder> for CookieStore {
             return p;
         }
 
-        // 4. Let url be settings’s creation URL.
-        let creation_url = global.creation_url();
+        // 4. Let url be settings’s creation URL (or registration scope URL in a ServiceWorker).
+        let creation_url = CookieStore::default_url(&global);
 
         // 5. If options is empty, then return a promise rejected with a TypeError.
         // "is empty" is not strictly defined anywhere in the spec but the only value we require here is "url"
@@ -333,6 +338,10 @@ impl CookieStoreMethods<crate::DomTypeHolder> for CookieStore {
             ));
         if res.is_err() {
             error!("Failed to send cookiestore message to resource threads");
+            p.reject_error(
+                cx,
+                Error::Type(c"CookieStore communication failed".to_owned()),
+            );
         } else {
             self.in_flight
                 .safe_borrow_mut(cx.no_gc())
@@ -358,8 +367,8 @@ impl CookieStoreMethods<crate::DomTypeHolder> for CookieStore {
             p.reject_error(cx, Error::Security(None));
             return p;
         }
-        // 4. Let url be settings’s creation URL.
-        let creation_url = global.creation_url();
+        // 4. Let url be settings’s creation URL (or registration scope URL in a ServiceWorker).
+        let creation_url = CookieStore::default_url(&global);
 
         // Normalize name here rather than passing the un-nomarlized name around to the resource thread and back
         let name = CookieStore::normalize(&name);
@@ -375,6 +384,10 @@ impl CookieStoreMethods<crate::DomTypeHolder> for CookieStore {
                 ));
         if res.is_err() {
             error!("Failed to send cookiestore message to resource threads");
+            p.reject_error(
+                cx,
+                Error::Type(c"CookieStore communication failed".to_owned()),
+            );
         } else {
             self.in_flight
                 .safe_borrow_mut(cx.no_gc())
@@ -402,8 +415,8 @@ impl CookieStoreMethods<crate::DomTypeHolder> for CookieStore {
             return p;
         }
 
-        // 4. Let url be settings’s creation URL.
-        let creation_url = global.creation_url();
+        // 4. Let url be settings’s creation URL (or registration scope URL in a ServiceWorker).
+        let creation_url = CookieStore::default_url(&global);
 
         let mut final_url = creation_url.clone();
 
@@ -447,6 +460,10 @@ impl CookieStoreMethods<crate::DomTypeHolder> for CookieStore {
                 ));
         if res.is_err() {
             error!("Failed to send cookiestore message to resource threads");
+            p.reject_error(
+                cx,
+                Error::Type(c"CookieStore communication failed".to_owned()),
+            );
         } else {
             self.in_flight
                 .safe_borrow_mut(cx.no_gc())
@@ -484,7 +501,7 @@ impl CookieStoreMethods<crate::DomTypeHolder> for CookieStore {
             sameSite: CookieSameSite::Strict,
             partitioned: false,
         };
-        let creation_url = global.creation_url();
+        let creation_url = CookieStore::default_url(&global);
         let Some(cookie) = CookieStore::set_a_cookie(&creation_url, &properties) else {
             // If r is failure, then reject p with a TypeError and abort these steps.
             p.reject_error(cx, Error::Type(c"Invalid cookie".to_owned()));
@@ -503,6 +520,10 @@ impl CookieStoreMethods<crate::DomTypeHolder> for CookieStore {
             ));
         if res.is_err() {
             error!("Failed to send cookiestore message to resource threads");
+            p.reject_error(
+                cx,
+                Error::Type(c"CookieStore communication failed".to_owned()),
+            );
         } else {
             self.in_flight
                 .safe_borrow_mut(cx.no_gc())
@@ -530,8 +551,8 @@ impl CookieStoreMethods<crate::DomTypeHolder> for CookieStore {
             return p;
         }
 
-        // 4. Let url be settings’s creation URL.
-        let creation_url = global.creation_url();
+        // 4. Let url be settings’s creation URL (or registration scope URL in a ServiceWorker).
+        let creation_url = CookieStore::default_url(&global);
 
         // 6.1. Let r be the result of running set a cookie with url, options["name"], options["value"],
         // options["expires"], options["domain"], options["path"], options["sameSite"], and options["partitioned"].
@@ -552,6 +573,10 @@ impl CookieStoreMethods<crate::DomTypeHolder> for CookieStore {
             ));
         if res.is_err() {
             error!("Failed to send cookiestore message to resource threads");
+            p.reject_error(
+                cx,
+                Error::Type(c"CookieStore communication failed".to_owned()),
+            );
         } else {
             self.in_flight
                 .safe_borrow_mut(cx.no_gc())
@@ -590,8 +615,8 @@ impl CookieStoreMethods<crate::DomTypeHolder> for CookieStore {
             return p;
         }
 
-        // 4. Let url be settings’s creation URL.
-        let creation_url = global.creation_url();
+        // 4. Let url be settings’s creation URL (or registration scope URL in a ServiceWorker).
+        let creation_url = CookieStore::default_url(&global);
 
         // 6.1. Delete a cookie is defined as setting a cookie with value "deleted", expires = 0 (past),
         // respecting domain, path, partitioned, and NonHTTP source (never deleting HttpOnly cookies).
@@ -620,6 +645,10 @@ impl CookieStoreMethods<crate::DomTypeHolder> for CookieStore {
             ));
         if res.is_err() {
             error!("Failed to send cookiestore message to resource threads");
+            p.reject_error(
+                cx,
+                Error::Type(c"CookieStore communication failed".to_owned()),
+            );
         } else {
             self.in_flight
                 .safe_borrow_mut(cx.no_gc())
@@ -634,6 +663,14 @@ impl CookieStoreMethods<crate::DomTypeHolder> for CookieStore {
 }
 
 impl CookieStore {
+    fn default_url(global: &GlobalScope) -> ServoUrl {
+        if let Some(sw) = global.downcast::<ServiceWorkerGlobalScope>() {
+            sw.scope_url().clone()
+        } else {
+            global.creation_url()
+        }
+    }
+
     /// <https://cookiestore.spec.whatwg.org/#normalize-a-cookie-name-or-value>
     pub(crate) fn normalize(value: &USVString) -> String {
         value.trim_matches([' ', '\t']).into()

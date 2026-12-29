@@ -148,7 +148,8 @@ use servo_base::generic_channel::{
 use servo_base::id::{
     BrowsingContextId, CONSTELLATION_PIPELINE_NAMESPACE_ID, FIRST_CONTENT_PIPELINE_NAMESPACE_ID,
     HistoryStateId, MessagePortId, MessagePortRouterId, PainterId, PipelineId, PipelineNamespace,
-    PipelineNamespaceId, PipelineNamespaceRequest, ScriptEventLoopId, WebViewId, WorkerId,
+    PipelineNamespaceId, PipelineNamespaceRequest, ScriptEventLoopId, ServiceWorkerId, WebViewId,
+    WorkerId,
 };
 use servo_base::threadboost::{BoostAffinity, ThreadPriority};
 #[cfg(feature = "bluetooth")]
@@ -163,7 +164,9 @@ use servo_constellation_traits::{
     IFrameSizeMsg, LoadData, LogEntry, MessagePortMsg, NavigationHistoryBehavior, PaintMetricEvent,
     PortMessageTask, PortTransferInfo, RemoteFocusOperation, SWManagerSenders,
     ScreenshotReadinessResponse, ScriptToConstellationMessage, ScrollStateUpdate,
-    ServiceWorkerAlgorithm, ServiceWorkerManagerFactory, ServiceWorkerManagerMsg, ServiceWorkerMsg,
+    ServiceWorkerAlgorithm, ServiceWorkerAlgorithmResult, ServiceWorkerClientFrameType,
+    ServiceWorkerClientInfo, ServiceWorkerClientType, ServiceWorkerManagerFactory,
+    ServiceWorkerManagerMsg, ServiceWorkerMsg,
     SessionHistoryTraversalRequest, StructuredSerializedData, TargetSnapshotParams,
     TraversalDirection, UserContentManagerAction, WindowSizeType, WorkerAnimationFrameTick,
 };
@@ -230,6 +233,9 @@ struct MessagePortInfo {
 
     /// The id of the entangled port, if any.
     entangled_with: Option<MessagePortId>,
+
+    /// Storage/browsing partition `(is_private, container_id)` that owns this port.
+    partition: (bool, Option<String>),
 }
 
 #[cfg(feature = "webgpu")]
@@ -431,6 +437,19 @@ pub struct Constellation<STF, SWF> {
     /// A map of `(is_private, container_id, origin)` to sender to a Service worker manager.
     sw_managers: HashMap<(bool, Option<String>, ImmutableOrigin), GenericSender<ServiceWorkerMsg>>,
 
+    /// Active ServiceWorker controller assignment per live pipeline `(scope_url, worker_id)`.
+    sw_client_controllers: FxHashMap<PipelineId, (ServoUrl, ServiceWorkerId)>,
+
+    /// Registered `ServiceWorkerContainer` message delivery callback per live pipeline.
+    sw_client_callbacks: FxHashMap<PipelineId, GenericCallback<ServiceWorkerAlgorithmResult>>,
+
+    /// Buffered `Client.postMessage` payloads awaiting a live pipeline's `RegisterClientCallback`.
+    sw_pending_client_messages: FxHashMap<PipelineId, Vec<ServiceWorkerAlgorithmResult>>,
+
+    /// Partition & origin fallback for ServiceWorker threads whose originating registering
+    /// pipeline may have closed or navigated away.
+    sw_pipeline_partitions: FxHashMap<PipelineId, (bool, Option<String>, ImmutableOrigin)>,
+
     /// A channel for the constellation to send messages to the
     /// time profiler thread.
     pub(crate) time_profiler_chan: time::ProfilerChan,
@@ -446,8 +465,9 @@ pub struct Constellation<STF, SWF> {
     /// A map of message-port Id to info.
     message_ports: FxHashMap<MessagePortId, MessagePortInfo>,
 
-    /// A map of router-id to ipc-sender, to route messages to ports.
-    message_port_routers: FxHashMap<MessagePortRouterId, GenericCallback<MessagePortMsg>>,
+    /// A map of router-id to `(ipc-sender, (is_private, container_id))`, to route messages to ports.
+    message_port_routers:
+        FxHashMap<MessagePortRouterId, (GenericCallback<MessagePortMsg>, (bool, Option<String>))>,
 
     /// Bookkeeping for BroadcastChannel functionnality.
     broadcast_channels: BroadcastChannels,
@@ -749,6 +769,10 @@ where
                     container_threads_factory: state.container_threads_factory,
                     system_font_service: state.system_font_service,
                     sw_managers: Default::default(),
+                    sw_client_controllers: Default::default(),
+                    sw_client_callbacks: Default::default(),
+                    sw_pending_client_messages: Default::default(),
+                    sw_pipeline_partitions: Default::default(),
                     message_ports: Default::default(),
                     message_port_routers: Default::default(),
                     broadcast_channels: Default::default(),
@@ -999,6 +1023,10 @@ where
 
     fn partition_for_pipeline(&self, pipeline_id: PipelineId) -> (bool, Option<String>) {
         let Some(pipeline) = self.pipelines.get(&pipeline_id) else {
+            if let Some((is_private, container_id, _)) = self.sw_pipeline_partitions.get(&pipeline_id)
+            {
+                return (*is_private, container_id.clone());
+            }
             return (false, None);
         };
         if let Some(ctx) = self.browsing_contexts.get(&pipeline.browsing_context_id) {
@@ -1015,6 +1043,94 @@ where
             .get(&pipeline.webview_id)
             .map(|webview| webview.partition())
             .unwrap_or((false, None))
+    }
+
+    fn build_sw_client_info(&self, pipeline_id: PipelineId) -> Option<ServiceWorkerClientInfo> {
+        let pipeline = self.pipelines.get(&pipeline_id)?;
+        let ctx = self.browsing_contexts.get(&pipeline.browsing_context_id)?;
+        if ctx.pipeline_id != pipeline_id {
+            return None;
+        }
+        let frame_type = if ctx.parent_pipeline_id.is_some() {
+            ServiceWorkerClientFrameType::Nested
+        } else if pipeline.opener.is_some() {
+            ServiceWorkerClientFrameType::Auxiliary
+        } else {
+            ServiceWorkerClientFrameType::TopLevel
+        };
+        let webview = self.webviews.get(&pipeline.webview_id);
+        let visible = webview.map(|w| !w.hidden()).unwrap_or(false);
+        let focused =
+            webview.is_some_and(|w| w.focused_browsing_context_id == pipeline.browsing_context_id);
+        let controller_worker_id = self
+            .sw_client_controllers
+            .get(&pipeline_id)
+            .map(|(_, worker_id)| *worker_id);
+        Some(ServiceWorkerClientInfo {
+            id: pipeline_id.to_string(),
+            pipeline_id,
+            url: pipeline.url.clone(),
+            frame_type,
+            client_type: ServiceWorkerClientType::Window,
+            visible,
+            focused,
+            controller_worker_id,
+        })
+    }
+
+    fn notify_sw_client_navigated(&self, pipeline_id: PipelineId) {
+        let Some(pipeline) = self.pipelines.get(&pipeline_id) else {
+            return;
+        };
+        let (is_private, container_id) = self.partition_for_pipeline(pipeline_id);
+        if let Some(mgr) =
+            self.sw_managers
+                .get(&(is_private, container_id, pipeline.url.origin()))
+        {
+            let _ = mgr.send(ServiceWorkerMsg::ClientNavigated {
+                pipeline_id,
+                client_url: pipeline.url.clone(),
+            });
+        }
+    }
+
+    fn notify_sw_client_removed(
+        &mut self,
+        pipeline_id: PipelineId,
+        partition: (bool, Option<String>),
+        origin: ImmutableOrigin,
+    ) {
+        self.sw_client_callbacks.remove(&pipeline_id);
+        self.sw_pending_client_messages.remove(&pipeline_id);
+        self.sw_client_controllers.remove(&pipeline_id);
+        if let Some(mgr) = self.sw_managers.get(&(partition.0, partition.1, origin)) {
+            let _ = mgr.send(ServiceWorkerMsg::ClientRemoved { pipeline_id });
+        }
+    }
+
+    fn register_sw_client_callback(
+        &mut self,
+        pipeline_id: PipelineId,
+        callback: GenericCallback<ServiceWorkerAlgorithmResult>,
+    ) {
+        if let Some(pending) = self.sw_pending_client_messages.remove(&pipeline_id) {
+            for msg in pending {
+                let _ = callback.send(msg);
+            }
+        }
+        self.sw_client_callbacks.insert(pipeline_id, callback);
+    }
+
+    fn pipeline_has_service_worker(&self, pipeline_id: PipelineId) -> bool {
+        if self.sw_client_controllers.contains_key(&pipeline_id) {
+            return true;
+        }
+        let Some(pipeline) = self.pipelines.get(&pipeline_id) else {
+            return false;
+        };
+        let (is_private, container_id) = self.partition_for_pipeline(pipeline_id);
+        self.sw_managers
+            .contains_key(&(is_private, container_id, pipeline.url.origin()))
     }
 
     pub(crate) fn resource_and_storage_threads_for(
@@ -1134,6 +1250,8 @@ where
                     .send(net_traits::CoreResourceMsg::RemoveNetworkMediator(key.2));
             }
         }
+        self.sw_pipeline_partitions
+            .retain(|_, (is_private, cid, _)| *is_private || cid.as_deref() != Some(container_id.as_str()));
 
         if let Some((resource_threads, storage_threads)) = self.containers.remove(&container_id) {
             resource_threads.clear_cookies();
@@ -1631,16 +1749,26 @@ where
     fn handle_request_from_service_worker_manager(&mut self, message: ServiceWorkerManagerMsg) {
         match message {
             ServiceWorkerManagerMsg::UpdateWorkerState {
+                is_private,
+                container_id,
                 worker_id,
                 state,
                 origin,
             } => {
                 // Continuation of <https://w3c.github.io/ServiceWorker/#update-state-algorithm>
                 // Step 4: For each settingsObject of settingsObjects, queue a task on settingsObject’s responsible event loop
-                self.pipelines
+                let target_partition = (is_private, container_id);
+                let targets: Vec<PipelineId> = self
+                    .pipelines
                     .values()
-                    .filter(|pipeline| pipeline.url.origin() == origin)
-                    .for_each(|pipeline| {
+                    .filter(|pipeline| {
+                        pipeline.url.origin() == origin &&
+                            self.partition_for_pipeline(pipeline.id) == target_partition
+                    })
+                    .map(|pipeline| pipeline.id)
+                    .collect();
+                for pipeline_id in targets {
+                    if let Some(pipeline) = self.pipelines.get(&pipeline_id) {
                         if pipeline
                             .event_loop
                             .send(ScriptThreadMessage::UpdateServiceWorkerState {
@@ -1655,9 +1783,12 @@ where
                                 pipeline.id
                             );
                         }
-                    });
+                    }
+                }
             },
             ServiceWorkerManagerMsg::UpdateRegistrationState {
+                is_private,
+                container_id,
                 registration_id,
                 scope_url,
                 script_url,
@@ -1666,10 +1797,18 @@ where
                 active_worker,
                 origin,
             } => {
-                self.pipelines
+                let target_partition = (is_private, container_id);
+                let targets: Vec<PipelineId> = self
+                    .pipelines
                     .values()
-                    .filter(|pipeline| pipeline.url.origin() == origin)
-                    .for_each(|pipeline| {
+                    .filter(|pipeline| {
+                        pipeline.url.origin() == origin &&
+                            self.partition_for_pipeline(pipeline.id) == target_partition
+                    })
+                    .map(|pipeline| pipeline.id)
+                    .collect();
+                for pipeline_id in targets {
+                    if let Some(pipeline) = self.pipelines.get(&pipeline_id) {
                         let _ = pipeline.event_loop.send(
                             ScriptThreadMessage::UpdateServiceWorkerRegistrationState {
                                 pipeline_id: pipeline.id,
@@ -1681,30 +1820,198 @@ where
                                 active_worker,
                             },
                         );
-                    });
+                    }
+                }
             },
             ServiceWorkerManagerMsg::ControllerChanged {
+                is_private,
+                container_id,
                 origin,
                 scope_url,
                 script_url,
                 worker_id,
+                callback,
             } => {
-                self.pipelines
+                let target_partition = (is_private, container_id.clone());
+                let matched_pipelines: Vec<PipelineId> = self
+                    .pipelines
                     .values()
                     .filter(|pipeline| {
                         pipeline.url.origin() == origin &&
-                            pipeline.url.as_str().starts_with(scope_url.as_str())
+                            pipeline.url.as_str().starts_with(scope_url.as_str()) &&
+                            self.partition_for_pipeline(pipeline.id) == target_partition &&
+                            self.browsing_contexts
+                                .get(&pipeline.browsing_context_id)
+                                .is_some_and(|ctx| ctx.pipeline_id == pipeline.id)
                     })
-                    .for_each(|pipeline| {
+                    .map(|pipeline| pipeline.id)
+                    .collect();
+                for &pipeline_id in &matched_pipelines {
+                    self.sw_client_controllers
+                        .insert(pipeline_id, (scope_url.clone(), worker_id));
+                    if let Some(pipeline) = self.pipelines.get(&pipeline_id) {
                         let _ = pipeline.event_loop.send(
                             ScriptThreadMessage::ServiceWorkerControllerChanged {
-                                pipeline_id: pipeline.id,
+                                pipeline_id,
                                 scope_url: scope_url.clone(),
                                 script_url: script_url.clone(),
                                 worker_id,
                             },
                         );
+                    }
+                }
+                if let Some(mgr) = self
+                    .sw_managers
+                    .get(&(is_private, container_id, origin))
+                {
+                    let _ = mgr.send(ServiceWorkerMsg::SyncControlledClients {
+                        scope_url,
+                        pipeline_ids: matched_pipelines,
                     });
+                }
+                if let Some(cb) = callback {
+                    let _ = cb.send(());
+                }
+            },
+            ServiceWorkerManagerMsg::ClientControllerAssigned {
+                is_private,
+                container_id,
+                origin,
+                pipeline_id,
+                scope_url,
+                script_url,
+                worker_id,
+            } => {
+                let target_partition = (is_private, container_id);
+                if self.partition_for_pipeline(pipeline_id) == target_partition &&
+                    let Some(pipeline) = self.pipelines.get(&pipeline_id) &&
+                    pipeline.url.origin() == origin
+                {
+                    self.sw_client_controllers
+                        .insert(pipeline_id, (scope_url.clone(), worker_id));
+                    let _ = pipeline.event_loop.send(
+                        ScriptThreadMessage::ServiceWorkerControllerChanged {
+                            pipeline_id,
+                            scope_url,
+                            script_url,
+                            worker_id,
+                        },
+                    );
+                }
+            },
+            ServiceWorkerManagerMsg::ClearScopeControllers {
+                is_private,
+                container_id,
+                origin,
+                scope_url,
+            } => {
+                let target_partition = (is_private, container_id);
+                let to_remove: Vec<PipelineId> = self
+                    .sw_client_controllers
+                    .iter()
+                    .filter(|(pid, (scope, _))| {
+                        scope == &scope_url &&
+                            self.partition_for_pipeline(**pid) == target_partition &&
+                            self.pipelines
+                                .get(pid)
+                                .is_none_or(|p| p.url.origin() == origin)
+                    })
+                    .map(|(pid, _)| *pid)
+                    .collect();
+                for pid in to_remove {
+                    self.sw_client_controllers.remove(&pid);
+                }
+            },
+            ServiceWorkerManagerMsg::MatchAllClients {
+                is_private,
+                container_id,
+                origin,
+                worker_id,
+                include_uncontrolled,
+                client_type,
+                callback,
+            } => {
+                let mut clients = Vec::new();
+                if matches!(
+                    client_type,
+                    ServiceWorkerClientType::Window | ServiceWorkerClientType::All
+                ) {
+                    let target_partition = (is_private, container_id);
+                    for (&pipeline_id, pipeline) in &self.pipelines {
+                        if pipeline.url.origin() != origin {
+                            continue;
+                        }
+                        if self.partition_for_pipeline(pipeline_id) != target_partition {
+                            continue;
+                        }
+                        if !include_uncontrolled &&
+                            self.sw_client_controllers
+                                .get(&pipeline_id)
+                                .is_none_or(|(_, wid)| *wid != worker_id)
+                        {
+                            continue;
+                        }
+                        if let Some(info) = self.build_sw_client_info(pipeline_id) {
+                            clients.push(info);
+                        }
+                    }
+                }
+                let _ = callback.send(clients);
+            },
+            ServiceWorkerManagerMsg::GetClient {
+                is_private,
+                container_id,
+                origin,
+                client_id,
+                callback,
+            } => {
+                let target_partition = (is_private, container_id);
+                let found = self.pipelines.iter().find_map(|(&pipeline_id, pipeline)| {
+                    if pipeline.url.origin() != origin ||
+                        pipeline_id.to_string() != client_id ||
+                        self.partition_for_pipeline(pipeline_id) != target_partition
+                    {
+                        return None;
+                    }
+                    self.build_sw_client_info(pipeline_id)
+                });
+                let _ = callback.send(found);
+            },
+            ServiceWorkerManagerMsg::PostMessageToClient {
+                is_private,
+                container_id,
+                origin,
+                target_pipeline_id,
+                data,
+                source,
+                scope_url,
+                script_url,
+            } => {
+                let target_partition = (is_private, container_id);
+                if self.pipelines.contains_key(&target_pipeline_id) &&
+                    self.partition_for_pipeline(target_pipeline_id) == target_partition
+                {
+                    let msg = ServiceWorkerAlgorithmResult::MessageFromWorker {
+                        message: data,
+                        source,
+                        scope_url,
+                        script_url,
+                        origin,
+                    };
+                    if let Some(cb) = self.sw_client_callbacks.get(&target_pipeline_id) {
+                        let _ = cb.send(msg);
+                    } else {
+                        self.sw_pending_client_messages
+                            .entry(target_pipeline_id)
+                            .or_default()
+                            .push(msg);
+                    }
+                } else {
+                    warn!(
+                        "Unable to deliver Client.postMessage to target pipeline {:?}",
+                        target_pipeline_id
+                    );
+                }
             },
         }
     }
@@ -2074,7 +2381,8 @@ where
                 self.handle_messageport_shipped(port_id);
             },
             ScriptToConstellationMessage::NewMessagePortRouter(router_id, callback) => {
-                self.handle_new_messageport_router(router_id, callback);
+                let partition = self.partition_for_pipeline(source_pipeline_id);
+                self.handle_new_messageport_router(router_id, callback, partition);
             },
             ScriptToConstellationMessage::RemoveMessagePortRouter(router_id) => {
                 self.handle_remove_messageport_router(router_id);
@@ -2310,7 +2618,14 @@ where
             // Update pipeline url after redirections
             ScriptToConstellationMessage::SetFinalUrl(final_url) => {
                 // The script may have finished loading after we already started shutting down.
-                if let Some(ref mut pipeline) = self.pipelines.get_mut(&source_pipeline_id) {
+                let old_origin = self
+                    .pipelines
+                    .get(&source_pipeline_id)
+                    .map(|p| p.url.origin());
+                let partition = self.partition_for_pipeline(source_pipeline_id);
+                let updated = if let Some(ref mut pipeline) =
+                    self.pipelines.get_mut(&source_pipeline_id)
+                {
                     if !pipeline.is_sandboxed_opaque &&
                         final_url.as_str() != "about:blank" &&
                         final_url.as_str() != "about:srcdoc"
@@ -2318,9 +2633,27 @@ where
                         pipeline.effective_origin = final_url.origin();
                         pipeline.opaque_origin_latched = false;
                     }
-                    pipeline.url = final_url;
+                    pipeline.url = final_url.clone();
+                    true
                 } else {
                     warn!("constellation got set final url message for dead pipeline");
+                    false
+                };
+                if updated {
+                    if let Some(prev_origin) = old_origin &&
+                        prev_origin != final_url.origin()
+                    {
+                        self.sw_client_controllers.remove(&source_pipeline_id);
+                        if let Some(mgr) = self
+                            .sw_managers
+                            .get(&(partition.0, partition.1, prev_origin))
+                        {
+                            let _ = mgr.send(ServiceWorkerMsg::ClientRemoved {
+                                pipeline_id: source_pipeline_id,
+                            });
+                        }
+                    }
+                    self.notify_sw_client_navigated(source_pipeline_id);
                 }
             },
             ScriptToConstellationMessage::PostMessage {
@@ -2525,11 +2858,16 @@ where
             },
             ScriptToConstellationMessage::ForwardDOMMessage(msg_vec, scope_url) => {
                 let (is_private, container_id) = self.partition_for_pipeline(source_pipeline_id);
+                let source_client = self.build_sw_client_info(source_pipeline_id);
                 if let Some(mgr) =
                     self.sw_managers
                         .get(&(is_private, container_id, scope_url.origin()))
                 {
-                    let _ = mgr.send(ServiceWorkerMsg::ForwardDOMMessage(msg_vec, scope_url));
+                    let _ = mgr.send(ServiceWorkerMsg::ForwardDOMMessage {
+                        msg: msg_vec,
+                        scope_url,
+                        source_client,
+                    });
                 } else {
                     warn!("Unable to forward DOMMessage for postMessage call");
                 }
@@ -2709,6 +3047,9 @@ where
         origin: &ImmutableOrigin,
     ) -> Result<(), ()> {
         let Some(pipeline) = self.pipelines.get_mut(pipeline_id) else {
+            if let Some((_, _, sw_origin)) = self.sw_pipeline_partitions.get(pipeline_id) {
+                return if sw_origin == origin { Ok(()) } else { Err(()) };
+            }
             warn!("Received message from closed or unknown pipeline.");
             return Err(());
         };
@@ -2872,6 +3213,7 @@ where
                     let new_info = MessagePortInfo {
                         state: TransferState::Managed(router_id),
                         entangled_with: entry.get().entangled_with,
+                        partition: entry.get().partition.clone(),
                     };
                     entry.insert(new_info);
                 },
@@ -2906,6 +3248,7 @@ where
                     MessagePortInfo {
                         state: TransferState::TransferInProgress(current_buffer),
                         entangled_with: entry.entangled_with,
+                        partition: entry.partition,
                     }
                 },
                 TransferState::CompletionRequested(target_router_id, mut current_buffer) => {
@@ -2922,7 +3265,7 @@ where
                         current_buffer.push_front(task);
                     }
                     // Forward the buffered message-queue to complete the current transfer.
-                    if let Some(ipc_sender) = self.message_port_routers.get(&target_router_id) {
+                    if let Some((ipc_sender, _)) = self.message_port_routers.get(&target_router_id) {
                         if ipc_sender
                             .send(MessagePortMsg::CompletePendingTransfer(
                                 port_id,
@@ -2943,6 +3286,7 @@ where
                     MessagePortInfo {
                         state: TransferState::CompletionInProgress(target_router_id),
                         entangled_with: entry.entangled_with,
+                        partition: entry.partition,
                     }
                 },
                 _ => {
@@ -2960,6 +3304,10 @@ where
         router_id: MessagePortRouterId,
         ports: Vec<MessagePortId>,
     ) {
+        let router_partition = self
+            .message_port_routers
+            .get(&router_id)
+            .map(|(_, partition)| partition.clone());
         let mut response = FxHashMap::default();
         for port_id in ports.into_iter() {
             let Some(entry) = self.message_ports.remove(&port_id) else {
@@ -2968,6 +3316,16 @@ where
                 );
                 continue;
             };
+            if let Some(ref expected_partition) = router_partition &&
+                &entry.partition != expected_partition
+            {
+                warn!(
+                    "Blocked cross-partition MessagePort transfer for {port_id:?} between {:?} and {:?}",
+                    entry.partition, expected_partition
+                );
+                self.message_ports.insert(port_id, entry);
+                continue;
+            }
             let new_info = match entry.state {
                 TransferState::TransferInProgress(buffer) => {
                     response.insert(
@@ -2983,6 +3341,7 @@ where
                     MessagePortInfo {
                         state: TransferState::CompletionInProgress(router_id),
                         entangled_with: entry.entangled_with,
+                        partition: entry.partition,
                     }
                 },
                 TransferState::CompletionFailed(buffer) |
@@ -3002,10 +3361,12 @@ where
                     MessagePortInfo {
                         state: TransferState::CompletionRequested(router_id, buffer),
                         entangled_with: entry.entangled_with,
+                        partition: entry.partition,
                     }
                 },
                 _ => {
                     warn!("Unexpected complete port transfer message received");
+                    self.message_ports.insert(port_id, entry);
                     continue;
                 },
             };
@@ -3014,7 +3375,7 @@ where
 
         if !response.is_empty() {
             // Forward the buffered message-queue.
-            if let Some(ipc_sender) = self.message_port_routers.get(&router_id) {
+            if let Some((ipc_sender, _)) = self.message_port_routers.get(&router_id) {
                 if ipc_sender
                     .send(MessagePortMsg::CompleteTransfer(response))
                     .is_err()
@@ -3040,7 +3401,7 @@ where
                 // In both the managed and completion of a transfer case, we forward the message.
                 // Note that in both cases, if the port is transferred before the message is handled,
                 // it will be sent back here and buffered while the transfer is ongoing.
-                if let Some(ipc_sender) = self.message_port_routers.get(router_id) {
+                if let Some((ipc_sender, _)) = self.message_port_routers.get(router_id) {
                     let _ = ipc_sender.send(MessagePortMsg::NewTask(port_id, task));
                 } else {
                     warn!("No message-port sender for {:?}", router_id);
@@ -3081,9 +3442,10 @@ where
         &mut self,
         router_id: MessagePortRouterId,
         message_port_callbacks: GenericCallback<MessagePortMsg>,
+        partition: (bool, Option<String>),
     ) {
         self.message_port_routers
-            .insert(router_id, message_port_callbacks);
+            .insert(router_id, (message_port_callbacks, partition));
     }
 
     fn handle_remove_messageport_router(&mut self, router_id: MessagePortRouterId) {
@@ -3091,6 +3453,11 @@ where
     }
 
     fn handle_new_messageport(&mut self, router_id: MessagePortRouterId, port_id: MessagePortId) {
+        let partition = self
+            .message_port_routers
+            .get(&router_id)
+            .map(|(_, partition)| partition.clone())
+            .unwrap_or((false, None));
         match self.message_ports.entry(port_id) {
             // If it's a new port, we should not know about it.
             Entry::Occupied(_) => warn!(
@@ -3101,6 +3468,7 @@ where
                 let info = MessagePortInfo {
                     state: TransferState::Managed(router_id),
                     entangled_with: None,
+                    partition,
                 };
                 entry.insert(info);
             },
@@ -3157,7 +3525,7 @@ where
                     // and if it has been transfered out by the time the message is received,
                     // it will be ignored,
                     // and disentanglement will be completed as part of the transfer.
-                    if let Some(ipc_sender) = self.message_port_routers.get(router_id) {
+                    if let Some((ipc_sender, _)) = self.message_port_routers.get(router_id) {
                         let _ = ipc_sender.send(MessagePortMsg::CompleteDisentanglement(port2));
                     } else {
                         warn!("No message-port sender for {:?}", router_id);
@@ -3184,6 +3552,31 @@ where
         pipeline_id: PipelineId,
         algorithm: ServiceWorkerAlgorithm,
     ) {
+        if let ServiceWorkerAlgorithm::RegisterClientCallback {
+            storage_key,
+            client_url,
+            result_handler,
+        } = algorithm
+        {
+            if self
+                .check_origin_against_pipeline(&pipeline_id, &storage_key)
+                .is_err()
+            {
+                return warn!(
+                    "Attempt to register SW client callback from mismatched origin."
+                );
+            }
+            self.register_sw_client_callback(pipeline_id, result_handler);
+            let (is_private, container_id) = self.partition_for_pipeline(pipeline_id);
+            if let Some(mgr) = self.sw_managers.get(&(is_private, container_id, storage_key)) {
+                let _ = mgr.send(ServiceWorkerMsg::ClientNavigated {
+                    pipeline_id,
+                    client_url,
+                });
+            }
+            return;
+        }
+
         let origin = match &algorithm {
             ServiceWorkerAlgorithm::StartRegister(job) => job.storage_key.clone(),
             ServiceWorkerAlgorithm::Unregister(job) => job.storage_key.clone(),
@@ -3193,6 +3586,7 @@ where
             },
             ServiceWorkerAlgorithm::GetRegistrations { storage_key, .. } => storage_key.clone(),
             ServiceWorkerAlgorithm::WaitForReady { storage_key, .. } => storage_key.clone(),
+            ServiceWorkerAlgorithm::RegisterClientCallback { .. } => unreachable!(),
         };
 
         if self
@@ -3204,14 +3598,41 @@ where
             );
         }
 
+        // Remember this client's ServiceWorkerContainer callback for targeted Client.postMessage.
+        match &algorithm {
+            ServiceWorkerAlgorithm::StartRegister(job) |
+            ServiceWorkerAlgorithm::Unregister(job) |
+            ServiceWorkerAlgorithm::Update(job) => {
+                self.register_sw_client_callback(pipeline_id, job.client.clone());
+            },
+            ServiceWorkerAlgorithm::MatchServiceWorkerRegistration { result_handler, .. } |
+            ServiceWorkerAlgorithm::GetRegistrations { result_handler, .. } |
+            ServiceWorkerAlgorithm::WaitForReady { result_handler, .. } => {
+                self.register_sw_client_callback(pipeline_id, result_handler.clone());
+            },
+            ServiceWorkerAlgorithm::RegisterClientCallback { .. } => unreachable!(),
+        }
+
         let (is_private, container_id) = self.partition_for_pipeline(pipeline_id);
+        match &algorithm {
+            ServiceWorkerAlgorithm::StartRegister(job) | ServiceWorkerAlgorithm::Update(job) => {
+                if let Some(ref scope_things) = job.scope_things {
+                    self.sw_pipeline_partitions.insert(
+                        scope_things.init.pipeline_id,
+                        (is_private, container_id.clone(), origin.clone()),
+                    );
+                }
+            },
+            _ => {},
+        }
+
         let (resource_threads, _) =
             self.resource_and_storage_threads_for(is_private, container_id.as_deref());
 
         // This match is equivalent to Entry.or_insert_with but allows for early return.
         let sw_manager = match self
             .sw_managers
-            .entry((is_private, container_id, origin.clone()))
+            .entry((is_private, container_id.clone(), origin.clone()))
         {
             Entry::Occupied(entry) => entry.into_mut(),
             Entry::Vacant(entry) => {
@@ -3219,6 +3640,8 @@ where
                     generic_channel::channel().expect("Failed to create IPC channel!");
 
                 let sw_senders = SWManagerSenders {
+                    is_private,
+                    container_id,
                     constellation_sender: self.sw_manager_sender.clone(),
                     resource_threads,
                     own_sender: own_sender.clone(),
@@ -3294,6 +3717,8 @@ where
 
     fn handle_clear_all_service_workers(&mut self) {
         let entries: Vec<_> = self.sw_managers.drain().collect();
+        self.sw_client_controllers.clear();
+        self.sw_pipeline_partitions.clear();
         for ((is_private, container_id, origin), mgr) in entries {
             let _ = mgr.send(ServiceWorkerMsg::Exit);
             if let Some(threads) = self.resource_threads_ref(is_private, container_id.as_deref()) {
@@ -3736,9 +4161,11 @@ where
             }
         }
 
+        let partition = self.partition_for_pipeline(pipeline_id);
         let Some(pipeline) = self.pipelines.remove(&pipeline_id) else {
             return;
         };
+        self.notify_sw_client_removed(pipeline_id, partition, pipeline.url.origin());
 
         // Let the embedding layer release resources it is holding on this pipeline's behalf.
         self.constellation_to_embedder_proxy
@@ -5922,10 +6349,10 @@ where
                 },
             };
 
-        let old_bfcache_eligible = self
-            .pipelines
-            .get(&old_pipeline_id)
-            .is_some_and(|pipeline| pipeline.bfcache_eligible);
+        let old_bfcache_eligible = !self.pipeline_has_service_worker(old_pipeline_id) &&
+            self.pipelines
+                .get(&old_pipeline_id)
+                .is_some_and(|pipeline| pipeline.bfcache_eligible);
         if old_bfcache_eligible {
             if let Some(pipeline) = self.pipelines.get_mut(&old_pipeline_id) {
                 pipeline.set_has_active_document(false);
@@ -6717,6 +7144,7 @@ where
 
         let old_bfcache_eligible = old_pipeline_id.is_some_and(|old_id| {
             change.replace.is_none() &&
+                !self.pipeline_has_service_worker(old_id) &&
                 self.pipelines
                     .get(&old_id)
                     .is_some_and(|pipeline| pipeline.bfcache_eligible)
@@ -7001,18 +7429,36 @@ where
         if let Some(parent_pipeline_id) = parent_pipeline_id &&
             let Some(parent_pipeline) = self.pipelines.get(&parent_pipeline_id)
         {
+            let reason = if change.replace.is_some() {
+                UpdatePipelineIdReason::Traversal
+            } else {
+                UpdatePipelineIdReason::Navigation
+            };
             let msg = ScriptThreadMessage::UpdatePipelineId(
                 parent_pipeline_id,
                 change.browsing_context_id,
                 webview_id,
                 pipeline_id,
-                UpdatePipelineIdReason::Navigation,
+                reason,
             );
             let _ = parent_pipeline.event_loop.send(msg);
         }
 
         let browsing_context_id = change.browsing_context_id;
+        let replaced_pipeline_info = self
+            .browsing_contexts
+            .get(&browsing_context_id)
+            .map(|ctx| ctx.pipeline_id)
+            .filter(|&old_id| old_id != pipeline_id)
+            .and_then(|old_id| {
+                let origin = self.pipelines.get(&old_id)?.url.origin();
+                Some((old_id, self.partition_for_pipeline(old_id), origin))
+            });
         self.change_session_history(change);
+        if let Some((old_id, old_partition, old_origin)) = replaced_pipeline_info {
+            self.notify_sw_client_removed(old_id, old_partition, old_origin);
+        }
+        self.notify_sw_client_navigated(pipeline_id);
 
         let is_active_nonzero_viewport = self
             .browsing_contexts

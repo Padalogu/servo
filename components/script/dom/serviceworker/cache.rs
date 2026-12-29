@@ -72,6 +72,8 @@ struct CachedEntryMeta {
     request_url: String,
     request_method: String,
     request_headers: Vec<(String, Vec<u8>)>,
+    request_reload_navigation: bool,
+    request_history_navigation: bool,
     response_url: String,
     response_status: u16,
     response_status_text: Vec<u8>,
@@ -86,6 +88,8 @@ impl CachedEntryMeta {
             request_url: self.request_url,
             request_method: self.request_method,
             request_headers: self.request_headers,
+            request_reload_navigation: self.request_reload_navigation,
+            request_history_navigation: self.request_history_navigation,
             response_url: self.response_url,
             response_status: self.response_status,
             response_status_text: self.response_status_text,
@@ -115,11 +119,14 @@ fn validate_cache_put_request(request: &Request) -> Result<(), Error> {
     Ok(())
 }
 
+#[allow(clippy::too_many_arguments)]
 fn capture_response_meta(
     cx: &mut JSContext,
     request_url: String,
     request_method: String,
     request_headers: Vec<(String, Vec<u8>)>,
+    request_reload_navigation: bool,
+    request_history_navigation: bool,
     response: &Response,
 ) -> Result<CachedEntryMeta, Error> {
     let response_type = match response.Type() {
@@ -153,6 +160,8 @@ fn capture_response_meta(
         request_url,
         request_method,
         request_headers,
+        request_reload_navigation,
+        request_history_navigation,
         response_url: response.Url().0,
         response_status: response.Status(),
         response_status_text: response.StatusText().into(),
@@ -541,10 +550,16 @@ impl CacheMethods<crate::DomTypeHolder> for Cache {
                 promise.reject_error(cx, err);
                 return promise;
             }
+            let (req_reload_nav, req_history_nav) = {
+                let net_req = req.request();
+                (net_req.reload_navigation, net_req.history_navigation)
+            };
             req_metas.push((
                 req.request().current_url().into_string(),
                 String::from_utf8_lossy(&req.Method()).into_owned(),
                 req.Headers(cx).sort_and_combine(),
+                req_reload_nav,
+                req_history_nav,
             ));
             fetch_promises.push(Fetch(
                 &global,
@@ -572,7 +587,9 @@ impl CacheMethods<crate::DomTypeHolder> for Cache {
             let cache = trusted_success.root();
             let mut validated = Vec::with_capacity(results.len());
 
-            for ((req_url, req_method, req_headers), val) in req_metas.iter().zip(results) {
+            for ((req_url, req_method, req_headers, req_reload_nav, req_history_nav), val) in
+                req_metas.iter().zip(results)
+            {
                 let Ok(ConversionResult::Success(resp)) =
                     <DomRoot<Response> as FromJSValConvertible>::from_jsval(cx, val, ())
                 else {
@@ -595,6 +612,8 @@ impl CacheMethods<crate::DomTypeHolder> for Cache {
                     req_url.clone(),
                     req_method.clone(),
                     req_headers.clone(),
+                    *req_reload_nav,
+                    *req_history_nav,
                     &resp,
                 ) {
                     Ok(meta) => meta,
@@ -707,7 +726,14 @@ impl CacheMethods<crate::DomTypeHolder> for Cache {
             return promise;
         }
 
-        let request_url = req.request().current_url().into_string();
+        let (request_url, request_reload_navigation, request_history_navigation) = {
+            let net_req = req.request();
+            (
+                net_req.current_url().into_string(),
+                net_req.reload_navigation,
+                net_req.history_navigation,
+            )
+        };
         let request_method = String::from_utf8_lossy(&req.Method()).into_owned();
         let request_headers = req.Headers(cx).sort_and_combine();
         let meta = match capture_response_meta(
@@ -715,6 +741,8 @@ impl CacheMethods<crate::DomTypeHolder> for Cache {
             request_url,
             request_method,
             request_headers,
+            request_reload_navigation,
+            request_history_navigation,
             response,
         ) {
             Ok(meta) => meta,

@@ -322,6 +322,7 @@ impl SharedWorkerGlobalScope {
         credentials: CredentialsMode,
         extended_lifetime: bool,
         registration_id: Uuid,
+        cross_origin_isolated: bool,
         cx: &mut js::context::JSContext,
     ) -> DomRoot<SharedWorkerGlobalScope> {
         let scope = Box::new(SharedWorkerGlobalScope::new_inherited(
@@ -352,6 +353,9 @@ impl SharedWorkerGlobalScope {
             extended_lifetime,
             registration_id,
         ));
+        scope
+            .upcast::<GlobalScope>()
+            .set_cross_origin_isolated(cross_origin_isolated);
         SharedWorkerGlobalScopeBinding::Wrap::<crate::DomTypeHolder>(cx, &scope.origin(), scope)
     }
 
@@ -395,6 +399,7 @@ impl SharedWorkerGlobalScope {
         let origin = current_global.origin().immutable().clone();
         let referrer = current_global.get_referrer();
         let is_secure_context = current_global.is_secure_context();
+        let cross_origin_isolated = current_global.cross_origin_isolated();
         let current_global_ancestor_trustworthy = current_global.has_trustworthy_ancestor_origin();
         let is_nested_browsing_context = current_global.is_nested_browsing_context();
         let worker_name = worker_name.to_string();
@@ -504,6 +509,7 @@ impl SharedWorkerGlobalScope {
                     credentials,
                     extended_lifetime,
                     registration_id,
+                    cross_origin_isolated,
                     cx,
                 );
 
@@ -836,5 +842,9 @@ impl SharedWorkerGlobalScopeMethods<crate::DomTypeHolder> for SharedWorkerGlobal
 impl HasOrigin for SharedWorkerGlobalScope {
     fn origin(&self) -> MutableOrigin {
         self.upcast::<WorkerGlobalScope>().origin()
+    }
+
+    fn is_cross_origin_isolated(&self) -> bool {
+        self.upcast::<GlobalScope>().cross_origin_isolated()
     }
 }

@@ -5,8 +5,8 @@
 #![cfg_attr(crown, allow(crown::jscontext_first_arg))]
 
 use std::rc::Rc;
-use std::sync::Arc;
-use std::sync::atomic::AtomicBool;
+use std::sync::{Arc, Mutex};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
@@ -26,23 +26,29 @@ use js::rust::HandleValue;
 use mime::Mime;
 use net_traits::blob_url_store::UrlWithBlobClaim;
 use net_traits::request::{
-    CredentialsMode, Destination, InsecureRequestsPolicy, ParserMetadata, Referrer, RequestBuilder,
+    CacheMode, CredentialsMode, Destination, InsecureRequestsPolicy, ParserMetadata, Referrer,
+    RequestBuilder,
 };
 use net_traits::{CustomResponse, CustomResponseMediator};
 use rand::random;
 use script_bindings::interfaces::HasOrigin;
-use servo_base::generic_channel::{GenericReceiver, GenericSend, GenericSender, RoutedReceiver};
+use servo_base::generic_channel::{
+    GenericCallback, GenericReceiver, GenericSend, GenericSender, RoutedReceiver,
+};
 use servo_base::id::{PipelineId, ServiceWorkerId, ServiceWorkerRegistrationId, WebViewId};
 use servo_config::pref;
 use servo_constellation_traits::{
-    JobError, ScopeThings, ServiceWorkerMsg, WorkerGlobalScopeInit, WorkerScriptLoadOrigin,
+    JobError, ScopeThings, ServiceWorkerClientInfo, ServiceWorkerMsg, StructuredSerializedData,
+    WorkerGlobalScopeInit, WorkerScriptLoadOrigin,
 };
 use servo_url::{MutableOrigin, ServoUrl};
 use style::thread_state::{self, ThreadState};
 
-use crate::dom::abstractworker::WorkerScriptMsg;
+use crate::dom::abstractworker::{MessageData, WorkerScriptMsg};
 use crate::dom::abstractworkerglobalscope::{WorkerEventLoopMethods, run_worker_event_loop};
 use crate::dom::bindings::codegen::Bindings::ClientBinding::FrameType;
+use crate::dom::bindings::codegen::Bindings::ReadableStreamDefaultReaderBinding::ReadableStreamDefaultReaderMethods;
+use crate::dom::bindings::codegen::Bindings::RequestBinding::RequestMethods;
 use crate::dom::bindings::codegen::Bindings::ResponseBinding::{
     ResponseMethods, ResponseType as DOMResponseType,
 };
@@ -50,7 +56,10 @@ use crate::dom::bindings::codegen::Bindings::ServiceWorkerGlobalScopeBinding;
 use crate::dom::bindings::codegen::Bindings::ServiceWorkerGlobalScopeBinding::ServiceWorkerGlobalScopeMethods;
 use crate::dom::bindings::codegen::Bindings::WorkerBinding::WorkerType;
 use crate::dom::bindings::codegen::UnionTypes::ClientOrServiceWorkerOrMessagePort;
+use crate::dom::bindings::error::{Error, ErrorToJsval};
 use crate::dom::bindings::inheritance::Castable;
+use crate::dom::bindings::refcounted::Trusted;
+use crate::dom::bindings::reflector::DomGlobal;
 use crate::dom::bindings::root::{DomRoot, MutNullableDom};
 use crate::dom::bindings::str::DOMString;
 use crate::dom::bindings::structuredclone;
@@ -58,6 +67,7 @@ use crate::dom::bindings::trace::CustomTraceable;
 use crate::dom::bindings::utils::define_all_exposed_interfaces;
 use crate::dom::client::Client;
 use crate::dom::clients::Clients;
+use crate::dom::cookiestore::cookiestore::CookieStore;
 use crate::dom::csp::Violation;
 #[cfg(feature = "devtools")]
 use crate::dom::debugger::debuggerglobalscope::DebuggerGlobalScope;
@@ -71,8 +81,10 @@ use crate::dom::fetchevent::FetchEvent;
 use crate::dom::globalscope::GlobalScope;
 use crate::dom::promise::{Promise, RootedPromise, wait_for_all};
 use crate::dom::serviceworkerregistration::ServiceWorkerRegistration;
+use crate::dom::stream::readablestreamdefaultreader::ReadableStreamDefaultReader;
 #[cfg(feature = "webgpu")]
 use crate::dom::webgpu::identityhub::IdentityHub;
+use crate::dom::windowclient::WindowClient;
 use crate::dom::worker::TrustedWorkerAddress;
 use crate::dom::workerglobalscope::{
     WorkerDebuggerGlobalScope, WorkerDevtoolsControlMsg, WorkerGlobalScope,
@@ -92,6 +104,11 @@ use crate::tasks::task_queue::{QueuedTask, QueuedTaskConversion, TaskQueue};
 pub(crate) enum ServiceWorkerScriptMsg {
     /// Message common to all workers
     CommonWorker(WorkerScriptMsg),
+    /// DOM message posted from a client window with live client metadata
+    ClientDOMMessage {
+        msg: MessageData,
+        source_client: Option<ServiceWorkerClientInfo>,
+    },
     /// Dispatch `install` ExtendableEvent and report completion to ServiceWorkerManager
     Install,
     /// Dispatch `activate` ExtendableEvent and report completion to ServiceWorkerManager
@@ -205,6 +222,8 @@ pub(crate) struct ServiceWorkerGlobalScope {
     clients: MutNullableDom<Clients>,
 
     registration: MutNullableDom<ServiceWorkerRegistration>,
+
+    cookie_store: MutNullableDom<CookieStore>,
 }
 
 impl WorkerEventLoopMethods for ServiceWorkerGlobalScope {
@@ -294,6 +313,7 @@ impl ServiceWorkerGlobalScope {
             webview_id,
             clients: Default::default(),
             registration: Default::default(),
+            cookie_store: Default::default(),
         }
     }
 
@@ -351,6 +371,10 @@ impl ServiceWorkerGlobalScope {
         self.webview_id
     }
 
+    pub(crate) fn scope_url(&self) -> &ServoUrl {
+        &self.scope_url
+    }
+
     /// <https://w3c.github.io/ServiceWorker/#run-service-worker-algorithm>
     #[expect(unsafe_code)]
     #[allow(clippy::too_many_arguments)]
@@ -367,6 +391,7 @@ impl ServiceWorkerGlobalScope {
         font_context: Arc<FontContext>,
         worker_id: ServiceWorkerId,
         registration_id: ServiceWorkerRegistrationId,
+        existing_script_bytes: Option<Vec<u8>>,
     ) -> JoinHandle<()> {
         let ScopeThings {
             script_url,
@@ -470,7 +495,7 @@ impl ServiceWorkerGlobalScope {
                     .map(Referrer::ReferrerUrl)
                     .unwrap_or_else(|| global_scope.get_referrer());
 
-                let request = RequestBuilder::new(
+                let mut request = RequestBuilder::new(
                     Some(webview_id),
                     UrlWithBlobClaim::from_url_without_having_claimed_blob(script_url),
                     referrer,
@@ -483,6 +508,9 @@ impl ServiceWorkerGlobalScope {
                 .referrer_policy(referrer_policy)
                 .policy_container(global_scope.policy_container())
                 .origin(origin);
+                if existing_script_bytes.is_some() {
+                    request = request.cache_mode(CacheMode::Reload);
+                }
 
                 let (url, source) = match load_whole_resource(
                     request,
@@ -497,6 +525,8 @@ impl ServiceWorkerGlobalScope {
                             scope_url: scope_url_notify,
                             worker_id,
                             ok: false,
+                            unchanged: false,
+                            script_bytes: None,
                             error: Some(JobError::TypeError),
                         });
                         global_scope.tear_down();
@@ -519,6 +549,8 @@ impl ServiceWorkerGlobalScope {
                                     scope_url: scope_url_notify,
                                     worker_id,
                                     ok: false,
+                                    unchanged: false,
+                                    script_bytes: None,
                                     error: Some(err),
                                 });
                             global_scope.tear_down();
@@ -529,6 +561,20 @@ impl ServiceWorkerGlobalScope {
                     },
                 };
 
+                if existing_script_bytes.as_deref() == Some(source.as_slice()) {
+                    let _ = swmanager_sender_notify.send(ServiceWorkerMsg::WorkerScriptLoaded {
+                        scope_url: scope_url_notify,
+                        worker_id,
+                        ok: true,
+                        unchanged: true,
+                        script_bytes: None,
+                        error: None,
+                    });
+                    global_scope.tear_down();
+                    worker_global_scope.clear_js_runtime();
+                    return;
+                }
+
                 unsafe {
                     JS_AddInterruptCallback(cx.raw_cx(), Some(interrupt_callback));
                 }
@@ -537,6 +583,12 @@ impl ServiceWorkerGlobalScope {
                     let mut realm = enter_auto_realm(cx, worker_global_scope);
                     let mut realm = realm.current_realm();
                     define_all_exposed_interfaces(&mut realm, global_scope);
+                    if pref!(dom_cookiestore_enabled) {
+                        let cookie_store = CookieStore::new(&mut realm, global_scope);
+                        service_worker_global_scope
+                            .cookie_store
+                            .set(Some(&cookie_store));
+                    }
 
                     let script = global_scope.create_a_classic_script(
                         &mut realm,
@@ -556,6 +608,8 @@ impl ServiceWorkerGlobalScope {
                     scope_url: scope_url_notify,
                     worker_id,
                     ok: eval_ok,
+                    unchanged: false,
+                    script_bytes: eval_ok.then_some(source),
                     error: (!eval_ok).then_some(JobError::TypeError),
                 });
 
@@ -687,13 +741,80 @@ impl ServiceWorkerGlobalScope {
         let mut realm = enter_auto_realm(cx, scope);
         let cx = &mut realm.current_realm();
 
-        let request = Request::from_sw_mediator(
-            cx,
-            global,
-            mediator.load_url.clone(),
-            &mediator.method,
-            &mediator.headers,
-        );
+        let request = Request::from_sw_mediator(cx, global, &mediator);
+        let aborted = Arc::new(AtomicBool::new(false));
+        let active_reader: Arc<Mutex<Option<Trusted<ReadableStreamDefaultReader>>>> =
+            Arc::new(Mutex::new(None));
+
+        if let Some(abort_register_chan) = mediator.abort_register_chan.clone() {
+            let aborted_cb = aborted.clone();
+            let active_reader_cb = active_reader.clone();
+            let trusted_signal = Trusted::new(&*request.Signal());
+            let task_source = global
+                .task_manager()
+                .dom_manipulation_task_source()
+                .to_sendable();
+            if let Ok(cancel_cb) =
+                GenericCallback::new(move |msg: Result<Option<Vec<u8>>, _>| {
+                    let Ok(serialized_reason) = msg else {
+                        return;
+                    };
+                    if aborted_cb.swap(true, Ordering::AcqRel) {
+                        return;
+                    }
+                    let trusted_signal = trusted_signal.clone();
+                    let active_reader_task = active_reader_cb.clone();
+                    task_source.queue(task!(sw_abort_fetch: move |cx| {
+                        let signal = trusted_signal.root();
+                        let signal_global = signal.global();
+                        {
+                            let mut realm = enter_auto_realm(cx, &*signal_global);
+                            let cx = &mut realm.current_realm();
+                            rooted!(&in(cx) let mut reason = UndefinedValue());
+                            let mut decoded = false;
+                            if let Some(ref bytes) = serialized_reason &&
+                                let Ok(data) =
+                                    postcard::from_bytes::<StructuredSerializedData>(bytes) &&
+                                structuredclone::read(
+                                    cx,
+                                    &signal_global,
+                                    data,
+                                    reason.handle_mut(),
+                                )
+                                .is_ok()
+                            {
+                                decoded = true;
+                            }
+                            if !decoded {
+                                Error::Abort(None).to_jsval(
+                                    cx,
+                                    &signal_global,
+                                    reason.handle_mut(),
+                                );
+                            }
+                            signal.signal_abort(cx, reason.handle());
+                        }
+                        let pending_reader = active_reader_task
+                            .lock()
+                            .ok()
+                            .and_then(|mut guard| guard.take());
+                        if let Some(trusted_reader) = pending_reader {
+                            let reader = trusted_reader.root();
+                            let reader_global = reader.global();
+                            let mut realm = enter_auto_realm(cx, &*reader_global);
+                            let cx = &mut realm.current_realm();
+                            rooted!(&in(cx) let mut reason = UndefinedValue());
+                            Error::Abort(None).to_jsval(cx, &reader_global, reason.handle_mut());
+                            let cancel_promise = reader.Cancel(cx, reason.handle());
+                            cancel_promise.set_promise_is_handled(cx);
+                        }
+                    }));
+                })
+            {
+                let _ = abort_register_chan.send(cancel_cb);
+            }
+        }
+
         let event = FetchEvent::new(
             cx,
             self,
@@ -701,25 +822,36 @@ impl ServiceWorkerGlobalScope {
             false,
             true,
             &request,
-            DOMString::new(),
-            DOMString::new(),
+            DOMString::from(mediator.client_id),
+            DOMString::from(mediator.resulting_client_id),
         );
         event.upcast::<Event>().fire(cx, self.upcast());
         event.upcast::<ExtendableEvent>().set_extensions_allowed(false);
 
         let Some(resp_promise) = event.take_response_promise(cx) else {
-            let _ = mediator.response_chan.send(None);
+            if !aborted.load(Ordering::Acquire) {
+                let _ = mediator.response_chan.send(None);
+            }
             return;
         };
 
         let response_chan_ok = mediator.response_chan.clone();
         let response_chan_err = mediator.response_chan;
+        let aborted_err = aborted.clone();
+        let aborted_ok = aborted;
+        let active_reader_ok = active_reader;
 
         let failure_steps = Rc::new(move |_cx: &mut JSContext, _reason: HandleValue| {
+            if aborted_err.load(Ordering::Acquire) {
+                return;
+            }
             let _ = response_chan_err.send(Some(CustomResponse::network_error()));
         });
 
         let success_steps = Rc::new(move |cx: &mut JSContext, results: Vec<HandleValue>| {
+            if aborted_ok.load(Ordering::Acquire) {
+                return;
+            }
             let Some(val) = results.into_iter().next() else {
                 let _ = response_chan_ok.send(Some(CustomResponse::network_error()));
                 return;
@@ -750,11 +882,30 @@ impl ServiceWorkerGlobalScope {
                     let _ = response_chan_ok.send(Some(CustomResponse::network_error()));
                     return;
                 };
+                if let Ok(mut guard) = active_reader_ok.lock() {
+                    *guard = Some(Trusted::new(&*reader));
+                }
+                if aborted_ok.load(Ordering::Acquire) {
+                    let _ = active_reader_ok.lock().map(|mut g| g.take());
+                    rooted!(&in(cx) let mut reason = UndefinedValue());
+                    Error::Abort(None).to_jsval(cx, &reader.global(), reason.handle_mut());
+                    let cancel_promise = reader.Cancel(cx, reason.handle());
+                    cancel_promise.set_promise_is_handled(cx);
+                    return;
+                }
                 let chan_read_ok = response_chan_ok.clone();
                 let chan_read_err = response_chan_ok.clone();
+                let aborted_read_ok = aborted_ok.clone();
+                let aborted_read_err = aborted_ok.clone();
+                let reader_clear_ok = active_reader_ok.clone();
+                let reader_clear_err = active_reader_ok.clone();
                 reader.read_all_bytes(
                     cx,
                     Rc::new(move |_cx, bytes| {
+                        let _ = reader_clear_ok.lock().map(|mut g| g.take());
+                        if aborted_read_ok.load(Ordering::Acquire) {
+                            return;
+                        }
                         let _ = chan_read_ok.send(Some(CustomResponse::new(
                             headers.clone(),
                             (status, status_text.clone()),
@@ -762,6 +913,10 @@ impl ServiceWorkerGlobalScope {
                         )));
                     }),
                     Rc::new(move |_cx, _err| {
+                        let _ = reader_clear_err.lock().map(|mut g| g.take());
+                        if aborted_read_err.load(Ordering::Acquire) {
+                            return;
+                        }
                         let _ = chan_read_err.send(Some(CustomResponse::network_error()));
                     }),
                 );
@@ -777,40 +932,68 @@ impl ServiceWorkerGlobalScope {
         wait_for_all(cx, global, vec![resp_promise], success_steps, failure_steps);
     }
 
+    fn dispatch_client_dom_message(
+        &self,
+        cx: &mut JSContext,
+        msg: MessageData,
+        source_client: Option<ServiceWorkerClientInfo>,
+    ) {
+        let scope = self.upcast::<WorkerGlobalScope>();
+        let target = self.upcast();
+
+        let mut realm = enter_auto_realm(cx, scope);
+        let cx = &mut realm.current_realm();
+
+        rooted!(&in(cx) let mut message = UndefinedValue());
+        let client = if let Some(ref info) = source_client {
+            DomRoot::upcast::<Client>(WindowClient::from_info(
+                cx,
+                scope.upcast(),
+                self.swmanager_sender.clone(),
+                info,
+                self.worker_id,
+                self.scope_url.clone(),
+            ))
+        } else {
+            Client::new(
+                cx,
+                scope.upcast(),
+                self.swmanager_sender.clone(),
+                msg.pipeline_id,
+                msg.pipeline_id.to_string(),
+                self.scope_url.clone(),
+                FrameType::None,
+                self.worker_id,
+                self.scope_url.clone(),
+            )
+        };
+        let origin = DOMString::from(msg.origin.ascii_serialization());
+        if let Ok(ports) =
+            structuredclone::read(cx, scope.upcast(), *msg.data, message.handle_mut())
+        {
+            ExtendableMessageEvent::dispatch_jsval(
+                cx,
+                target,
+                scope.upcast(),
+                message.handle(),
+                origin,
+                Some(&ClientOrServiceWorkerOrMessagePort::Client(client)),
+                ports,
+            );
+        } else {
+            ExtendableMessageEvent::dispatch_error(cx, target, scope.upcast());
+        }
+    }
+
     fn handle_script_event(&self, msg: ServiceWorkerScriptMsg, cx: &mut JSContext) {
         use self::ServiceWorkerScriptMsg::*;
 
         match msg {
+            ClientDOMMessage { msg, source_client } => {
+                self.dispatch_client_dom_message(cx, msg, source_client);
+            },
             CommonWorker(WorkerScriptMsg::DOMMessage(msg)) => {
-                let scope = self.upcast::<WorkerGlobalScope>();
-                let target = self.upcast();
-
-                let mut realm = enter_auto_realm(cx, scope);
-                let cx = &mut realm.current_realm();
-
-                rooted!(&in(cx) let mut message = UndefinedValue());
-                let client = Client::new(
-                    cx,
-                    scope.upcast(),
-                    self.swmanager_sender.clone(),
-                    self.scope_url.clone(),
-                    FrameType::None,
-                    self.worker_id,
-                );
-                if let Ok(ports) =
-                    structuredclone::read(cx, scope.upcast(), *msg.data, message.handle_mut())
-                {
-                    ExtendableMessageEvent::dispatch_jsval(
-                        cx,
-                        target,
-                        scope.upcast(),
-                        message.handle(),
-                        Some(&ClientOrServiceWorkerOrMessagePort::Client(client)),
-                        ports,
-                    );
-                } else {
-                    ExtendableMessageEvent::dispatch_error(cx, target, scope.upcast());
-                }
+                self.dispatch_client_dom_message(cx, msg, None);
             },
             CommonWorker(WorkerScriptMsg::Common(msg)) => {
                 self.upcast::<WorkerGlobalScope>().process_event(msg, cx);
@@ -874,6 +1057,13 @@ impl ServiceWorkerGlobalScopeMethods<crate::DomTypeHolder> for ServiceWorkerGlob
                 self.registration_id,
             )
         })
+    }
+
+    /// <https://cookiestore.spec.whatwg.org/#dom-serviceworkerglobalscope-cookiestore>
+    fn CookieStore(&self) -> DomRoot<CookieStore> {
+        self.cookie_store
+            .get()
+            .expect("cookieStore initialized before script evaluation")
     }
 
     /// <https://w3c.github.io/ServiceWorker/#dom-serviceworkerglobalscope-skipwaiting>

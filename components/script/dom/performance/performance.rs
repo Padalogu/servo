@@ -591,8 +591,17 @@ impl PerformanceMethods<crate::DomTypeHolder> for Performance {
     }
 
     /// <https://w3c.github.io/hr-time/#dom-performance-now>
+    /// <https://w3c.github.io/hr-time/#dfn-coarsen-time>
     fn Now(&self) -> DOMHighResTimeStamp {
-        self.to_dom_high_res_time_stamp(CrossProcessInstant::now())
+        let elapsed = CrossProcessInstant::now() - self.time_origin;
+        let granularity_us = if self.global().cross_origin_isolated() {
+            5.0
+        } else {
+            100.0
+        };
+        let microseconds_rounded =
+            (elapsed.whole_microseconds() as f64 / granularity_us).floor() * granularity_us;
+        Finite::wrap(microseconds_rounded / 1000.0)
     }
 
     /// <https://w3c.github.io/hr-time/#dom-performance-timeorigin>

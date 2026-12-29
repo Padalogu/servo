@@ -5,7 +5,10 @@
 use malloc_size_of_derive::MallocSizeOf;
 
 use crate::request::RequestId;
-use crate::{CoreResourceThread, cancel_and_forget_async_fetch, cancel_async_fetch};
+use crate::{
+    CoreResourceThread, cancel_and_forget_async_fetch, cancel_async_fetch,
+    cancel_async_fetch_with_reason,
+};
 
 /// <https://fetch.spec.whatwg.org/#fetch-controller-state>
 #[derive(Default, MallocSizeOf, PartialEq)]
@@ -79,6 +82,18 @@ impl FetchController {
         self.state = FetchControllerState::Aborted;
 
         self.cancel();
+    }
+
+    /// Abort carrying an optional serialized abort reason for ServiceWorker `FetchEvent.request.signal`.
+    pub fn abort_with_reason(&mut self, serialized_reason: Option<Vec<u8>>) {
+        self.state = FetchControllerState::Aborted;
+        let Some(request_id) = self.request_id.take() else {
+            return;
+        };
+        let Some(core_resource_thread) = &self.core_resource_thread else {
+            return;
+        };
+        cancel_async_fetch_with_reason(request_id, serialized_reason, core_resource_thread);
     }
 
     /// <https://fetch.spec.whatwg.org/#fetch-controller-terminate>

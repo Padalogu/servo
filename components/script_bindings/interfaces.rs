@@ -157,4 +157,8 @@ pub trait WindowHelpers {
 
 pub trait HasOrigin {
     fn origin(&self) -> MutableOrigin;
+
+    fn is_cross_origin_isolated(&self) -> bool {
+        false
+    }
 }

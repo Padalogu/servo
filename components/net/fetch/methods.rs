@@ -21,7 +21,7 @@ use mime::{self, Mime};
 use net_traits::fetch::headers::{determine_nosniff, extract_mime_type_as_mime};
 use net_traits::filemanager_thread::{FileTokenCheck, RelativePos};
 use net_traits::http_status::HttpStatus;
-use net_traits::policy_container::PolicyContainer;
+use net_traits::policy_container::{EmbedderPolicyValue, PolicyContainer};
 use net_traits::request::{
     BodyChunkRequest, BodyChunkResponse, CredentialsMode, Destination, Initiator,
     InsecureRequestsPolicy, InternalRequest, Origin, ParserMetadata, RedirectMode, Referrer,
@@ -115,15 +115,25 @@ pub struct FetchContext {
 #[derive(Default)]
 pub struct CancellationListener {
     cancelled: AtomicBool,
+    abort_reason: Mutex<Option<Vec<u8>>>,
 }
 
 impl CancellationListener {
     pub(crate) fn cancelled(&self) -> bool {
-        self.cancelled.load(Ordering::Relaxed)
+        self.cancelled.load(Ordering::Acquire)
     }
 
     pub(crate) fn cancel(&self) {
-        self.cancelled.store(true, Ordering::Relaxed)
+        self.cancelled.store(true, Ordering::Release)
+    }
+
+    pub(crate) fn cancel_with_reason(&self, reason: Option<Vec<u8>>) {
+        *self.abort_reason.lock() = reason;
+        self.cancelled.store(true, Ordering::Release);
+    }
+
+    pub(crate) fn abort_reason(&self) -> Option<Vec<u8>> {
+        self.abort_reason.lock().clone()
     }
 }
 
@@ -612,6 +622,24 @@ pub async fn main_fetch(
                 } else {
                     // Substep 2. Set request's response tainting to "opaque".
                     request.response_tainting = ResponseTainting::Opaque;
+
+                    // <https://html.spec.whatwg.org/multipage/#coep-allows-credentials>
+                    // Under COEP "credentialless", omit credentials for cross-origin
+                    // (or redirect-tainted) no-cors subresource requests.
+                    let embedder_policy_value = request
+                        .client
+                        .as_ref()
+                        .map(|client| client.policy_container.embedder_policy.value)
+                        .or_else(|| {
+                            request
+                                .policy_container
+                                .policy_container()
+                                .map(|pc| pc.embedder_policy.value)
+                        })
+                        .unwrap_or(EmbedderPolicyValue::UnsafeNone);
+                    if embedder_policy_value == EmbedderPolicyValue::Credentialless {
+                        request.credentials_mode = CredentialsMode::Omit;
+                    }
 
                     // Substep 3. Return the result of running scheme fetch given fetchParams.
                     scheme_fetch(fetch_params, target, done_chan, context).await

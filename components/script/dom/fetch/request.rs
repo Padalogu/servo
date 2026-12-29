@@ -20,7 +20,9 @@ use net_traits::request::{
     Request as NetTraitsRequest, RequestBuilder, RequestMode as NetTraitsRequestMode,
     TraversableForUserPrompts,
 };
-use net_traits::{FetchMetadata, NetworkError, ReferrerPolicy as MsgReferrerPolicy};
+use net_traits::{
+    CustomResponseMediator, FetchMetadata, NetworkError, ReferrerPolicy as MsgReferrerPolicy,
+};
 use script_bindings::cell::DomRefCell;
 use script_bindings::cformat;
 use script_bindings::reflector::{Reflector, reflect_dom_object_with_proto};
@@ -667,6 +669,8 @@ impl Request {
             let mut net_req = request.request.borrow_mut();
             net_req.method = method;
             net_req.headers = hyper_headers.clone();
+            net_req.reload_navigation = entry.request_reload_navigation;
+            net_req.history_navigation = entry.request_history_navigation;
         }
         let headers = request.Headers(cx);
         headers.set_headers(hyper_headers);
@@ -677,11 +681,15 @@ impl Request {
     pub(crate) fn from_sw_mediator(
         cx: &mut JSContext,
         global: &GlobalScope,
-        url: ServoUrl,
-        method_str: &str,
-        raw_headers: &[(String, Vec<u8>)],
+        mediator: &CustomResponseMediator,
     ) -> DomRoot<Request> {
-        let request = Request::new(cx, global, None, url, None /* state */);
+        let request = Request::new(
+            cx,
+            global,
+            None,
+            mediator.load_url.clone(),
+            None, /* state */
+        );
         request
             .signal
             .set(Some(&AbortSignal::create_dependent_abort_signal(
@@ -689,9 +697,10 @@ impl Request {
                 vec![],
                 global,
             )));
-        let method = HttpMethod::from_bytes(method_str.as_bytes()).unwrap_or(HttpMethod::GET);
+        let method =
+            HttpMethod::from_bytes(mediator.method.as_bytes()).unwrap_or(HttpMethod::GET);
         let mut hyper_headers = HyperHeaders::new();
-        for (name, value) in raw_headers {
+        for (name, value) in &mediator.headers {
             if let (Ok(header_name), Ok(header_value)) = (
                 HeaderName::from_bytes(name.as_bytes()),
                 HeaderValue::from_bytes(value),
@@ -699,10 +708,31 @@ impl Request {
                 hyper_headers.append(header_name, header_value);
             }
         }
+        let mode = match mediator.mode {
+            NetTraitsRequestMode::WebSocket { .. } => NetTraitsRequestMode::CorsMode,
+            ref other => other.clone(),
+        };
+        let destination = match mediator.destination {
+            Destination::ServiceWorker |
+            Destination::AudioWorklet |
+            Destination::PaintWorklet => Destination::None,
+            other => other,
+        };
         {
             let mut net_req = request.request.borrow_mut();
             net_req.method = method;
             net_req.headers = hyper_headers.clone();
+            net_req.mode = mode;
+            net_req.destination = destination;
+            net_req.credentials_mode = mediator.credentials_mode;
+            net_req.redirect_mode = mediator.redirect_mode;
+            net_req.cache_mode = mediator.cache_mode;
+            net_req.referrer = mediator.referrer.clone();
+            net_req.referrer_policy = mediator.referrer_policy;
+            net_req.integrity_metadata = mediator.integrity_metadata.clone();
+            net_req.keep_alive = mediator.keep_alive;
+            net_req.reload_navigation = mediator.reload_navigation;
+            net_req.history_navigation = mediator.history_navigation;
         }
         let headers = request.Headers(cx);
         headers.set_headers(hyper_headers);

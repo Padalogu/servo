@@ -618,11 +618,16 @@ impl FetchCallState {
         // the case that the `FetchRecord` is gone and the controller inaccessible.
 
         // Step 11.3. Abort controller with requestObject’s signal’s abort reason.
+        // Serialize the abort reason synchronously at abort time so ServiceWorker
+        // `FetchEvent.request.signal` observes the exact abort reason snapshot.
+        let serialized_reason = crate::dom::bindings::structuredclone::write(cx, abort_reason, None)
+            .ok()
+            .and_then(|data| postcard::to_allocvec(&data).ok());
         if let Some(controller) = global
             .fetch_group_mut()
             .fetch_controller(&request.request().id)
         {
-            controller.abort();
+            controller.abort_with_reason(serialized_reason);
         }
 
         // Step 11.4. Abort the fetch() call with p, request, responseObject,

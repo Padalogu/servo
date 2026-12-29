@@ -69,6 +69,7 @@ use metrics::MAX_TASK_NS;
 use net_traits::blob_url_store::UrlWithBlobClaim;
 use net_traits::fetch::fetch_controller::FetchController;
 use net_traits::image_cache::{ImageCacheFactory, ImageCacheResponseMessage};
+use net_traits::policy_container::{EmbedderPolicy, OpenerPolicy, OpenerPolicyValue};
 use net_traits::pub_domains::is_same_site;
 use net_traits::request::{Referrer, RequestId};
 use net_traits::response::ResponseInit;
@@ -4058,12 +4059,162 @@ impl ScriptThread {
                 old_doc.deactivate_for_same_thread_navigation();
             }
         }
+        let is_potentially_trustworthy = if final_url.scheme() == "blob" &&
+            incomplete.load_data.inherited_secure_context == Some(true)
+        {
+            true
+        } else {
+            final_url.is_potentially_trustworthy()
+        };
+        let is_secure_context = incomplete.load_data.inherited_secure_context != Some(false) &&
+            is_potentially_trustworthy;
+
+        let (embedder_policy, opener_policy) = if final_url.is_local_scheme() {
+            incomplete
+                .load_data
+                .policy_container
+                .as_ref()
+                .map(|pc| (pc.embedder_policy.clone(), pc.opener_policy.clone()))
+                .unwrap_or_default()
+        } else if is_potentially_trustworthy {
+            let embedder_policy = EmbedderPolicy::parse_from_headers(metadata.headers.as_deref());
+            let opener_policy =
+                OpenerPolicy::parse_from_headers(metadata.headers.as_deref(), &embedder_policy);
+            (embedder_policy, opener_policy)
+        } else {
+            (EmbedderPolicy::default(), OpenerPolicy::default())
+        };
+
+        let cross_origin_isolated = if let Some(parent_id) = incomplete.parent_info {
+            let (parent_coi, parent_origin) = match self.documents.borrow().find_document(parent_id)
+            {
+                Some(parent_doc) => (
+                    parent_doc.window().as_global_scope().cross_origin_isolated(),
+                    Some(parent_doc.origin().immutable().clone()),
+                ),
+                None => (
+                    incomplete
+                        .load_data
+                        .policy_container
+                        .as_ref()
+                        .is_some_and(|pc| {
+                            pc.opener_policy.value == OpenerPolicyValue::SameOriginPlusCoep &&
+                                pc.embedder_policy
+                                    .value
+                                    .is_compatible_with_cross_origin_isolation()
+                        }),
+                    None,
+                ),
+            };
+            let cross_origin_corp_ok = if final_url.is_local_scheme() ||
+                parent_origin
+                    .as_ref()
+                    .is_some_and(|parent_orig| parent_orig == origin.immutable())
+            {
+                true
+            } else {
+                metadata
+                    .headers
+                    .as_deref()
+                    .and_then(|headers| {
+                        let mut values = headers.get_all("cross-origin-resource-policy").iter();
+                        match (values.next(), values.next()) {
+                            (Some(v), None) => v
+                                .to_str()
+                                .ok()
+                                .map(|s| s.trim_matches(|c| c == ' ' || c == '\t')),
+                            _ => None,
+                        }
+                    })
+                    .is_some_and(|corp| {
+                        corp == "cross-origin" ||
+                            (corp == "same-site" &&
+                                parent_origin.as_ref().is_some_and(|parent_orig| {
+                                    is_same_site(parent_orig, origin.immutable())
+                                }))
+                    })
+            };
+            is_secure_context &&
+                parent_coi &&
+                embedder_policy
+                    .value
+                    .is_compatible_with_cross_origin_isolation() &&
+                cross_origin_corp_ok
+        } else {
+            is_secure_context &&
+                opener_policy.value == OpenerPolicyValue::SameOriginPlusCoep &&
+                embedder_policy
+                    .value
+                    .is_compatible_with_cross_origin_isolation()
+        };
+
+        let needs_coop_bcg_switch = if incomplete.parent_info.is_none() {
+            let prev_doc = self
+                .window_proxies
+                .find_window_proxy(incomplete.browsing_context_id)
+                .and_then(|wp| wp.document());
+            let source = if let Some(ref prev) = prev_doc && !prev.is_initial_about_blank() {
+                Some((
+                    prev.policy_container().opener_policy.value,
+                    prev.origin().immutable().clone(),
+                    false,
+                ))
+            } else if let Some(opener_id) = incomplete.opener {
+                if let Some(opener_doc) = self
+                    .window_proxies
+                    .find_window_proxy(opener_id)
+                    .and_then(|wp| wp.document())
+                {
+                    Some((
+                        opener_doc.policy_container().opener_policy.value,
+                        opener_doc.origin().immutable().clone(),
+                        true,
+                    ))
+                } else {
+                    Some((
+                        OpenerPolicyValue::UnsafeNone,
+                        servo_url::ImmutableOrigin::new_opaque(),
+                        true,
+                    ))
+                }
+            } else {
+                None
+            };
+
+            if let Some((source_coop, source_origin, is_initial_popup)) = source {
+                let response_coop = opener_policy.value;
+                let response_origin = origin.immutable();
+                if source_coop == OpenerPolicyValue::UnsafeNone &&
+                    response_coop == OpenerPolicyValue::UnsafeNone
+                {
+                    false
+                } else if is_initial_popup &&
+                    source_coop == OpenerPolicyValue::SameOriginAllowPopups &&
+                    response_coop == OpenerPolicyValue::UnsafeNone
+                {
+                    false
+                } else {
+                    !(source_coop == response_coop && &source_origin == response_origin)
+                }
+            } else {
+                false
+            }
+        } else {
+            false
+        };
+
         let creation_url = final_url.clone();
-        let window = match window_for_replacement(
-            &self.window_proxies,
-            incomplete.browsing_context_id,
-            &origin,
-        ) {
+        let window = match (!needs_coop_bcg_switch)
+            .then(|| {
+                window_for_replacement(
+                    &self.window_proxies,
+                    incomplete.browsing_context_id,
+                    &origin,
+                )
+            })
+            .flatten()
+            .filter(|w| w.as_global_scope().cross_origin_isolated() == cross_origin_isolated)
+        {
             Some(window) => {
                 window.set_up_a_window_environment_settings_object(
                     self.layout_factory.create(layout_config),
@@ -4118,6 +4269,7 @@ impl ScriptThread {
                     #[cfg(feature = "webgpu")]
                     self.gpu_id_hub.clone(),
                     incomplete.load_data.inherited_secure_context,
+                    cross_origin_isolated,
                     self.this.clone(),
                 )
             },
@@ -4234,6 +4386,22 @@ impl ScriptThread {
             .into();
         document.set_referrer_policy(referrer_policy);
 
+        {
+            let mut initial_policy_container = (**document.policy_container()).clone();
+            initial_policy_container.set_embedder_policy(embedder_policy);
+            let stored_opener_policy = if incomplete.parent_info.is_some() && cross_origin_isolated
+            {
+                OpenerPolicy {
+                    value: OpenerPolicyValue::SameOriginPlusCoep,
+                    ..opener_policy
+                }
+            } else {
+                opener_policy
+            };
+            initial_policy_container.set_opener_policy(stored_opener_policy);
+            document.set_policy_container(Arc::new(initial_policy_container));
+        }
+
         let has_no_store = metadata.headers.as_deref().is_some_and(|headers| {
             headers
                 .get_all(CACHE_CONTROL)
@@ -4281,6 +4449,11 @@ impl ScriptThread {
         });
 
         // Initialize the browsing context for the window.
+        let effective_opener = if needs_coop_bcg_switch {
+            None
+        } else {
+            incomplete.opener
+        };
         let window_proxy = self.window_proxies.local_window_proxy(
             cx,
             &self.senders,
@@ -4289,7 +4462,7 @@ impl ScriptThread {
             webview_id,
             parent_info,
             iframe,
-            incomplete.opener,
+            effective_opener,
         );
         if let Some(name) = incomplete.frame_name {
             let name = DOMString::from(name);
@@ -4305,6 +4478,10 @@ impl ScriptThread {
             window_proxy.stop_delaying_load_events_mode();
         }
         window.init_window_proxy(&window_proxy);
+        if needs_coop_bcg_switch {
+            window_proxy.set_opener(None);
+            window_proxy.disown();
+        }
 
         if let Some(parent_pipeline) = parent_info {
             if iframe_in_this_script_thread {

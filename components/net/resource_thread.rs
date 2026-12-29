@@ -856,6 +856,11 @@ impl ResourceChannelManager {
                     cancellation_listener.cancel();
                 }
             },
+            CoreResourceMsg::CancelWithReason(request_id, reason) => {
+                if let Some(cancellation_listener) = self.cancellation_listener(request_id) {
+                    cancellation_listener.cancel_with_reason(reason);
+                }
+            },
             CoreResourceMsg::DeleteCookiesForSites(sites, sender) => {
                 http_state
                     .cookie_jar

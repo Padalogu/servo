@@ -63,3 +63,8 @@ typedef sequence<CookieListItem> CookieList;
 partial interface Window {
   [SameObject, Pref="dom_cookiestore_enabled"] readonly attribute CookieStore cookieStore;
 };
+
+[SecureContext]
+partial interface ServiceWorkerGlobalScope {
+  [SameObject, Pref="dom_cookiestore_enabled"] readonly attribute CookieStore cookieStore;
+};

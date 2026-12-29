@@ -84,11 +84,46 @@ pub enum LoadOrigin {
     Script(OriginSnapshot),
 }
 
+/// Frame type for a live ServiceWorker client.
+#[derive(Clone, Copy, Debug, Deserialize, Eq, MallocSizeOf, PartialEq, Serialize)]
+pub enum ServiceWorkerClientFrameType {
+    Auxiliary,
+    TopLevel,
+    Nested,
+    None,
+}
+
+/// Client type for `Clients.matchAll(options)` filtering.
+#[derive(Clone, Copy, Debug, Deserialize, Eq, MallocSizeOf, PartialEq, Serialize)]
+pub enum ServiceWorkerClientType {
+    Window,
+    Worker,
+    SharedWorker,
+    All,
+}
+
+/// Snapshot of a live ServiceWorker client tracked by the constellation.
+#[derive(Clone, Debug, Deserialize, MallocSizeOf, Serialize)]
+pub struct ServiceWorkerClientInfo {
+    pub id: String,
+    pub pipeline_id: PipelineId,
+    pub url: ServoUrl,
+    pub frame_type: ServiceWorkerClientFrameType,
+    pub client_type: ServiceWorkerClientType,
+    pub visible: bool,
+    pub focused: bool,
+    pub controller_worker_id: Option<ServiceWorkerId>,
+}
+
 /// Messages sent from the service worker manager to the constellation.
 #[derive(Debug, Deserialize, Serialize)]
 pub enum ServiceWorkerManagerMsg {
     /// <https://w3c.github.io/ServiceWorker/#update-worker-state>
     UpdateWorkerState {
+        /// Partition: whether isolated to private browsing mode.
+        is_private: bool,
+        /// Partition: optional Space Container identifier.
+        container_id: Option<String>,
         /// The identity of the service worker.
         worker_id: ServiceWorkerId,
         /// The new state of the service worker.
@@ -98,6 +133,8 @@ pub enum ServiceWorkerManagerMsg {
     },
     /// Synchronize a registration's installing/waiting/active worker slots across origin pipelines.
     UpdateRegistrationState {
+        is_private: bool,
+        container_id: Option<String>,
         registration_id: ServiceWorkerRegistrationId,
         scope_url: ServoUrl,
         script_url: ServoUrl,
@@ -108,10 +145,59 @@ pub enum ServiceWorkerManagerMsg {
     },
     /// Notify pipelines matching `scope_url` that `worker_id` is now their active controller.
     ControllerChanged {
+        is_private: bool,
+        container_id: Option<String>,
         origin: ImmutableOrigin,
         scope_url: ServoUrl,
         script_url: ServoUrl,
         worker_id: ServiceWorkerId,
+        callback: Option<GenericCallback<()>>,
+    },
+    /// Assign a controller to a specific pipeline after navigation/reload under an active scope.
+    ClientControllerAssigned {
+        is_private: bool,
+        container_id: Option<String>,
+        origin: ImmutableOrigin,
+        pipeline_id: PipelineId,
+        scope_url: ServoUrl,
+        script_url: ServoUrl,
+        worker_id: ServiceWorkerId,
+    },
+    /// Clear controller assignments for an unregistered scope.
+    ClearScopeControllers {
+        is_private: bool,
+        container_id: Option<String>,
+        origin: ImmutableOrigin,
+        scope_url: ServoUrl,
+    },
+    /// Query live clients matching the given partition, origin, worker, and filter options.
+    MatchAllClients {
+        is_private: bool,
+        container_id: Option<String>,
+        origin: ImmutableOrigin,
+        worker_id: ServiceWorkerId,
+        include_uncontrolled: bool,
+        client_type: ServiceWorkerClientType,
+        callback: GenericCallback<Vec<ServiceWorkerClientInfo>>,
+    },
+    /// Look up a single live client by id within the given partition and origin.
+    GetClient {
+        is_private: bool,
+        container_id: Option<String>,
+        origin: ImmutableOrigin,
+        client_id: String,
+        callback: GenericCallback<Option<ServiceWorkerClientInfo>>,
+    },
+    /// Deliver a `Client.postMessage` payload to a specific target pipeline in the same partition.
+    PostMessageToClient {
+        is_private: bool,
+        container_id: Option<String>,
+        origin: ImmutableOrigin,
+        target_pipeline_id: PipelineId,
+        data: StructuredSerializedData,
+        source: ServiceWorkerId,
+        scope_url: ServoUrl,
+        script_url: ServoUrl,
     },
 }
 
@@ -306,6 +392,10 @@ pub struct DOMMessage {
 /// Channels to allow service worker manager to communicate with constellation and resource thread
 #[derive(Deserialize, Serialize)]
 pub struct SWManagerSenders {
+    /// Whether this service worker manager is isolated to private browsing mode.
+    pub is_private: bool,
+    /// Optional Space Container identifier (None for default or private).
+    pub container_id: Option<String>,
     /// Sender of messages to the constellation.
     pub constellation_sender: GenericSender<ServiceWorkerManagerMsg>,
     /// [`ResourceThreads`] for initating fetches or using i/o.
@@ -326,12 +416,33 @@ pub enum ServiceWorkerMsg {
     /// Timeout message sent by active service workers
     Timeout(ServoUrl),
     /// Message sent by constellation to forward to a running service worker
-    ForwardDOMMessage(DOMMessage, ServoUrl),
-    ForwardWorkerMessage {
+    ForwardDOMMessage {
+        msg: DOMMessage,
+        scope_url: ServoUrl,
+        source_client: Option<ServiceWorkerClientInfo>,
+    },
+    /// Targeted `Client.postMessage` from a ServiceWorker to a specific window client pipeline.
+    PostMessageToClient {
+        target_pipeline_id: PipelineId,
         data: StructuredSerializedData,
-        url: ServoUrl,
         source: ServiceWorkerId,
+        scope_url: ServoUrl,
         origin: ImmutableOrigin,
+    },
+    /// `Clients.matchAll(options)` query from a ServiceWorkerGlobalScope.
+    MatchAllClients {
+        scope_url: ServoUrl,
+        worker_id: ServiceWorkerId,
+        include_uncontrolled: bool,
+        client_type: ServiceWorkerClientType,
+        callback: GenericCallback<Vec<ServiceWorkerClientInfo>>,
+    },
+    /// `Clients.get(id)` query from a ServiceWorkerGlobalScope.
+    GetClient {
+        scope_url: ServoUrl,
+        worker_id: ServiceWorkerId,
+        client_id: String,
+        callback: GenericCallback<Option<ServiceWorkerClientInfo>>,
     },
     /// <https://w3c.github.io/ServiceWorker/#algorithms>
     HandleAlgorithm(ServiceWorkerAlgorithm),
@@ -340,6 +451,8 @@ pub enum ServiceWorkerMsg {
         scope_url: ServoUrl,
         worker_id: ServiceWorkerId,
         ok: bool,
+        unchanged: bool,
+        script_bytes: Option<Vec<u8>>,
         error: Option<JobError>,
     },
     /// Notification from a ServiceWorkerGlobalScope after the `install` event settles.
@@ -363,6 +476,21 @@ pub enum ServiceWorkerMsg {
     ClaimClients {
         scope_url: ServoUrl,
         worker_id: ServiceWorkerId,
+        callback: GenericCallback<bool>,
+    },
+    /// Notification from constellation that a client navigated or became active at `client_url`.
+    ClientNavigated {
+        pipeline_id: PipelineId,
+        client_url: ServoUrl,
+    },
+    /// Notification from constellation that a client pipeline exited or navigated away.
+    ClientRemoved {
+        pipeline_id: PipelineId,
+    },
+    /// Synchronization from constellation of controlled pipeline ids for `scope_url`.
+    SyncControlledClients {
+        scope_url: ServoUrl,
+        pipeline_ids: Vec<PipelineId>,
     },
     SetNetworkOnlineState(bool),
     /// Exit the service worker manager
@@ -403,6 +531,7 @@ pub enum JobResult {
 /// Jobs are resolved with the help of various values.
 pub enum JobResultValue {
     Register(ServiceWorkerRegistrationInfo),
+    Update,
     Unregister(bool),
 }
 
@@ -450,6 +579,13 @@ pub enum ServiceWorkerAlgorithm {
     /// <https://w3c.github.io/ServiceWorker/#navigator-service-worker-ready>
     WaitForReady {
         op_id: u64,
+        storage_key: ImmutableOrigin,
+        client_url: ServoUrl,
+        result_handler: GenericCallback<ServiceWorkerAlgorithmResult>,
+    },
+    /// Register a window client's `ServiceWorkerContainer` message callback with the constellation
+    /// without spawning a new `ServiceWorkerManager` if none exists yet.
+    RegisterClientCallback {
         storage_key: ImmutableOrigin,
         client_url: ServoUrl,
         result_handler: GenericCallback<ServiceWorkerAlgorithmResult>,

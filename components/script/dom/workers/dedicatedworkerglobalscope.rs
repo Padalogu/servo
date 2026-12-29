@@ -372,6 +372,7 @@ impl DedicatedWorkerGlobalScope {
         control_receiver: Receiver<DedicatedWorkerControlMsg>,
         insecure_requests_policy: InsecureRequestsPolicy,
         font_context: Arc<FontContext>,
+        cross_origin_isolated: bool,
         #[cfg(feature = "devtools")] debugger_global: &DebuggerGlobalScope,
         cx: &mut js::context::JSContext,
     ) -> DomRoot<DedicatedWorkerGlobalScope> {
@@ -398,6 +399,9 @@ impl DedicatedWorkerGlobalScope {
             insecure_requests_policy,
             font_context,
         ));
+        scope
+            .upcast::<GlobalScope>()
+            .set_cross_origin_isolated(cross_origin_isolated);
         let scope = DedicatedWorkerGlobalScopeBinding::Wrap::<crate::DomTypeHolder>(
             cx,
             &scope.origin(),
@@ -446,6 +450,7 @@ impl DedicatedWorkerGlobalScope {
         let parent = current_global.runtime_handle();
         let current_global_ancestor_trustworthy = current_global.has_trustworthy_ancestor_origin();
         let is_secure_context = current_global.is_secure_context();
+        let cross_origin_isolated = current_global.cross_origin_isolated();
         let is_nested_browsing_context = current_global.is_nested_browsing_context();
 
         let worker_type = worker_options.type_;
@@ -568,6 +573,7 @@ impl DedicatedWorkerGlobalScope {
                     control_receiver,
                     insecure_requests_policy,
                     font_context,
+                    cross_origin_isolated,
                     #[cfg(feature = "devtools")]
                     &debugger_global,
                     cx,
@@ -1195,5 +1201,9 @@ impl DedicatedWorkerGlobalScopeMethods<crate::DomTypeHolder> for DedicatedWorker
 impl HasOrigin for DedicatedWorkerGlobalScope {
     fn origin(&self) -> MutableOrigin {
         self.upcast::<WorkerGlobalScope>().origin()
+    }
+
+    fn is_cross_origin_isolated(&self) -> bool {
+        self.upcast::<GlobalScope>().cross_origin_isolated()
     }
 }

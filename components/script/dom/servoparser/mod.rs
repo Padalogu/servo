@@ -28,7 +28,7 @@ use js::context::JSContext;
 use markup5ever::TokenizerResult;
 use mime::{self, Mime};
 use net_traits::mime_classifier::{ApacheBugFlag, MediaType, MimeClassifier, NoSniffFlag};
-use net_traits::policy_container::PolicyContainer;
+use net_traits::policy_container::{EmbedderPolicy, OpenerPolicy, OpenerPolicyValue, PolicyContainer};
 use net_traits::response::RedirectTaint;
 use net_traits::{
     FetchMetadata, LoadContext, Metadata, NetworkError, ReferrerPolicy, ResourceFetchTiming,
@@ -1055,15 +1055,26 @@ impl ParserContext {
         // URL's blob URL entry's environment's policy container.
 
         // Step 2. Let result be a new policy container.
+        // Step 4. If environment is non-null and potentially trustworthy, obtain an embedder policy
+        // and cross-origin opener policy given response. Otherwise, default to "unsafe-none".
+        let is_potentially_trustworthy = metadata.final_url.is_potentially_trustworthy();
+        let embedder_policy = if is_potentially_trustworthy {
+            EmbedderPolicy::parse_from_headers(metadata.headers.as_deref())
+        } else {
+            EmbedderPolicy::default()
+        };
+        let opener_policy = if is_potentially_trustworthy {
+            OpenerPolicy::parse_from_headers(metadata.headers.as_deref(), &embedder_policy)
+        } else {
+            OpenerPolicy::default()
+        };
         // TODO Step 6. Parse Integrity-Policy headers with response and result.
         // Step 7. Return result.
         PolicyContainer {
             // Step 3. Set result's CSP list to the result of parsing a response's Content Security Policies given response.
             csp_list: parse_csp_list_from_metadata(&metadata.headers),
-            // TODO Step 4. If environment is non-null, then set result's embedder policy to the
-            // result of obtaining an embedder policy given response and environment.
-            // Otherwise, set it to "unsafe-none".
-            embedder_policy: Default::default(),
+            embedder_policy,
+            opener_policy,
             // Step 5. Set result's referrer policy to the result of parsing the `Referrer-Policy` header given response. [REFERRERPOLICY]
             referrer_policy: ReferrerPolicy::parse_header_for_response(&metadata.headers),
         }
@@ -1424,16 +1435,24 @@ impl ParserContext {
             .map(Serde::into_inner)
             .map(Into::into);
 
+        // Preserve any inherited/parent policy container before overwriting navigation_params.
+        let inherited_policy_container = self.navigation_params.policy_container.clone();
+
         // <https://html.spec.whatwg.org/multipage/#create-navigation-params-by-fetching>
         // Step 21.9. Set responsePolicyContainer to the result of creating a
         // policy container from a fetch response given response and request's
         // reserved client.
-        let (policy_container, endpoints_list, link_headers, content_language, redirect_taint) =
+        let (mut policy_container, endpoints_list, link_headers, content_language, redirect_taint) =
             metadata
                 .as_ref()
                 .map(|metadata| {
+                    let mut pc = Self::create_policy_container_from_fetch_response(metadata);
+                    if metadata.final_url.is_local_scheme() {
+                        pc.embedder_policy = inherited_policy_container.embedder_policy.clone();
+                        pc.opener_policy = inherited_policy_container.opener_policy.clone();
+                    }
                     (
-                        Self::create_policy_container_from_fetch_response(metadata),
+                        pc,
                         ReportingEndpoint::parse_reporting_endpoints_header(
                             &self.url,
                             &metadata.headers,
@@ -1510,7 +1529,18 @@ impl ParserContext {
         // navigationParams's reserved environment is non-null and the result of
         // checking a navigation response's adherence to its embedder policy given navigationParams's response,
         // navigable, and navigationParams's policy container's embedder policy is false; or
-        // TODO
+        || (self.parent_info.is_some() &&
+            metadata
+                .as_ref()
+                .is_some_and(|meta| !meta.final_url.is_local_scheme()) &&
+            inherited_policy_container
+                .embedder_policy
+                .value
+                .is_compatible_with_cross_origin_isolation() &&
+            !policy_container
+                .embedder_policy
+                .value
+                .is_compatible_with_cross_origin_isolation())
         // the result of checking a navigation response's adherence to `X-Frame-Options`
         // given navigationParams's response, navigable, navigationParams's policy container's CSP list,
         // and navigationParams's origin is false,
@@ -1543,6 +1573,9 @@ impl ParserContext {
         document.set_default_language(content_language);
         if let Some(parser) = document.get_current_parser() {
             self.parser = Some(Trusted::new(&*parser));
+        }
+        if self.parent_info.is_some() && window.as_global_scope().cross_origin_isolated() {
+            policy_container.opener_policy.value = OpenerPolicyValue::SameOriginPlusCoep;
         }
         self.navigation_params = NavigationParams {
             policy_container: Arc::new(policy_container),

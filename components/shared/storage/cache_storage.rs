@@ -81,6 +81,10 @@ pub struct CachedHttpEntry {
     pub request_url: String,
     pub request_method: String,
     pub request_headers: Vec<(String, Vec<u8>)>,
+    #[serde(default)]
+    pub request_reload_navigation: bool,
+    #[serde(default)]
+    pub request_history_navigation: bool,
     pub response_url: String,
     pub response_status: u16,
     pub response_status_text: Vec<u8>,

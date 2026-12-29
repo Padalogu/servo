@@ -22,12 +22,14 @@ use servo_url::{ImmutableOrigin, ServoUrl};
 use crate::dom::bindings::codegen::Bindings::ServiceWorkerContainerBinding::{
     RegistrationOptions, ServiceWorkerContainerMethods,
 };
+use crate::dom::bindings::codegen::UnionTypes::WindowProxyOrMessagePortOrServiceWorker;
 use crate::dom::bindings::error::Error;
 use crate::dom::bindings::refcounted::Trusted;
 use crate::dom::bindings::reflector::DomGlobal;
 use crate::dom::bindings::root::{DomRoot, MutNullableDom};
-use crate::dom::bindings::str::USVString;
+use crate::dom::bindings::str::{DOMString, USVString};
 use crate::dom::bindings::structuredclone;
+use crate::dom::event::Event;
 use crate::dom::eventtarget::EventTarget;
 use crate::dom::globalscope::GlobalScope;
 use crate::dom::promise::Promise;
@@ -66,11 +68,64 @@ impl ServiceWorkerContainer {
     }
 
     pub(crate) fn new(cx: &mut JSContext, global: &GlobalScope) -> DomRoot<ServiceWorkerContainer> {
-        reflect_dom_object(
+        let container = reflect_dom_object(
             cx,
             Box::new(ServiceWorkerContainer::new_inherited()),
             global,
-        )
+        );
+        container.register_client_callback();
+        container
+    }
+
+    fn ensure_callback(&self) -> GenericCallback<ServiceWorkerAlgorithmResult> {
+        if let Some(cb) = self.callback.borrow().as_ref() {
+            return cb.clone();
+        }
+
+        let global = self.global();
+        let response_listener = Trusted::new(self);
+
+        let task_source = global
+            .task_manager()
+            .dom_manipulation_task_source()
+            .to_sendable();
+        let callback = GenericCallback::new(move |message| {
+            let response_listener = response_listener.clone();
+            let response = match message {
+                Ok(inner) => inner,
+                Err(err) => {
+                    return error!(
+                        "Error in Service worker algorithm result handlings {:?}.",
+                        err
+                    );
+                },
+            };
+            task_source.queue(task!(set_request_result_to_database: move |cx| {
+                let container = response_listener.root();
+                container.handle_algorithm_result(cx, response)
+            }));
+        })
+        .expect("Could not create callback");
+
+        *self.callback.borrow_mut() = Some(callback.clone());
+        callback
+    }
+
+    fn register_client_callback(&self) {
+        let global = self.global();
+        let Some(storage_key) = global.obtain_storage_key() else {
+            return;
+        };
+        let result_handler = self.ensure_callback();
+        let _ = global.script_to_constellation_chan().send(
+            ScriptToConstellationMessage::ServiceWorkerAlgorithm(
+                ServiceWorkerAlgorithm::RegisterClientCallback {
+                    storage_key,
+                    client_url: global.creation_url(),
+                    result_handler,
+                },
+            ),
+        );
     }
 
     pub(crate) fn set_controller(&self, cx: &mut JSContext, worker: &ServiceWorker) {
@@ -124,6 +179,9 @@ impl ServiceWorkerContainer {
             JobResult::ResolvePromise(value) => match value {
                 JobResultValue::Unregister(success) => {
                     promise.resolve_native(cx, &success);
+                },
+                JobResultValue::Update => {
+                    promise.resolve_native(cx, &());
                 },
                 JobResultValue::Register(value) => {
                     let registration = self.registration_from_info(cx, value);
@@ -189,21 +247,27 @@ impl ServiceWorkerContainer {
                 origin,
             } => {
                 let global = self.global();
-                let _source = global.get_serviceworker(cx, &script_url, &scope_url, source);
+                let source_sw = global.get_serviceworker(cx, &script_url, &scope_url, source);
 
                 rooted!(&in(cx) let mut message_val = UndefinedValue());
                 if let Ok(ports) =
                     structuredclone::read(cx, &global, message, message_val.handle_mut())
                 {
-                    MessageEvent::dispatch_jsval(
+                    let source_union =
+                        WindowProxyOrMessagePortOrServiceWorker::ServiceWorker(source_sw);
+                    let event = MessageEvent::new(
                         cx,
-                        self.upcast(),
                         &global,
+                        atom!("message"),
+                        false,
+                        false,
                         message_val.handle(),
-                        Some(origin.ascii_serialization().as_ref()),
-                        None,
+                        DOMString::from(origin.ascii_serialization()),
+                        Some(&source_union),
+                        DOMString::new(),
                         ports,
                     );
+                    event.upcast::<Event>().fire(cx, self.upcast());
                 } else {
                     error!("Failed to deserialize message ports in message from service worker.");
                 }
@@ -219,37 +283,7 @@ impl ServiceWorkerContainer {
         self.pending_algorithm_results
             .borrow_mut()
             .push((op_id, promise.to_traced()));
-        if let Some(cb) = self.callback.borrow().as_ref() {
-            return (op_id, cb.clone());
-        }
-
-        let global = self.global();
-        let response_listener = Trusted::new(self);
-
-        let task_source = global
-            .task_manager()
-            .dom_manipulation_task_source()
-            .to_sendable();
-        let callback = GenericCallback::new(move |message| {
-            let response_listener = response_listener.clone();
-            let response = match message {
-                Ok(inner) => inner,
-                Err(err) => {
-                    return error!(
-                        "Error in Service worker algorithm result handlings {:?}.",
-                        err
-                    );
-                },
-            };
-            task_source.queue(task!(set_request_result_to_database: move |cx| {
-                let container = response_listener.root();
-                container.handle_algorithm_result(cx, response)
-            }));
-        })
-        .expect("Could not create callback");
-
-        *self.callback.borrow_mut() = Some(callback.clone());
-
+        let callback = self.ensure_callback();
         (op_id, callback)
     }
 

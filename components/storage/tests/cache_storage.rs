@@ -59,6 +59,8 @@ fn sample_entry(url: &str, method: &str, vary: Option<&str>, req_accept: Option<
         request_url: url.to_owned(),
         request_method: method.to_owned(),
         request_headers,
+        request_reload_navigation: false,
+        request_history_navigation: false,
         response_url: url.to_owned(),
         response_status: 200,
         response_status_text: b"OK".to_vec(),

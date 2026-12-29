@@ -1478,33 +1478,57 @@ async fn obtain_response(
     #[cfg(feature = "tracing")]
     let client_future = client_future.instrument(trace_span!("HyperRequest"));
 
+    if context.cancellation_listener.cancelled() {
+        return Err(NetworkError::LoadCancelled);
+    }
+
     let timeout_started = Instant::now();
-    let res = match tokio::time::timeout(request_timeout, client_future).await {
-        Ok(res) => res?,
-        Err(_) => {
-            let err_str = format!(
-                "HTTP request timed out after {}s",
-                request_timeout.as_secs()
-            );
-            warn!(
-                "HTTP request timed out after {}s for {}",
-                request_timeout.as_secs(),
-                timeout_safe_url
-            );
-            if let Some(snapshot) = trace_snapshot_for_timeout {
-                emit_http_trace_error(
-                    snapshot,
-                    timeout_started.elapsed().as_millis() as u64,
-                    err_str.clone(),
+    let res = tokio::select! {
+        res = tokio::time::timeout(request_timeout, client_future) => match res {
+            Ok(res) => res?,
+            Err(_) => {
+                let err_str = format!(
+                    "HTTP request timed out after {}s",
+                    request_timeout.as_secs()
                 );
-            }
-            return Err(NetworkError::HttpError(err_str));
+                warn!(
+                    "HTTP request timed out after {}s for {}",
+                    request_timeout.as_secs(),
+                    timeout_safe_url
+                );
+                if let Some(snapshot) = trace_snapshot_for_timeout {
+                    emit_http_trace_error(
+                        snapshot,
+                        timeout_started.elapsed().as_millis() as u64,
+                        err_str.clone(),
+                    );
+                }
+                return Err(NetworkError::HttpError(err_str));
+            },
+        },
+        _ = wait_for_cancellation(&context.cancellation_listener) => {
+            return Err(NetworkError::LoadCancelled);
         },
     };
     if _warm_guard.is_some() {
         gate.warmed.store(true, Ordering::Release);
     }
     Ok((res.0, res.1, permit))
+}
+
+async fn wait_for_cancellation(listener: &crate::fetch::methods::CancellationListener) {
+    if listener.cancelled() {
+        return;
+    }
+    let mut interval = tokio::time::interval(Duration::from_millis(10));
+    interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    interval.tick().await;
+    loop {
+        interval.tick().await;
+        if listener.cancelled() {
+            return;
+        }
+    }
 }
 
 /// Setup the callback mechanism to forward chunks from the request received to the `chunk_requester`.
@@ -1661,6 +1685,9 @@ pub(crate) async fn http_fetch(
     // `fetch/methods.rs::main_fetch` before reaching `http_fetch`, so blocked/redirected
     // requests can never be intercepted or served from CacheStorage by a ServiceWorker.
     if request.service_workers_mode == ServiceWorkersMode::All && pref!(dom_serviceworker_enabled) {
+        if context.cancellation_listener.cancelled() {
+            return Response::network_error(NetworkError::LoadCancelled);
+        }
         let current_url = request.current_url();
         let sw_origin = if request.mode == RequestMode::Navigate {
             current_url.origin()
@@ -1686,6 +1713,25 @@ pub(crate) async fn http_fetch(
             };
             let (tx, rx) = tokio::sync::oneshot::channel::<Option<CustomResponse>>();
             let tx_slot = StdArc::new(Mutex::new(Some(tx)));
+            let abort_slot: StdArc<Mutex<Option<GenericCallback<Option<Vec<u8>>>>>> =
+                StdArc::new(Mutex::new(None));
+            let aborted_reason: StdArc<Mutex<Option<Vec<u8>>>> = StdArc::new(Mutex::new(None));
+            let aborted_flag = StdArc::new(AtomicBool::new(false));
+            let abort_slot_cb = abort_slot.clone();
+            let aborted_reason_cb = aborted_reason.clone();
+            let aborted_flag_cb = aborted_flag.clone();
+            let abort_register_chan =
+                GenericCallback::new(move |msg: Result<GenericCallback<Option<Vec<u8>>>, _>| {
+                    if let Ok(cb) = msg {
+                        if aborted_flag_cb.load(Ordering::Acquire) {
+                            let reason = aborted_reason_cb.lock().clone();
+                            let _ = cb.send(reason);
+                        } else {
+                            *abort_slot_cb.lock() = Some(cb);
+                        }
+                    }
+                })
+                .ok();
             if let Ok(response_chan) = GenericCallback::new(move |msg| {
                 if let Some(tx) = tx_slot.lock().take() {
                     let _ = tx.send(msg.ok().flatten());
@@ -1696,33 +1742,79 @@ pub(crate) async fn http_fetch(
                     .iter()
                     .map(|(k, v)| (k.as_str().to_owned(), v.as_bytes().to_vec()))
                     .collect();
+                let pipeline_client_id = request
+                    .pipeline_id
+                    .map(|id| id.to_string())
+                    .unwrap_or_default();
+                let (client_id, resulting_client_id) = if request.mode == RequestMode::Navigate {
+                    (String::new(), pipeline_client_id)
+                } else {
+                    (pipeline_client_id, String::new())
+                };
                 let mediator = CustomResponseMediator {
                     response_chan,
+                    abort_register_chan,
                     load_url: current_url.clone(),
                     scope_match_url,
                     method: request.method.as_str().to_owned(),
                     headers,
+                    mode: request.mode.clone(),
+                    destination: request.destination,
+                    credentials_mode: request.credentials_mode,
+                    redirect_mode: request.redirect_mode,
+                    cache_mode: request.cache_mode,
+                    referrer: request.referrer.clone(),
+                    referrer_policy: request.referrer_policy,
+                    integrity_metadata: request.integrity_metadata.clone(),
+                    keep_alive: request.keep_alive,
+                    reload_navigation: request.reload_navigation,
+                    history_navigation: request.history_navigation,
+                    client_id,
+                    resulting_client_id,
                 };
                 if mediator_sender.send(mediator).is_ok() {
-                    if let Ok(Ok(Some(custom))) =
-                        tokio::time::timeout(Duration::from_secs(10), rx).await
-                    {
-                        if custom.network_error {
-                            return Response::network_error(NetworkError::ResourceLoadError(
-                                "ServiceWorker respondWith rejected".into(),
-                            ));
-                        }
-                        let mut sw_response = Response::new(
-                            current_url.clone(),
-                            fetch_params.timing_info.inner().clone(),
-                        );
-                        sw_response.headers = custom.headers;
-                        sw_response.status = HttpStatus::new(
-                            custom.raw_status.0,
-                            custom.raw_status.1.into_bytes(),
-                        );
-                        *sw_response.body.lock() = ResponseBody::Done(custom.body);
-                        response = Some(sw_response);
+                    tokio::select! {
+                        sw_res = tokio::time::timeout(Duration::from_secs(10), rx) => {
+                            match sw_res {
+                                Ok(Ok(Some(custom))) => {
+                                    if custom.network_error {
+                                        return Response::network_error(
+                                            NetworkError::ResourceLoadError(
+                                                "ServiceWorker respondWith rejected".into(),
+                                            ),
+                                        );
+                                    }
+                                    let mut sw_response = Response::new(
+                                        current_url.clone(),
+                                        fetch_params.timing_info.inner().clone(),
+                                    );
+                                    sw_response.headers = custom.headers;
+                                    sw_response.status = HttpStatus::new(
+                                        custom.raw_status.0,
+                                        custom.raw_status.1.into_bytes(),
+                                    );
+                                    *sw_response.body.lock() = ResponseBody::Done(custom.body);
+                                    response = Some(sw_response);
+                                },
+                                Err(_) => {
+                                    // Timed out waiting for SW response; abort SW FetchEvent cleanly.
+                                    aborted_flag.store(true, Ordering::Release);
+                                    if let Some(cb) = abort_slot.lock().take() {
+                                        let _ = cb.send(None);
+                                    }
+                                },
+                                Ok(Ok(None)) | Ok(Err(_)) => {},
+                            }
+                        },
+                        _ = wait_for_cancellation(&context.cancellation_listener) => {
+                            let reason = context.cancellation_listener.abort_reason();
+                            *aborted_reason.lock() = reason.clone();
+                            aborted_flag.store(true, Ordering::Release);
+                            if let Some(cb) = abort_slot.lock().take() {
+                                let _ = cb.send(reason);
+                            }
+                            return Response::network_error(NetworkError::LoadCancelled);
+                        },
                     }
                 }
             }
@@ -1835,6 +1927,25 @@ pub(crate) async fn http_fetch(
                 &response,
                 ForNavigation::No,
             ) == CrossOriginResourcePolicy::Blocked
+        })
+    {
+        return Response::network_error(NetworkError::CrossOriginResponse);
+    }
+
+    // Check CORP for nested navigation requests (iframes/frames/embed/object) under COEP.
+    if request.mode == RequestMode::Navigate &&
+        matches!(
+            request.destination,
+            Destination::IFrame | Destination::Frame | Destination::Embed | Destination::Object
+        ) &&
+        request.client.as_ref().is_some_and(|client| {
+            client.is_nested_browsing_context &&
+                cross_origin_resource_policy_check(
+                    &request.origin,
+                    client,
+                    &response,
+                    ForNavigation::Yes,
+                ) == CrossOriginResourcePolicy::Blocked
         })
     {
         return Response::network_error(NetworkError::CrossOriginResponse);
@@ -2968,7 +3079,6 @@ enum CrossOriginResourcePolicy {
 }
 
 enum ForNavigation {
-    #[expect(dead_code)]
     Yes,
     No,
 }
@@ -3038,10 +3148,18 @@ fn cross_origin_resource_policy_internal_check(
     }
 
     // Step 2. Let policy be the result of getting `Cross-Origin-Resource-Policy` from response’s header list.
-    let policy = response
+    let mut corp_values = response
+        .actual_response()
         .headers
-        .get(HeaderName::from_static("cross-origin-resource-policy"))
-        .and_then(|h| h.to_str().ok());
+        .get_all(HeaderName::from_static("cross-origin-resource-policy"))
+        .iter();
+    let policy = match (corp_values.next(), corp_values.next()) {
+        (Some(single), None) => single
+            .to_str()
+            .ok()
+            .map(|s| s.trim_matches(|c| c == ' ' || c == '\t')),
+        _ => None,
+    };
 
     // Step 3. If policy is neither `same-origin`, `same-site`, nor `cross-origin`, then set policy to null.
     let policy = policy
@@ -3052,6 +3170,13 @@ fn cross_origin_resource_policy_internal_check(
             EmbedderPolicyValue::UnsafeNone => None,
             // Set policy to `same-origin`.
             EmbedderPolicyValue::RequireCorp => Some("same-origin"),
+            // Under "credentialless", navigation/iframe responses still default to
+            // `same-origin`, while cross-origin no-cors subresources have credentials
+            // omitted instead of requiring CORP.
+            EmbedderPolicyValue::Credentialless => match for_navigation {
+                ForNavigation::Yes => Some("same-origin"),
+                ForNavigation::No => None,
+            },
         });
 
     // Step 5. Switch on policy:

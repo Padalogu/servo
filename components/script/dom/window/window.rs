@@ -2392,6 +2392,11 @@ impl WindowMethods<crate::DomTypeHolder> for Window {
         self.as_global_scope().is_secure_context()
     }
 
+    /// <https://html.spec.whatwg.org/multipage/#dom-crossoriginisolated>
+    fn CrossOriginIsolated(&self) -> bool {
+        self.as_global_scope().cross_origin_isolated()
+    }
+
     /// <https://html.spec.whatwg.org/multipage/#dom-window-nameditem>
     fn NamedGetter(&self, cx: &mut JSContext, name: DOMString) -> Option<NamedPropertyValue> {
         if name.is_empty() {
@@ -4456,6 +4461,7 @@ impl Window {
         player_context: WindowGLContext,
         #[cfg(feature = "webgpu")] gpu_id_hub: Arc<IdentityHub>,
         inherited_secure_context: Option<bool>,
+        cross_origin_isolated: bool,
         weak_script_thread: Weak<ScriptThread>,
     ) -> DomRoot<Self> {
         let error_reporter = CSSErrorReporter {
@@ -4566,6 +4572,9 @@ impl Window {
             next_idle_callback_id: Cell::new(0),
             idle_callbacks: DomRefCell::new(Vec::new()),
         });
+
+        win.globalscope
+            .set_cross_origin_isolated(cross_origin_isolated);
 
         WindowBinding::Wrap::<crate::DomTypeHolder>(cx, &origin, win)
     }
@@ -4864,5 +4873,9 @@ impl WindowHelpers for Window {
 impl HasOrigin for Window {
     fn origin(&self) -> MutableOrigin {
         Window::origin(self)
+    }
+
+    fn is_cross_origin_isolated(&self) -> bool {
+        self.as_global_scope().cross_origin_isolated()
     }
 }

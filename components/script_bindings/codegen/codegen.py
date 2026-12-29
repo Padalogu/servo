@@ -3512,6 +3512,7 @@ class CGWrapGlobalMethod(CGAbstractMethod):
         name = self.descriptor.name
 
         return CGGeneric(f"""
+    let cross_origin_isolated = crate::interfaces::HasOrigin::is_cross_origin_isolated(&*object);
     let raw = unsafe {{ Root::new(MaybeUnreflectedDom::from_box(object)) }};
 
     rooted!(&in(cx) let mut obj = ptr::null_mut::<JSObject>());
@@ -3523,7 +3524,8 @@ class CGWrapGlobalMethod(CGAbstractMethod):
         {TRACE_HOOK_NAME}::<D>,
         obj.handle_mut(),
         origin,
-        {"true" if self.descriptor.useSystemCompartment else "false"});
+        {"true" if self.descriptor.useSystemCompartment else "false"},
+        cross_origin_isolated);
     }}
     assert!(!obj.is_null());
 

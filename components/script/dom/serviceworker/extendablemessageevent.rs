@@ -176,6 +176,7 @@ impl ExtendableMessageEvent {
         target: &EventTarget,
         scope: &GlobalScope,
         message: HandleValue,
+        origin: DOMString,
         source: Option<&ClientOrServiceWorkerOrMessagePort>,
         ports: Vec<DomRoot<MessagePort>>,
     ) {
@@ -186,7 +187,7 @@ impl ExtendableMessageEvent {
             false,
             false,
             message,
-            DOMString::new(),
+            origin,
             DOMString::new(),
             source,
             ports,

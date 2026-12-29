@@ -10,8 +10,10 @@ use script_bindings::error::ErrorResult;
 use script_bindings::reflector::{Reflector, reflect_dom_object};
 use script_bindings::root::DomRoot;
 use servo_base::generic_channel::GenericSender;
-use servo_base::id::ServiceWorkerId;
-use servo_constellation_traits::ServiceWorkerMsg;
+use servo_base::id::{PipelineId, ServiceWorkerId};
+use servo_constellation_traits::{
+    ServiceWorkerClientFrameType, ServiceWorkerClientInfo, ServiceWorkerMsg,
+};
 use servo_url::ServoUrl;
 
 use crate::dom::bindings::codegen::Bindings::ClientBinding::{ClientMethods, FrameType};
@@ -32,6 +34,11 @@ pub(crate) struct Client {
     swmanager_sender: GenericSender<ServiceWorkerMsg>,
 
     #[no_trace]
+    target_pipeline_id: PipelineId,
+
+    client_id: String,
+
+    #[no_trace]
     url: ServoUrl,
 
     /// <https://w3c.github.io/ServiceWorker/#dfn-service-worker-client-frame-type>
@@ -39,41 +46,90 @@ pub(crate) struct Client {
 
     #[no_trace]
     worker_id: ServiceWorkerId,
+
+    #[no_trace]
+    scope_url: ServoUrl,
 }
 
 impl Client {
-    fn new_inherited(
+    pub(crate) fn frame_type_from_constellation(
+        frame_type: ServiceWorkerClientFrameType,
+    ) -> FrameType {
+        match frame_type {
+            ServiceWorkerClientFrameType::Auxiliary => FrameType::Auxiliary,
+            ServiceWorkerClientFrameType::TopLevel => FrameType::Top_level,
+            ServiceWorkerClientFrameType::Nested => FrameType::Nested,
+            ServiceWorkerClientFrameType::None => FrameType::None,
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn new_inherited(
         swmanager_sender: GenericSender<ServiceWorkerMsg>,
+        target_pipeline_id: PipelineId,
+        client_id: String,
         url: ServoUrl,
         frame_type: FrameType,
         worker_id: ServiceWorkerId,
+        scope_url: ServoUrl,
     ) -> Client {
         Client {
             reflector_: Reflector::new(),
             swmanager_sender,
+            target_pipeline_id,
+            client_id,
             url,
             frame_type,
             worker_id,
+            scope_url,
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn new(
         cx: &mut JSContext,
         global: &GlobalScope,
         swmanager_sender: GenericSender<ServiceWorkerMsg>,
+        target_pipeline_id: PipelineId,
+        client_id: String,
         url: ServoUrl,
         frame_type: FrameType,
         worker_id: ServiceWorkerId,
+        scope_url: ServoUrl,
     ) -> DomRoot<Client> {
         reflect_dom_object(
             cx,
             Box::new(Client::new_inherited(
                 swmanager_sender,
+                target_pipeline_id,
+                client_id,
                 url,
                 frame_type,
                 worker_id,
+                scope_url,
             )),
             global,
+        )
+    }
+
+    pub(crate) fn from_info(
+        cx: &mut JSContext,
+        global: &GlobalScope,
+        swmanager_sender: GenericSender<ServiceWorkerMsg>,
+        info: &ServiceWorkerClientInfo,
+        worker_id: ServiceWorkerId,
+        scope_url: ServoUrl,
+    ) -> DomRoot<Client> {
+        Client::new(
+            cx,
+            global,
+            swmanager_sender,
+            info.pipeline_id,
+            info.id.clone(),
+            info.url.clone(),
+            Client::frame_type_from_constellation(info.frame_type),
+            worker_id,
+            scope_url,
         )
     }
 
@@ -85,21 +141,19 @@ impl Client {
         transfer: CustomAutoRooterGuard<Vec<*mut JSObject>>,
     ) -> ErrorResult {
         // Step 1: Let contextObject be this.
-        // Note: we're passing the worker id in the message to track contextObject.
-
         // Step 2: Let sourceSettings be the contextObject’s relevant settings object.
         let global = self.reflector_.global();
 
         // Step 4.5.1: Let origin be sourceSettings’s origin.
-        // Note: done here and passing origin along in the message.
         let origin = global.origin();
 
         let data = structuredclone::write(cx, message, Some(transfer))?;
         self.swmanager_sender
-            .send(ServiceWorkerMsg::ForwardWorkerMessage {
+            .send(ServiceWorkerMsg::PostMessageToClient {
+                target_pipeline_id: self.target_pipeline_id,
                 data,
                 source: self.worker_id,
-                url: self.url.clone(),
+                scope_url: self.scope_url.clone(),
                 origin: origin.immutable().clone(),
             })
             .map_err(|_| {
@@ -147,6 +201,6 @@ impl ClientMethods<crate::DomTypeHolder> for Client {
 
     /// <https://w3c.github.io/ServiceWorker/#client-id>
     fn Id(&self) -> DOMString {
-        format!("{}", self.worker_id).into()
+        self.client_id.clone().into()
     }
 }
