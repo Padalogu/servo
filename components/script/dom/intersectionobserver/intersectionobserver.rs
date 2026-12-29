@@ -938,8 +938,11 @@ fn compute_the_intersection(
 
     // > 2. Let container be the containing block of target.
     let layout_target = layout_proxy_node_for_target(target);
-    let mut container = match layout_target.containing_block_node_without_reflow() {
-        Some(node) => ElementOrDocument::Element(DomRoot::downcast(node).unwrap()),
+    let mut container = match layout_target
+        .containing_block_node_without_reflow()
+        .and_then(DomRoot::downcast::<Element>)
+    {
+        Some(element) => ElementOrDocument::Element(element),
         None => ElementOrDocument::Document(target.owner_document()),
     };
 
@@ -964,10 +967,11 @@ fn compute_the_intersection(
 
                     intersection_rect = intersect_rectangle(&intersection_rect, &viewport_rect)?;
 
+                    // If the browsing context container has no layout box (e.g. `display: none`
+                    // iframe or hidden ancestor), the target cannot intersect the root.
                     let current_offset = frame_container
                         .upcast::<Node>()
-                        .padding_box(cx)
-                        .unwrap()
+                        .padding_box(cx)?
                         .origin
                         .to_vector();
                     intersection_rect.origin += current_offset;
