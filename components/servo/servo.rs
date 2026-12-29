@@ -7,6 +7,7 @@ use std::cmp::max;
 use std::collections::HashMap;
 use std::rc::{Rc, Weak};
 use std::sync::Arc;
+use std::thread::JoinHandle;
 use std::time::Duration;
 
 use accesskit::ActionRequest;
@@ -308,6 +309,9 @@ struct ServoInner {
     viewport_metrics: RefCell<FxHashMap<(WebViewId, PipelineId), ViewportOptimizationMetrics>>,
     #[cfg(feature = "multiprocess")]
     prefs_observer_id: Option<u64>,
+    /// This thread needs to be joined when exiting to prevent us initializing the RNG
+    /// during shutdown, which caused aborts.
+    tls_prewarm_thread: Option<JoinHandle<()>>,
 }
 
 impl ServoInner {
@@ -1055,6 +1059,9 @@ impl Drop for ServoInner {
             std::thread::sleep(Duration::from_micros(500));
         }
         self.paint.borrow().notify_memory_pressure();
+        if let Some(join_handle) = self.tls_prewarm_thread.take() {
+            let _ = join_handle.join();
+        }
     }
 }
 
@@ -1203,7 +1210,7 @@ impl Servo {
             wake_lock_provider,
         );
 
-        net::connector::prewarm_tls();
+        let tls_prewarm_thread = net::connector::prewarm_tls();
 
         #[cfg(feature = "multiprocess")]
         let prefs_observer_id = if opts::get().multiprocess {
@@ -1247,6 +1254,7 @@ impl Servo {
             viewport_metrics: Default::default(),
             #[cfg(feature = "multiprocess")]
             prefs_observer_id,
+            tls_prewarm_thread,
         }))
     }
 

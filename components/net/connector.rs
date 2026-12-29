@@ -12,6 +12,7 @@ use std::pin::Pin;
 use std::str::FromStr;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, LazyLock, RwLock};
+use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 use std::{fmt, io};
 
@@ -1118,8 +1119,10 @@ static RUSTLS_PLATFORM_VERIFIER_CACHE: LazyLock<Arc<rustls_platform_verifier::Ve
 /// which on my system takes around 30-50ms according to samply, spent in
 /// `tree_jitter_initialize_once`. If we don't call this function, then
 /// the initialization will happen much later, on a tokio runtime thread.
+/// The returned handle must be joined when servo exits, since aws-lc will abort
+/// if the seed happens after it's destructors ran, which can happen in fast runs.
 #[inline]
-pub fn prewarm_tls() {
+pub fn prewarm_tls() -> Option<JoinHandle<()>> {
     #[servo_tracing::instrument]
     fn prewarm_tls_impl() {
         let mut sink = [0u8; 32];
@@ -1129,11 +1132,15 @@ pub fn prewarm_tls() {
         // since the resource manager thread will do that during startup.
     }
 
-    if let Err(error) = std::thread::Builder::new()
+    match std::thread::Builder::new()
         .name("Net-TLS-prewarm".into())
         .spawn(prewarm_tls_impl)
     {
-        warn!("Failed to spawn thread to prewarm TLS: {error:?}");
+        Ok(handle) => Some(handle),
+        Err(error) => {
+            warn!("Failed to spawn thread to prewarm TLS: {error:?}");
+            None
+        },
     }
 }
 
