@@ -82,7 +82,7 @@ pub use net::request_interceptor::{
 pub use net_traits::CookieSource;
 // This API should probably not be exposed in this way. Instead there should be a fully
 // fleshed out public domains API if we want to expose it.
-pub use net_traits::pub_domains::is_reg_domain;
+pub use net_traits::pub_domains::{is_pub_domain, is_reg_domain};
 pub use paint::WebRenderDebugOption;
 pub use paint_api::VideoFrameObserver;
 pub use paint_api::rendering_context::{
