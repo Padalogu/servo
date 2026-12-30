@@ -104,11 +104,12 @@ impl CredentialsContainer {
             return Ok(promise);
         }
 
+        if let Err(err) = ensure_non_opaque_same_origin_with_ancestors(&document) {
+            promise.reject_error(cx, err);
+            return Ok(promise);
+        }
+
         let Some(pk) = options.publicKey.as_ref() else {
-            if let Err(err) = ensure_non_opaque_same_origin_with_ancestors(&document) {
-                promise.reject_error(cx, err);
-                return Ok(promise);
-            }
             // Valid password/federated credential request with no stored credentials available:
             // resolve to `null` per Credential Management Level 1 instead of throwing NotSupportedError.
             promise.resolve_native(cx, &None::<DomRoot<Credential>>);
@@ -271,6 +272,11 @@ impl CredentialsContainer {
             promise.reject_error(cx, Error::NotSupported(None));
             return Ok(promise);
         };
+
+        if let Err(err) = ensure_non_opaque_same_origin_with_ancestors(&document) {
+            promise.reject_error(cx, err);
+            return Ok(promise);
+        }
 
         let (origin_str, rp_id) = match resolve_and_validate_rp_id(&global, pk.rp.id.as_ref()) {
             Ok(values) => values,
